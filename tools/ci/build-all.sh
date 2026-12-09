@@ -1018,6 +1018,9 @@ stage_app() {
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     ENABLE_DEBUG_DYLIB="$DEBUG_DYLIB" \
     COMPILER_INDEX_STORE_ENABLE=NO \
+    COMPILATION_CACHE_ENABLE_CACHING=YES \
+    SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
+    CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
     OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -warn-long-expression-type-checking=500 -Xfrontend -warn-long-function-bodies=1000' \
     -showBuildTimingSummary \
     build > "$LOGDIR/xcodebuild.log" 2>&1 || rc=$?

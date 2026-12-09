@@ -509,18 +509,22 @@ jobs:
         if: env.APP_ONLY != '1'
         uses: actions/cache/restore@v4
         with:
-          path: build/wine-wow64/output
-          key: wow64-loader-v2-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
+          path: |
+            build/wine-wow64/output
+            app/Madeira/aarch64-windows/ntdll.dll
+          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
 
       - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
-        if: env.APP_ONLY != '1'
+        if: env.APP_ONLY != '1' && steps.wow64-loader-cache.outputs.cache-hit != 'true'
         run: bash build/wine-wow64/build.sh > >(tee ci-logs/wine-wow64-loader.log) 2>&1
 
       - name: Save native WoW64 loader build
         if: success() && env.APP_ONLY != '1' && steps.wow64-loader-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: build/wine-wow64/output
+          path: |
+            build/wine-wow64/output
+            app/Madeira/aarch64-windows/ntdll.dll
           key: ${{ steps.wow64-loader-cache.outputs.cache-primary-key }}
 
       - name: Resolve Rust version
@@ -536,11 +540,13 @@ jobs:
           path: |
             ~/.cargo/registry
             build/rppairing-ios/target
-          key: pairing-ios15.6-${{ runner.arch }}-${{ steps.rust-version.outputs.version }}-${{ steps.deps.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+          key: pairing-v2-ios15.6-${{ runner.arch }}-${{ steps.rust-version.outputs.version }}-${{ steps.deps.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
 
       - name: Pairing library（真实 iOS 静态库）
         id: pairing
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' }}
+        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' && steps.pairing-cache.outputs.cache-hit != 'true' }}
         run: |
           rustup target add aarch64-apple-ios
           bash build/rppairing-ios/build.sh > >(tee ci-logs/rppairing.log) 2>&1
@@ -552,6 +558,8 @@ jobs:
           path: |
             ~/.cargo/registry
             build/rppairing-ios/target
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
           key: ${{ steps.pairing-cache.outputs.cache-primary-key }}
 
       - name: Restore iOS LLVM
@@ -689,8 +697,9 @@ jobs:
             ci-DD/Madeira-DD/Build/Intermediates.noindex
             ci-DD/Madeira-DD/ModuleCache.noindex
             ci-DD/Madeira-DD/SDKStatCaches.noindex
-          key: app-v2-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ steps.dxmtsha.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: app-v2-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ steps.dxmtsha.outputs.sha }}-
+            ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
+          key: app-v3-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.channel.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ steps.dxmtsha.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.channel.outputs.configuration }}-${{ env.APP_ONLY }}-
 
       - name: Verify committed upstream compatibility layers
         run: python3 tools/ci/verify-upstream-compat.py app/Madeira
