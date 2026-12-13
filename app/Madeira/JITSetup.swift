@@ -279,6 +279,8 @@ final class JITCoordinator: ObservableObject {
         if StikJITHelper.usesTrollStore {
             if StikJITHelper.ready {
                 completion(.success(()))
+            } else if StikJITHelper.openTrollStoreWithJIT() {
+                completion(.failure(CoordinatorError.setupRequired(L("Opening TrollStore to enable JIT…"))))
             } else {
                 let message = L("Close Madeira and use Open with JIT in TrollStore, then try again.")
                 error = message
@@ -401,9 +403,13 @@ final class JITCoordinator: ObservableObject {
         case .automatic:
             assertionFailure("Automatic must resolve to a concrete JIT method")
         case .trollStore:
-            let message = L("TrollStore JIT is enabled by opening Madeira with JIT in TrollStore.")
-            error = message
-            completion(.failure(CoordinatorError.setupRequired(message)))
+            if StikJITHelper.openTrollStoreWithJIT() {
+                completion(.failure(CoordinatorError.setupRequired(L("Opening TrollStore to enable JIT…"))))
+            } else {
+                let message = L("TrollStore JIT is enabled by opening Madeira with JIT in TrollStore.")
+                error = message
+                completion(.failure(CoordinatorError.setupRequired(message)))
+            }
         case .stikDebug:
             guard StikJITHelper.isAvailable else {
                 let message = L("StikDebug is not installed. Install it or choose Built-in StikJIT.")

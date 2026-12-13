@@ -34,11 +34,23 @@ enum StikJITHelper {
         return try? Data(contentsOf: url)
     }
 
-    /// Check whether StikDebug is installed. `stikdebug` is its canonical scheme;
-    /// the older `stikjit` alias remains declared for compatibility.
+    /// Check whether StikDebug is installed (iOS 17.4+ only). `stikdebug` is its
+    /// canonical scheme; the older `stikjit` alias remains declared for compatibility.
     static var isAvailable: Bool {
-        guard let url = URL(string: "stikdebug://enable-jit") else { return false }
+        guard #available(iOS 17.4, *),
+              let url = URL(string: "stikdebug://enable-jit") else { return false }
         return UIApplication.shared.canOpenURL(url)
+    }
+
+    /// Ask TrollStore to relaunch Madeira with JIT enabled via apple-magnifier://.
+    @discardableResult
+    static func openTrollStoreWithJIT() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              let escaped = bundleID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "apple-magnifier://enable-jit?bundle-id=\(escaped)"),
+              UIApplication.shared.canOpenURL(url) else { return false }
+        UIApplication.shared.open(url)
+        return true
     }
 
     /// Open StikDebug with our JIT script embedded in the URL.

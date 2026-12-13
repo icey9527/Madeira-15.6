@@ -2604,7 +2604,6 @@ struct ContentView: View {
         // attach, and CS_DEBUGGED never appears however often this is tapped.
         let localTrollStorePath = StikJITHelper.usesTrollStore
             && (StikJITHelper.installationType == 1 || StikJITHelper.installationType == 2)
-            && SigningStatus.current.debugged
         if !SigningStatus.current.debuggable, !localTrollStorePath,
            MadeiraConfig.flag("MADEIRA_JIT_SIGNING_CHECK") {
             jitStatus = .unavailable
