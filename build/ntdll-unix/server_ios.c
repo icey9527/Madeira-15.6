@@ -6824,18 +6824,13 @@ void server_init_process_done(void)
             const char *slash = strrchr( exe, '\\' );
             const char *fslash = strrchr( exe, '/' );
             const char *base = slash && (!fslash || slash > fslash) ? slash + 1 : (fslash ? fslash + 1 : exe);
-            static const char *const installers[] = {
-                "vcredist_x86.exe", "vcredist_x64.exe",
-                "vc_redist.x86.exe", "vc_redist.x64.exe",
-                "dxsetup.exe", "ueprereqsetup_x64.exe", "ueprereqsetup_x86.exe"
-            };
-            for (unsigned int i = 0; i < sizeof(installers) / sizeof(installers[0]); i++)
+            if (!strncasecmp( base, "vcredist", 8 ) ||
+                !strncasecmp( base, "vc_redist", 9 ) ||
+                !strncasecmp( base, "ueprereqsetup", 13 ) ||
+                !strcasecmp( base, "dxsetup.exe" ))
             {
-                if (!strcasecmp( base, installers[i] ))
-                {
-                    dprintf( STDERR_FILENO, "[dock-installers] skipping child installer %s (exit=0, MADEIRA_DOCK_INSTALLERS=0)\n", exe );
-                    NtTerminateProcess( NtCurrentProcess(), 0 );
-                }
+                dprintf( STDERR_FILENO, "[dock-installers] skipping child installer %s (exit=0, MADEIRA_DOCK_INSTALLERS=0)\n", exe );
+                NtTerminateProcess( NtCurrentProcess(), 0 );
             }
         }
     }
