@@ -101,25 +101,56 @@ struct IniDocument: Equatable {
     var text: String { lines.joined(separator: newline) + (endsWithNewline ? newline : "") }
 }
 
-/// A file's bytes as text, and back in the same encoding (UTF-8, with or
-/// without a byte order mark, else Windows Latin 1, which every byte decodes as).
+/// A file's bytes as text, and back in the same encoding (UTF-8 with or without
+/// a byte order mark, UTF-16LE/BE with BOM, else Windows Latin 1, which every byte decodes as).
 struct IniFileText: Equatable {
+    enum EncodingKind: Equatable {
+        case utf8, utf16LE, utf16BE, latin1
+    }
+
     var text: String
     let bom: Bool
-    let utf8: Bool
+    let kind: EncodingKind
+    var utf8: Bool { kind == .utf8 }
 
     init?(data: Data) {
-        let marker = Data([0xEF, 0xBB, 0xBF])
-        bom = data.starts(with: marker)
-        let body = bom ? data.dropFirst(3) : data[...]
-        if let s = String(data: Data(body), encoding: .utf8) { text = s; utf8 = true }
-        else if let s = String(data: Data(body), encoding: .windowsCP1252) ?? String(data: Data(body), encoding: .isoLatin1) { text = s; utf8 = false }
-        else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            bom = true
+            let body = data.dropFirst(3)
+            if let s = String(data: Data(body), encoding: .utf8) { text = s; kind = .utf8 }
+            else if let s = String(data: Data(body), encoding: .windowsCP1252) ?? String(data: Data(body), encoding: .isoLatin1) { text = s; kind = .latin1 }
+            else { return nil }
+        } else if data.starts(with: [0xFF, 0xFE]) {
+            bom = true
+            guard let s = String(data: Data(data.dropFirst(2)), encoding: .utf16LittleEndian) else { return nil }
+            text = s; kind = .utf16LE
+        } else if data.starts(with: [0xFE, 0xFF]) {
+            bom = true
+            guard let s = String(data: Data(data.dropFirst(2)), encoding: .utf16BigEndian) else { return nil }
+            text = s; kind = .utf16BE
+        } else {
+            bom = false
+            if let s = String(data: data, encoding: .utf8) { text = s; kind = .utf8 }
+            else if let s = String(data: data, encoding: .windowsCP1252) ?? String(data: data, encoding: .isoLatin1) { text = s; kind = .latin1 }
+            else { return nil }
+        }
     }
 
     func data(_ text: String) -> Data? {
-        guard let body = text.data(using: utf8 ? .utf8 : .windowsCP1252) ?? text.data(using: .isoLatin1) else { return nil }
-        return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        switch kind {
+        case .utf8:
+            guard let body = text.data(using: .utf8) else { return nil }
+            return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        case .utf16LE:
+            guard let body = text.data(using: .utf16LittleEndian) else { return nil }
+            return (bom ? Data([0xFF, 0xFE]) : Data()) + body
+        case .utf16BE:
+            guard let body = text.data(using: .utf16BigEndian) else { return nil }
+            return (bom ? Data([0xFE, 0xFF]) : Data()) + body
+        case .latin1:
+            guard let body = text.data(using: .windowsCP1252) ?? text.data(using: .isoLatin1) else { return nil }
+            return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        }
     }
 }
 

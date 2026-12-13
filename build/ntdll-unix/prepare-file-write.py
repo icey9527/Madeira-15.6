@@ -209,11 +209,211 @@ replacement4 = iosb_probe + anchor4
 anchor5 = '    SERVER_START_REQ( write )\n'
 replacement5 = iosb_probe + anchor5
 
+# ---------------------------------------------------------------- anchor 6
+# ARM64 weak-memory-order fix for set_sync_iosb(): store Information before
+# Status with a release barrier (WriteRelease), matching set_async_iosb() in
+# unix_private.h so a thread polling GetOverlappedResult / ReadAcquire(&Status)
+# cannot observe completion before Information (or the I/O buffer) is visible.
+anchor6 = (
+    'static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options )\n'
+    '{\n'
+    '    if (in_wow64_call() && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))\n'
+    '    {\n'
+    '        IO_STATUS_BLOCK32 *io32 = io->Pointer;\n'
+    '\n'
+    '        io32->Status = status;\n'
+    '        io32->Information = info;\n'
+    '    }\n'
+    '    else\n'
+    '    {\n'
+    '        io->Status = status;\n'
+    '        io->Information = info;\n'
+    '    }\n'
+    '}\n'
+)
+
+replacement6 = (
+    'static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options )\n'
+    '{\n'
+    '    if (in_wow64_call() && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))\n'
+    '    {\n'
+    '        IO_STATUS_BLOCK32 *io32 = io->Pointer;\n'
+    '\n'
+    '        io32->Information = info;\n'
+    '        WriteRelease( &io32->Status, status );\n'
+    '    }\n'
+    '    else\n'
+    '    {\n'
+    '        io->Information = info;\n'
+    '        WriteRelease( &io->Status, status );\n'
+    '    }\n'
+    '}\n'
+)
+
+anchor7 = (
+    '#ifdef WINE_IOS\n'
+    '/* madeira-bcd: [file-trace] (tools/patch-wine-file-trace.py). */\n'
+    'static void madeira_file_trace( const char *what, unsigned int status, const UNICODE_STRING *nt,\n'
+    '                                const OBJECT_ATTRIBUTES *attr, unsigned int disp, unsigned int access )\n'
+    '{\n'
+    '    static int on = -1, limit;\n'
+    '    static volatile int n;\n'
+    '    const WCHAR *w = NULL;\n'
+    '    unsigned int wl = 0, k = 0;\n'
+    '    char nb[300];\n'
+    '    int i;\n'
+    '\n'
+    '    if (on < 0)\n'
+    '    {\n'
+    '        const char *e = getenv( "MADEIRA_FILE_TRACE" ), *l = getenv( "MADEIRA_FILE_TRACE_LIMIT" );\n'
+    '        limit = l ? atoi( l ) : 4000;\n'
+    '        if (limit <= 0 || limit > 100000) limit = 4000;\n'
+    '        on = e && e[0] == \'1\';\n'
+    '        if (on) dprintf( 2, "[file-trace] madeira-bcd on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\\n", limit );\n'
+    '    }\n'
+    '    if (!on || n >= limit) return;\n'
+    '    if (nt && nt->Buffer) { w = nt->Buffer; wl = nt->Length / sizeof(WCHAR); }\n'
+    '    else if (attr && attr->ObjectName && attr->ObjectName->Buffer)\n'
+    '    { w = attr->ObjectName->Buffer; wl = attr->ObjectName->Length / sizeof(WCHAR); }\n'
+    '    if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? \'?\' : (char)w[k]; k++; }\n'
+    '    nb[k] = 0;\n'
+)
+
+replacement7 = (
+    '#ifdef WINE_IOS\n'
+    '/* Format nt->Buffer (else attr->ObjectName->Buffer) from UTF-16 into UTF-8\n'
+    ' * for log output, replacing control characters and unpaired surrogates with \'?\'.\n'
+    ' * Never splits a multi-byte UTF-8 sequence at the buffer boundary. */\n'
+    'static unsigned int madeira_nt_name_utf8( const UNICODE_STRING *nt, const OBJECT_ATTRIBUTES *attr,\n'
+    '                                          char *dst, unsigned int cap )\n'
+    '{\n'
+    '    const WCHAR *w = NULL;\n'
+    '    unsigned int wl = 0, i = 0, k = 0;\n'
+    '\n'
+    '    if (!cap) return 0;\n'
+    '    if (nt && nt->Buffer) { w = nt->Buffer; wl = nt->Length / sizeof(WCHAR); }\n'
+    '    else if (attr && attr->ObjectName && attr->ObjectName->Buffer)\n'
+    '    { w = attr->ObjectName->Buffer; wl = attr->ObjectName->Length / sizeof(WCHAR); }\n'
+    '\n'
+    '    while (i < wl && k < cap - 1)\n'
+    '    {\n'
+    '        unsigned int cp = w[i++];\n'
+    '        if (cp < 0x20 || cp == 0x7f)\n'
+    '        {\n'
+    '            dst[k++] = \'?\';\n'
+    '        }\n'
+    '        else if (cp < 0x80)\n'
+    '        {\n'
+    '            dst[k++] = (char)cp;\n'
+    '        }\n'
+    '        else if (cp < 0x800)\n'
+    '        {\n'
+    '            if (k + 2 > cap - 1) break;\n'
+    '            dst[k++] = (char)(0xC0 | (cp >> 6));\n'
+    '            dst[k++] = (char)(0x80 | (cp & 0x3F));\n'
+    '        }\n'
+    '        else if (cp >= 0xD800 && cp <= 0xDBFF)\n'
+    '        {\n'
+    '            if (i < wl && w[i] >= 0xDC00 && w[i] <= 0xDFFF)\n'
+    '            {\n'
+    '                unsigned int lo = w[i++];\n'
+    '                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);\n'
+    '                if (k + 4 > cap - 1) break;\n'
+    '                dst[k++] = (char)(0xF0 | (cp >> 18));\n'
+    '                dst[k++] = (char)(0x80 | ((cp >> 12) & 0x3F));\n'
+    '                dst[k++] = (char)(0x80 | ((cp >> 6) & 0x3F));\n'
+    '                dst[k++] = (char)(0x80 | (cp & 0x3F));\n'
+    '            }\n'
+    '            else\n'
+    '            {\n'
+    '                dst[k++] = \'?\';\n'
+    '            }\n'
+    '        }\n'
+    '        else if (cp >= 0xDC00 && cp <= 0xDFFF)\n'
+    '        {\n'
+    '            dst[k++] = \'?\';\n'
+    '        }\n'
+    '        else\n'
+    '        {\n'
+    '            if (k + 3 > cap - 1) break;\n'
+    '            dst[k++] = (char)(0xE0 | (cp >> 12));\n'
+    '            dst[k++] = (char)(0x80 | ((cp >> 6) & 0x3F));\n'
+    '            dst[k++] = (char)(0x80 | (cp & 0x3F));\n'
+    '        }\n'
+    '    }\n'
+    '    dst[k] = 0;\n'
+    '    return k;\n'
+    '}\n'
+    '\n'
+    '/* madeira-bcd: [file-trace] (tools/patch-wine-file-trace.py). */\n'
+    'static void madeira_file_trace( const char *what, unsigned int status, const UNICODE_STRING *nt,\n'
+    '                                const OBJECT_ATTRIBUTES *attr, unsigned int disp, unsigned int access )\n'
+    '{\n'
+    '    static int on = -1, limit;\n'
+    '    static volatile int n;\n'
+    '    unsigned int k = 0;\n'
+    '    char nb[512];\n'
+    '    int i;\n'
+    '\n'
+    '    if (on < 0)\n'
+    '    {\n'
+    '        const char *e = getenv( "MADEIRA_FILE_TRACE" ), *l = getenv( "MADEIRA_FILE_TRACE_LIMIT" );\n'
+    '        limit = l ? atoi( l ) : 4000;\n'
+    '        if (limit <= 0 || limit > 100000) limit = 4000;\n'
+    '        on = e && e[0] == \'1\';\n'
+    '        if (on) dprintf( 2, "[file-trace] madeira-bcd on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\\n", limit );\n'
+    '    }\n'
+    '    if (!on || n >= limit) return;\n'
+    '    k = madeira_nt_name_utf8( nt, attr, nb, sizeof(nb) );\n'
+)
+
+anchor8 = (
+    '        if (status && is_write && ios_file_wfail_logged < 192)\n'
+    '        {\n'
+    '            const WCHAR *w = nt_name.Buffer ? nt_name.Buffer : (attr && attr->ObjectName ? attr->ObjectName->Buffer : NULL);\n'
+    '            unsigned int wl = nt_name.Buffer ? nt_name.Length / 2\n'
+    '                                             : (attr && attr->ObjectName ? attr->ObjectName->Length / 2 : 0);\n'
+    '            char nb[300];\n'
+    '            unsigned int k = 0;\n'
+    '            if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? \'?\' : (char)w[k]; k++; }\n'
+    '            nb[k] = 0;\n'
+)
+
+replacement8 = (
+    '        if (status && is_write && ios_file_wfail_logged < 192)\n'
+    '        {\n'
+    '            char nb[512];\n'
+    '            madeira_nt_name_utf8( &nt_name, attr, nb, sizeof(nb) );\n'
+)
+
+anchor9 = (
+    '    if (status && ios_file_fail_logged < 64)\n'
+    '    {\n'
+    '        const WCHAR *w = nt_name.Buffer ? nt_name.Buffer : (attr && attr->ObjectName ? attr->ObjectName->Buffer : NULL);\n'
+    '        unsigned int wl = nt_name.Buffer ? nt_name.Length / 2\n'
+    '                                         : (attr && attr->ObjectName ? attr->ObjectName->Length / 2 : 0);\n'
+    '        char nb[300];\n'
+    '        unsigned int k = 0;\n'
+    '        if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? \'?\' : (char)w[k]; k++; }\n'
+    '        nb[k] = 0;\n'
+)
+
+replacement9 = (
+    '    if (status && ios_file_fail_logged < 64)\n'
+    '    {\n'
+    '        char nb[512];\n'
+    '        madeira_nt_name_utf8( &nt_name, attr, nb, sizeof(nb) );\n'
+)
+
 for name, anchor in (('NtWriteFile get_unix_fd', anchor1),
                      ('NtWriteFile server path', anchor2),
                      ('server_write_file tail', anchor3),
                      ('server_read_file request', anchor4),
-                     ('server_write_file request', anchor5)):
+                     ('server_write_file request', anchor5),
+                     ('set_sync_iosb', anchor6),
+                     ('madeira_file_trace', anchor7),
+                     ('file-wfail', anchor8),
+                     ('file-fail', anchor9)):
     count = text.count(anchor)
     if count != 1:
         raise SystemExit(
@@ -224,6 +424,10 @@ patched = patched.replace(anchor2, replacement2, 1)
 patched = patched.replace(anchor3, replacement3, 1)
 patched = patched.replace(anchor4, replacement4, 1)
 patched = patched.replace(anchor5, replacement5, 1)
+patched = patched.replace(anchor6, replacement6, 1)
+patched = patched.replace(anchor7, replacement7, 1)
+patched = patched.replace(anchor8, replacement8, 1)
+patched = patched.replace(anchor9, replacement9, 1)
 
 # Source validation: each probe exists exactly once and the patch changed the
 # text. __thread and NtCurrentTeb are already used in this tree.
@@ -233,6 +437,9 @@ checks = (
     ('ml2108 [write-src] wait-begin #%d tid=%04x handle=%p', 1),
     ('ml2108 [write-src] wait-end #%d tid=%04x handle=%p', 1),
     ('[iosb-src] tid=%04x handle=%p io=%p ptr=%p', 2),
+    ('WriteRelease( &io32->Status, status );', 1),
+    ('WriteRelease( &io->Status, status );', 1),
+    ('madeira_nt_name_utf8(', 4),
 )
 for needle, expected in checks:
     found = patched.count(needle)
@@ -242,7 +449,18 @@ if patched == text:
     raise SystemExit('source validation failed: patch produced no change')
 if 'ml2108_seen' in patched or 'ml2108_wait_handles' in patched:
     raise SystemExit('source validation failed: dedup table still present')
+if 'io32->Status = status;' in patched:
+    raise SystemExit('source validation failed: non-release io32->Status store still present')
+sync_iosb_start = patched.index('static void set_sync_iosb(')
+sync_iosb_end = patched.index('\n}\n', sync_iosb_start)
+sync_iosb_body = patched[sync_iosb_start:sync_iosb_end]
+if 'io->Status = status;' in sync_iosb_body:
+    raise SystemExit('source validation failed: non-release io->Status store still in set_sync_iosb')
+if sync_iosb_body.index('io32->Information = info;') > sync_iosb_body.index('WriteRelease( &io32->Status, status );'):
+    raise SystemExit('source validation failed: io32 Information not stored before WriteRelease(Status)')
+if sync_iosb_body.index('io->Information = info;') > sync_iosb_body.index('WriteRelease( &io->Status, status );'):
+    raise SystemExit('source validation failed: io Information not stored before WriteRelease(Status)')
 
 output.parent.mkdir(parents=True, exist_ok=True)
 output.write_text(patched, encoding='utf-8')
-print(f'NtWriteFile source probes applied to {relative}: 5 anchors, {len(patched) - len(text):+d} bytes')
+print(f'NtWriteFile source probes + set_sync_iosb barrier + UTF-8 path logging applied to {relative}: 9 anchors, {len(patched) - len(text):+d} bytes')

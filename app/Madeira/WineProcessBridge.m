@@ -480,6 +480,33 @@ __attribute__((constructor)) static void madeira_docs_dir_ctor(void)
     g_madeira_docs_early = madeira_docs_dir_early();
 }
 
+/* Read a config file as UTF-8 (stripping BOM), UTF-16LE/BE with BOM, or
+ * Windows-1252/Latin-1 fallback so non-UTF-8 comments don't drop the file. */
+static NSString *madeira_read_cfg_string(NSString *path)
+{
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    NSUInteger n = data.length;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) {
+        NSData *body = [data subdataWithRange:NSMakeRange(3, n - 3)];
+        NSString *s = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+        if (!s) s = [[NSString alloc] initWithData:body encoding:NSWindowsCP1252StringEncoding];
+        return s ? s : [[NSString alloc] initWithData:body encoding:NSISOLatin1StringEncoding];
+    }
+    if (n >= 2 && b[0] == 0xFF && b[1] == 0xFE) {
+        NSData *body = [data subdataWithRange:NSMakeRange(2, n - 2)];
+        return [[NSString alloc] initWithData:body encoding:NSUTF16LittleEndianStringEncoding];
+    }
+    if (n >= 2 && b[0] == 0xFE && b[1] == 0xFF) {
+        NSData *body = [data subdataWithRange:NSMakeRange(2, n - 2)];
+        return [[NSString alloc] initWithData:body encoding:NSUTF16BigEndianStringEncoding];
+    }
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:data encoding:NSWindowsCP1252StringEncoding];
+    return s ? s : [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+}
+
 /* The profile's AppData\LocalLow folder.
  *
  * The shell-folder registry maps FOLDERID_LocalAppDataLow to
@@ -2133,7 +2160,7 @@ static void *wine_process_thread(void *arg) {
                 NSString *text = nil;
                 if (madeira_cfg_present()) {
                     NSMutableString *acc = [NSMutableString string];
-                    NSString *cfg = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE] encoding:NSUTF8StringEncoding error:nil];
+                    NSString *cfg = madeira_read_cfg_string([docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE]);
                     for (NSString *raw in [cfg componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                         NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                         NSRange eq = [line rangeOfString:@"="];
@@ -2144,7 +2171,7 @@ static void *wine_process_thread(void *arg) {
                     }
                     text = acc;
                 } else {
-                    text = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"madeira-env.txt"] encoding:NSUTF8StringEncoding error:nil];
+                    text = madeira_read_cfg_string([docs stringByAppendingPathComponent:@"madeira-env.txt"]);
                 }
                 /* iOS-Madeira ml1184: a library game's own settings (LibraryEntry.applyEnvironment,
                  * which ran before this on the launch worker) win over the same key in
@@ -2197,7 +2224,7 @@ static void *wine_process_thread(void *arg) {
                  * after madeira.cfg's and win, the rule madeira_cfg_get applies to keys. */
                 const char *gameCfg = getenv("MADEIRA_CFG_GAME");
                 NSString *gameText = (gameCfg && *gameCfg)
-                    ? [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:gameCfg] encoding:NSUTF8StringEncoding error:nil]
+                    ? madeira_read_cfg_string([NSString stringWithUTF8String:gameCfg])
                     : nil;
                 for (NSString *raw in [gameText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
