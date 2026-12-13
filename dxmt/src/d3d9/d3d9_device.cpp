@@ -425,7 +425,13 @@ public:
       // practice has been a deterministic descriptor bug, not transient pressure.
       Logger::err(
           str::format(
-              "d3d9: failed to create pipeline state: ", err ? err.description().getUTF8String() : "(no NSError)"
+              "d3d9: failed to create pipeline state: ", err ? err.description().getUTF8String() : "(no NSError)",
+              " | rt0=", (uint32_t)m_info.colors[0].pixel_format,
+              " blend0=", (int)m_info.colors[0].blending_enabled,
+              " ds=", (uint32_t)m_info.depth_pixel_format,
+              "/", (uint32_t)m_info.stencil_pixel_format,
+              " samples=", m_info.raster_sample_count,
+              " topo=", (uint32_t)m_info.input_primitive_topology
           )
       );
     return this; // signals "task complete" to the scheduler
