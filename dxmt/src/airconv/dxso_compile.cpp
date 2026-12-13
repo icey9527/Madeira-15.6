@@ -99,7 +99,7 @@ compile_dxso(
   module.setTargetTriple("air64-apple-ios15.0.0");
   module.getOrInsertNamedMetadata("air.version")->addOperand(MDTuple::get(context, {u32_md(2), u32_md(4), u32_md(0)}));
   module.getOrInsertNamedMetadata("air.language_version")
-      ->addOperand(MDTuple::get(context, {MDString::get(context, "Metal"), u32_md(3), u32_md(2), u32_md(0)}));
+      ->addOperand(MDTuple::get(context, {MDString::get(context, "Metal"), u32_md(2), u32_md(4), u32_md(0)}));
 
   air::FunctionSignatureBuilder sig;
 
