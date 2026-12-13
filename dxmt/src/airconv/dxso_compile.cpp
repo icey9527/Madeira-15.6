@@ -407,25 +407,17 @@ compile_dxso(
       ps_fog_arg_idx = define_stub("FOG0");
     // Pre-transformed passthrough stubs: a pre-transformed FFP VS emits every
     // one of these user outputs, so any PS it pairs with must claim all of
-    // them by name or the PSO link fails (XPC_ERROR). Stub the names the
-    // shader did not declare itself; an ordinary draw leaves these reading NaN,
-    // which the body never touches. A PS that does declare one of these but
-    // pairs with a non-pre-transformed VS (which never produces them) reads
-    // NaN in place of the zero it read before; that pairing had no correct
-    // source of the attribute either way, so no valid case regresses. Names
-    // match the FFP VS OutputVertex user() names (ffp_compile.cpp).
-    if (!ps_blendweight_used)
-      define_stub("BLENDWEIGHT0");
-    if (!ps_blendindices_used)
-      define_stub("BLENDINDICES0");
-    if (!ps_normal_used)
-      define_stub("NORMAL0");
-    if (!ps_tangent_used)
-      define_stub("TANGENT0");
-    if (!ps_binormal_used)
-      define_stub("BINORMAL0");
-    if (!ps_depth_used)
-      define_stub("DEPTH0");
+    // Note: Do NOT unconditionally stub BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
+    // TANGENT0/BINORMAL0/DEPTH0 on DXSO PS. Metal/AGX allows a VS (e.g.
+    // POSITIONT FFP VS) to emit outputs that a PS does not read, but rejects
+    // any PS input not written by the paired VS ("Failed to materializeAll." on
+    // iPadOS 15.6 AGXMetal13_3 when paired with DXSO VS or non-POSITIONT FFP VS).
+    (void)ps_blendweight_used;
+    (void)ps_blendindices_used;
+    (void)ps_normal_used;
+    (void)ps_tangent_used;
+    (void)ps_binormal_used;
+    (void)ps_depth_used;
   }
 
   // PS point-sprite [[point_coord]] input. When ps_point_sprite is on
