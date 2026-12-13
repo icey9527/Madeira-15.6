@@ -9,10 +9,6 @@
 name: port-ci
 
 on:
-  # 只有推送到移植分支才构建。PR 预检曾经开过一阵（app-only 快车道），但它
-  # 不编译 dxmt/wine/FEX，抓不到真正会挂住流水线的错误（10-28 那个
-  # d3d9_device.hpp 的 void 割裂就是合并后才暴露的），却每次都多跑一轮，
-  # 和合并后的构建互相打断。改动按分支推、合并即构建。
   push:
     # dev is the test channel: every push there builds and publishes a
     # pre-release, so day-to-day testing never needs a merge. port/ios15.6
@@ -42,7 +38,7 @@ on:
         default: true
 
 concurrency:
-  # dev 上只有带 [build] 的提交才真的构建（见下方 jobs.build.if）。被跳过的
+  # dev 上只有带 [build] 的提交才真的构建（见下方 jobs.plan.if）。被跳过的
   # 那些推送会立刻结束，但如果和正在跑的构建同一个 concurrency group，
   # cancel-in-progress 会把真正在跑的那次干掉 —— 所以它们单独成组。
   group: port-ci-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && !contains(github.event.head_commit.message || '', '[build]') && '-skipped' || '' }}
@@ -53,17 +49,12 @@ permissions:
   contents: write
 
 env:
-  # app-only 快车道（Phase 2 迭代）: 跳过 FEX/Wine 编译，原生库空桩，
-  # xcodebuild 只验证 Swift/ObjC 编译（仅预期未定义符号链接失败允许通过）。
-  # Phase 4（原生栈降级）时把 APP_ONLY 改回 '0' 跑完整流水线，
-  # 届时 nightly 预发布步骤会自动开始产出可安装的 IPA。
-  # PR 预检走 app-only 快车道（原生库用空桩，只验证 app 层能编过）。
   APP_ONLY: ${{ inputs.app_only && '1' || '0' }}
   IPHONEOS_DEPLOYMENT_TARGET: '15.6'
 
 jobs:
-  build:
-    name: Build smoke (Debug, unsigned)
+  plan:
+    name: Plan & Guard
     # dev 是日常开发分支：只有提交信息里带 [build] 才出包，其余推送直接跳过，
     # 省下每次 20 多分钟的构建。port/ios15.6 仍然每次都构建。
     if: >-
@@ -71,24 +62,27 @@ jobs:
       || github.ref != 'refs/heads/dev'
       || contains(github.event.head_commit.message || '', '[build]')
     runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 240
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.channel.outputs.tag }}
+      prerelease: ${{ steps.channel.outputs.prerelease }}
+      title: ${{ steps.channel.outputs.title }}
+      file: ${{ steps.channel.outputs.file }}
+      configuration: ${{ steps.channel.outputs.configuration }}
+      debug_dylib: ${{ steps.channel.outputs.debug_dylib }}
+      xcode: ${{ steps.envmeta.outputs.xcode }}
+      fexsha: ${{ steps.envmeta.outputs.fexsha }}
+      dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
+      winesha: ${{ steps.envmeta.outputs.winesha }}
+      rust_version: ${{ steps.envmeta.outputs.rust_version }}
     defaults:
       run:
         shell: bash
-        # Madeira-15.6: the repository was renamed (Madeira -> Madeira-15.6) and
-        # every restored build tree (FEX CMakeCache, wine config.status, LLVM,
-        # meson) records the old checkout path; cmake refuses a cache made for
-        # another source directory.  Run from a symlink at the old path (made by
-        # the step after checkout) so those caches stay valid.
         working-directory: /Users/runner/work/Madeira/Madeira
     steps:
       - uses: actions/checkout@v4
         with:
-          # A scheduled run starts from the default branch; build the port branch.
           ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          # 子模块改为在 build-all.sh 里按需浅克隆（actions/checkout 的
-          # 递归子模块是全量克隆，wine/FEX 的历史 + FEX 测试数据仓会把
-          # macOS runner 本就紧张的磁盘吃光 —— 见 run #8 的 No space left）。
           submodules: false
           fetch-depth: 1
 
@@ -104,8 +98,6 @@ jobs:
 
       - name: Guard — 只允许 port/ios15.6
         run: |
-          # A scheduled run checks out port/ios15.6 above; its GITHUB_REF is the
-          # default branch, so accept it here and verify the checkout instead.
           if [ "${{ github.event_name }}" = "schedule" ]; then
             echo "定时缓存保温构建: $(git rev-parse --short HEAD) $(git branch --show-current)"
             exit 0
@@ -116,9 +108,6 @@ jobs:
             *) echo "::error::CI 只允许在 port/ios15.6 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
           esac
 
-      # dev is the test channel, port/ios15.6 the release channel. Decided once,
-      # right after the guard, so the IPA file name, the artifact and the release
-      # all agree (the package step runs long before the publish step).
       - name: Release channel
         id: channel
         run: |
@@ -130,9 +119,6 @@ jobs:
             echo "configuration=Debug" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
           else
-            # The release tag follows the app's MARKETING_VERSION (kept in step
-            # with upstream), so 0.2.0 publishes as v0.2.0 and the next upstream
-            # version starts its own release. dev keeps the single "nightly" tag.
             version="$(sed -n 's/.*MARKETING_VERSION = \([0-9.]*\);.*/\1/p' app/Madeira.xcodeproj/project.pbxproj | head -1)"
             [ -n "$version" ] || { echo "::error::MARKETING_VERSION not found in project.pbxproj"; exit 1; }
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
@@ -143,15 +129,50 @@ jobs:
             echo "debug_dylib=NO" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Resolve environment & submodule metadata
+        id: envmeta
+        run: |
+          xcode="$(xcodebuild -version | head -1 | tr ' ' '-')"
+          echo "xcode=$xcode" >> "$GITHUB_OUTPUT"
+          echo "fexsha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+          echo "dxmtsha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+          echo "winesha=$(git ls-tree HEAD wine | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+          echo "rust_version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Record runner hardware
         run: |
           echo "Runner: ${{ inputs.runner || 'macos-26' }} ($RUNNER_ARCH)"
           uname -m
           sysctl hw.ncpu hw.memsize
 
+  deps:
+    name: Deps & Toolchains
+    needs: plan
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
       - name: Cache toolchains（llvm-mingw / gnutls / ffmpeg / freetype 产物）
         id: toolchains-cache
-        if: env.APP_ONLY != '1'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -165,45 +186,14 @@ jobs:
           key: toolchains-macos26-ios15.6-v3-${{ hashFiles('build/gnutls-ios/build.sh', 'build/ffmpeg/build.sh', 'build/freetype-ios/build.sh') }}
           restore-keys: toolchains-macos26-ios15.6-v3-
 
-      - name: Cache ccache（FEX 编译缓存，key 稳定、靠 ccache 自身内容判断命中）
-        id: ccache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: ccache-macos26-v2-${{ runner.arch }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-macos26-v2-${{ runner.arch }}-
-            ${{ runner.arch == 'X64' && format('ccache-macos26-v1-{0}-', hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py')) || 'ccache-macos26-ARM64-v1-' }}
-
       - name: Cache VC++ 运行时 DLL（12 个，内容静态，静态 key）
-        if: env.APP_ONLY != '1'
         uses: actions/cache@v4
         with:
           path: app/Madeira/x86_64-vcruntime
           key: vcruntime-x64-v1
 
-      - name: Record restored compilation cache contents
-        id: ccache-before
-        if: env.APP_ONLY != '1'
-        run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve FEX 子模块 SHA
-        id: fexsha
-        run: echo "sha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache FEX 子模块（工作树 + .git/modules 元数据，key=gitlink SHA）
-        id: fex-source-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            FEX
-            .git/modules/FEX
-          key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', steps.fexsha.outputs.sha) || format('fex-submodule-ARM64-{0}', steps.fexsha.outputs.sha) }}
-
       - name: Restore downloaded llvm-mingw
         id: mingw-cache
-        if: env.APP_ONLY != '1'
         uses: actions/cache/restore@v4
         with:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
@@ -214,7 +204,6 @@ jobs:
 
       - name: Restore Homebrew downloads
         id: brew-cache
-        if: env.APP_ONLY != '1'
         uses: actions/cache/restore@v4
         with:
           path: ~/Library/Caches/Homebrew/downloads
@@ -223,20 +212,13 @@ jobs:
 
       - name: Record restored Homebrew downloads
         id: brew-before
-        if: env.APP_ONLY != '1'
         run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py downloads ~/Library/Caches/Homebrew/downloads)" >> "$GITHUB_OUTPUT"
 
       - name: deps（brew / llvm-mingw / VC++ 运行时 / freetype 源码）
         id: deps
         run: tools/ci/build-all.sh deps
 
-      # 第二轮（纹理 AIR ICE）的对照物：用 Apple 自己的 Metal 工具链把一段手写
-      # MSL 编成 AIR，再和 airconv 生成的 IR 逐 intrinsic 比对。手里没有 macOS
-      # 时这是唯一能拿到「苹果认为正确的纹理 AIR 形状」的途径。产物写进
-      # ci-logs/，由已有的 upload logs 步骤一并上传。这一步只采数据、不参与
-      # 构建，任何失败都不该拖垮流水线，所以 continue-on-error。
       - name: Apple 参考 AIR dump（iOS Metal 工具链，数据采集）
-        if: env.APP_ONLY != '1'
         continue-on-error: true
         run: |
           set -x
@@ -253,27 +235,18 @@ jobs:
             float2 uv;
           };
 
-          // Mirrors what airconv lowers a DXBC texture sample to: the AIR
-          // carries air.sample_texture_2d on a texture2d<float>.
           fragment float4 ps_sample(PSIn in [[stage_in]],
                                     texture2d<float>  tex [[texture(0)]],
                                     sampler           smp [[sampler(0)]]) {
             return tex.sample(smp, in.uv);
           }
 
-          // And the non-filtered read: air.read_texture_2d.
           fragment float4 ps_read(PSIn in [[stage_in]],
                                   texture2d<float> tex [[texture(0)]]) {
             uint2 coord = uint2(in.uv * float2(tex.get_width(), tex.get_height()));
             return tex.read(coord);
           }
 
-          // A VERTEX function too, and deliberately the same shape airconv emits
-          // for its own VS fixture: four builtin uints in, position plus one
-          // float4 out.  Without this we have no Apple vertex AIR to diff against
-          // -- and the on-device probe says an airconv VERTEX module is what
-          // breaks a pipeline on its own (airconv VS + Apple MSL PS still gets
-          // AGXMetal13_3 Code=3), so it is the half that has no reference.
           struct VSOut {
             float4 position  [[position]];
             float4 texcoord0;
@@ -289,18 +262,10 @@ jobs:
             return o;
           }
           MSL
-          # -std is version-suffixed per iOS generation; take the first the
-          # installed toolchain accepts so this never depends on the runner image.
           for STD in ios-metal2.4 ios-metal2.3 ios-metal2.2 ios-metal2.1 ios-metal2.0; do
             if xcrun -sdk iphoneos metal -std="$STD" -c "$OUT/ref_texture.metal" \
                  -o "$OUT/ref_texture.air" 2> "$OUT/ref_texture.err"; then
               echo "compiled with -std=$STD" | tee "$OUT/ref_texture.std"
-              # And the same module as TEXT.  llvm-nm lists the entry points of the
-              # .air but nothing else, and metadata is where airconv's module
-              # differs from Apple's (its texture argument is written with
-              # air.location_index 128, while the hand-written MSL argument buffer
-              # that this device accepts numbers it 0).  Apple's metal frontend is
-              # clang, so -emit-llvm -S prints exactly that module.
               xcrun -sdk iphoneos metal -std="$STD" -emit-llvm -S \
                     "$OUT/ref_texture.metal" -o "$OUT/ref_texture.ll" \
                     2> "$OUT/ref_texture.ll.err" || \
@@ -314,18 +279,18 @@ jobs:
 
       - name: Check Homebrew download changes
         id: brew-after
-        if: success() && env.APP_ONLY != '1'
+        if: success()
         run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py downloads ~/Library/Caches/Homebrew/downloads)" >> "$GITHUB_OUTPUT"
 
-      - name: Save Homebrew downloads before native build
-        if: success() && env.APP_ONLY != '1' && steps.brew-before.outputs.fingerprint != steps.brew-after.outputs.fingerprint
+      - name: Save Homebrew downloads
+        if: success() && steps.brew-before.outputs.fingerprint != steps.brew-after.outputs.fingerprint
         uses: actions/cache/save@v4
         with:
           path: ~/Library/Caches/Homebrew/downloads
           key: ${{ steps.brew-cache.outputs.cache-primary-key }}
 
-      - name: Save downloaded llvm-mingw before native build
-        if: success() && env.APP_ONLY != '1' && steps.mingw-cache.outputs.cache-hit != 'true'
+      - name: Save downloaded llvm-mingw
+        if: success() && steps.mingw-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
@@ -334,8 +299,8 @@ jobs:
       - name: toolchains（GnuTLS / FFmpeg / freetype）
         run: tools/ci/build-all.sh toolchains
 
-      - name: Save completed dependencies before FEX and Wine
-        if: success() && env.APP_ONLY != '1' && steps.toolchains-cache.outputs.cache-hit != 'true'
+      - name: Save completed toolchains
+        if: success() && steps.toolchains-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -348,193 +313,66 @@ jobs:
             app/Madeira/libavutil.a
           key: ${{ steps.toolchains-cache.outputs.cache-primary-key }}
 
-      - name: Initialize FEX checkout before restoring build outputs
-        run: git submodule update --init --depth 1 -- FEX
-
-      - name: Restore FEX incremental build
-        id: fex-build-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
+      - name: Upload toolchains & vcruntime artifact
+        uses: actions/upload-artifact@v4
         with:
-          path: FEX/build-ios
-          key: fex-build-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.fexsha.outputs.sha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
-
-      - name: Restore FEX WoW64 module build
-        id: fex-wow64-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          # 32 位 CPU 后端（libwow64fex.dll → aarch64-windows/xtajit.dll）现在由
-          # build/fex-wow64/build.sh 从 pinned FEX 源码构建，key 里带上 build-all.sh
-          # 的哈希，补丁一改就必然重建。
-          path: FEX/build-wow64
-          key: fex-wow64-ios15.6-${{ runner.arch }}-${{ steps.fexsha.outputs.sha }}-${{ hashFiles('build/fex-wow64/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
-
-      - name: Restore FEX ARM64EC module build
-        id: fex-arm64ec-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          # 64 位 CPU 后端（libarm64ecfex.dll → arm64ec-windows/xtajit64.dll）同样
-          # 由 build/fex-arm64ec/build.sh 从 pinned FEX 源码构建，key 带上两个
-          # build 脚本的哈希（build-all.sh 里有 FEX 的 CI 侧补丁）。
-          path: FEX/build-arm64ec
-          key: fex-arm64ec-ios15.6-${{ runner.arch }}-${{ steps.fexsha.outputs.sha }}-${{ hashFiles('build/fex-arm64ec/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
-
-      - name: native（FEXCore）
-        id: native
-        run: tools/ci/build-all.sh native
-
-      - name: Save FEX checkout before later stages
-        if: success() && steps.fex-source-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
+          name: ci-toolchains
           path: |
-            FEX
-            .git/modules/FEX
-          key: ${{ steps.fex-source-cache.outputs.cache-primary-key }}
+            toolchains/gnutls-ios
+            toolchains/ffmpeg-ios
+            build/freetype-ios/build
+            app/Madeira/libavformat.a
+            app/Madeira/libavcodec.a
+            app/Madeira/libswresample.a
+            app/Madeira/libavutil.a
+            app/Madeira/x86_64-vcruntime
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Save completed FEX build before Wine
-        if: success() && env.APP_ONLY != '1' && steps.fex-build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+      - name: Upload llvm-mingw artifact
+        uses: actions/upload-artifact@v4
         with:
-          path: FEX/build-ios
-          key: ${{ steps.fex-build-cache.outputs.cache-primary-key }}
+          name: ci-mingw
+          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Save FEX WoW64 module build
-        if: success() && env.APP_ONLY != '1' && steps.fex-wow64-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+      - name: Upload deps logs
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          path: FEX/build-wow64
-          key: ${{ steps.fex-wow64-cache.outputs.cache-primary-key }}
+          name: ci-logs-deps
+          path: ci-logs/
+          if-no-files-found: ignore
 
-      - name: Save FEX ARM64EC module build
-        if: success() && env.APP_ONLY != '1' && steps.fex-arm64ec-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+  pairing:
+    name: Pairing (Rust)
+    needs: plan
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
         with:
-          path: FEX/build-arm64ec
-          key: ${{ steps.fex-arm64ec-cache.outputs.cache-primary-key }}
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
 
-      - name: Check compilation cache changes
-        id: ccache-after
-        if: success() && env.APP_ONLY != '1'
-        run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
-
-      - name: Save FEX compilation cache before Wine
-        if: success() && env.APP_ONLY != '1' && steps.ccache-before.outputs.fingerprint != steps.ccache-after.outputs.fingerprint
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
-
-      - name: Resolve Wine build inputs
-        id: wine-inputs
-        if: env.APP_ONLY != '1'
-        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore completed Wine native libraries and generated headers
-        id: wine-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            wine/build-macos
-            wine/build-arm64ec
-            app/Madeira/libntdll_unix.a
-            app/Madeira/libwineserver.a
-            app/Madeira/libwin32u_unix.a
-          key: wine-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ steps.wine-inputs.outputs.key }}
-
-      - name: wine（configure + unix 侧静态库）
-        id: wine
-        if: steps.wine-cache.outputs.cache-hit != 'true'
-        run: tools/ci/build-all.sh wine
-
-      - name: Save completed Wine before later stages
-        if: success() && env.APP_ONLY != '1' && steps.wine-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            wine/build-macos
-            wine/build-arm64ec
-            app/Madeira/libntdll_unix.a
-            app/Madeira/libwineserver.a
-            app/Madeira/libwin32u_unix.a
-          key: ${{ steps.wine-cache.outputs.cache-primary-key }}
-
-      # 64 位 PE ntdll（arm64ec-windows/ntdll.dll）。
-      #
-      # 它由 build/wine-pe/build-ntdll.sh 从 wine 子模块构建，而那个构建的前提是
-      # tools/ci/build-all.sh 先给 wine/dlls/ntdll/signal_arm64ec.c 打过补丁。
-      # 所以 key 必须带上 build-all.sh 的哈希 —— 否则"补丁改了、缓存命中、构建被
-      # 跳过"会静默发出一份未经补丁的旧 ntdll（4589017 的 nightly 就是这样丢掉了
-      # arm64x_check_call 的地板护栏，而 CI 全绿）。构建步骤不被 cache 命中跳过，
-      # 与上面 WoW64 loader 的三步写法一致；脚本自己会断言补丁在场。
-      - name: Restore the arm64ec PE ntdll
-        id: wine-pe-ntdll-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: app/Madeira/arm64ec-windows/ntdll.dll
-          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh') }}
-
-      # Now that the DLL has a cache key of its own, skip the build on a hit.  The
-      # key covers every input that produces it: build/wine-pe/build-ntdll.sh,
-      # tools/ci/build-all.sh -- which is where the wine source patch that the
-      # build asserts on lives, so a patch change invalidates it even when the
-      # patch is for something else -- and the pinned wine SHA.  The build used to
-      # run unconditionally because that guarantee did not exist yet; it does now,
-      # and the step costs 1.4 minutes of every run.
-      - name: Build the arm64ec PE ntdll (arm64x_check_call floor guard)
-        if: env.APP_ONLY != '1' && steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
         run: |
-          export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
-          bash build/wine-pe/build-ntdll.sh > >(tee ci-logs/wine-pe-ntdll.log) 2>&1
-
-      - name: Save the arm64ec PE ntdll
-        if: success() && env.APP_ONLY != '1' && steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: app/Madeira/arm64ec-windows/ntdll.dll
-          key: ${{ steps.wine-pe-ntdll-cache.outputs.cache-primary-key }}
-
-      # 32 位（WoW64）宿主 ntdll 必须和我们的原生层配套：上游那份成品假设
-      # "原生层已经先分配 native TLS"，而 iOS 版 alloc_thread_tls 发生得更晚，
-      # 于是 FEX 的 CPU 后端一初始化就读到 NULL（libwow64fex+0x1b2a88）。
-      # build/wine-wow64/prepare.py 把 Wine 的 init_wow64 改成"先分配 TLS、
-      # 再加载 CPU 后端"，并把 iOS unwind-stall 守卫从 3 步放宽到 4096 步
-      # （32 位 C++ 抛出会在第 4 步自然结束，判早了会把伪进程直接拆掉）。
-      - name: Restore native WoW64 loader build
-        id: wow64-loader-cache
-        if: env.APP_ONLY != '1'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            build/wine-wow64/output
-            app/Madeira/aarch64-windows/ntdll.dll
-          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
-
-      - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
-        if: env.APP_ONLY != '1' && steps.wow64-loader-cache.outputs.cache-hit != 'true'
-        run: bash build/wine-wow64/build.sh > >(tee ci-logs/wine-wow64-loader.log) 2>&1
-
-      - name: Save native WoW64 loader build
-        if: success() && env.APP_ONLY != '1' && steps.wow64-loader-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            build/wine-wow64/output
-            app/Madeira/aarch64-windows/ntdll.dll
-          key: ${{ steps.wow64-loader-cache.outputs.cache-primary-key }}
-
-      - name: Resolve Rust version
-        id: rust-version
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' }}
-        run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
 
       - name: Cache pairing dependencies
         id: pairing-cache
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -542,16 +380,17 @@ jobs:
             build/rppairing-ios/target
             app/Madeira/libmadeira_rppairing.a
             app/Madeira/legal/LICENSES-rppairing-crates.txt
-          key: pairing-v2-ios15.6-${{ runner.arch }}-${{ steps.rust-version.outputs.version }}-${{ steps.deps.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
+          key: pairing-v2-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.rust_version }}-${{ needs.plan.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
 
       - name: Pairing library（真实 iOS 静态库）
         id: pairing
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' && steps.pairing-cache.outputs.cache-hit != 'true' }}
+        if: steps.pairing-cache.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ci-logs
           rustup target add aarch64-apple-ios
           bash build/rppairing-ios/build.sh > >(tee ci-logs/rppairing.log) 2>&1
 
-      - name: Save completed pairing before later stages
+      - name: Save completed pairing
         if: ${{ !cancelled() && steps.pairing.outcome == 'success' && steps.pairing-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
@@ -562,24 +401,61 @@ jobs:
             app/Madeira/legal/LICENSES-rppairing-crates.txt
           key: ${{ steps.pairing-cache.outputs.cache-primary-key }}
 
+      - name: Upload pairing artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-pairing
+          path: |
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  llvm:
+    name: LLVM for DXMT
+    needs: plan
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
       - name: Restore iOS LLVM
         id: llvm-cache
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' }}
         uses: actions/cache/restore@v4
         with:
           path: |
             toolchains/llvm-project
             toolchains/llvm-host-build
             toolchains/llvm-ios-build
-          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ steps.deps.outputs.xcode }}
+          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ needs.plan.outputs.xcode }}
           restore-keys: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}
 
       - name: LLVM for DXMT（host tablegen + iOS shader libraries）
         id: llvm
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.deps.outcome == 'success' }}
-        run: bash build/llvm-ios/build.sh > >(tee ci-logs/llvm-ios.log) 2>&1
+        run: |
+          mkdir -p ci-logs
+          brew install cmake ninja || true
+          bash build/llvm-ios/build.sh > >(tee ci-logs/llvm-ios.log) 2>&1
 
-      - name: Save completed iOS LLVM before DXMT
+      - name: Save completed iOS LLVM
         if: ${{ !cancelled() && steps.llvm.outcome == 'success' && steps.llvm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
@@ -589,66 +465,426 @@ jobs:
             toolchains/llvm-ios-build
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
-      - name: Resolve DXMT SHA
-        id: dxmtsha
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' }}
-        run: echo "sha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+      - name: Upload LLVM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-llvm
+          path: |
+            toolchains/llvm-project
+            toolchains/llvm-host-build
+            toolchains/llvm-ios-build
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
 
-      # Every file in build/dxmt-ios/ is an input to the archive, so the key takes
-      # the whole directory.  Naming files one by one is how the probe's
-      # airconv_probe.cpp / metal_probe.mm were left out: the cache kept returning
-      # an archive built without them and CI stayed green.  (Nothing generated lives
-      # at this level -- obj/, compat-src/ and the .a files are ignored and absent
-      # on a fresh runner, so '**' sees exactly the checked-in sources.)
+  fex:
+    name: FEXCore (iOS + WoW64 + ARM64EC)
+    needs: [plan, deps]
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
+      - name: Download llvm-mingw
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-mingw
+          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+
+      - name: Cache ccache（FEX 编译缓存）
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-macos26-v2-${{ runner.arch }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-macos26-v2-${{ runner.arch }}-
+            ${{ runner.arch == 'X64' && format('ccache-macos26-v1-{0}-', hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py')) || 'ccache-macos26-ARM64-v1-' }}
+
+      - name: Record restored compilation cache contents
+        id: ccache-before
+        run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache FEX 子模块
+        id: fex-source-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            FEX
+            .git/modules/FEX
+          key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', needs.plan.outputs.fexsha) || format('fex-submodule-ARM64-{0}', needs.plan.outputs.fexsha) }}
+
+      - name: Initialize FEX checkout before restoring build outputs
+        run: git submodule update --init --depth 1 -- FEX
+
+      - name: Restore FEX incremental build
+        id: fex-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: FEX/build-ios
+          key: fex-build-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
+
+      - name: Restore FEX WoW64 module build
+        id: fex-wow64-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: FEX/build-wow64
+          key: fex-wow64-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-wow64/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
+
+      - name: Restore FEX ARM64EC module build
+        id: fex-arm64ec-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: FEX/build-arm64ec
+          key: fex-arm64ec-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-arm64ec/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
+
+      - name: native（FEXCore）
+        id: native
+        run: |
+          brew install cmake ninja ccache || true
+          tools/ci/build-all.sh native
+
+      - name: Save FEX checkout
+        if: success() && steps.fex-source-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            FEX
+            .git/modules/FEX
+          key: ${{ steps.fex-source-cache.outputs.cache-primary-key }}
+
+      - name: Save completed FEX build
+        if: success() && steps.fex-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: FEX/build-ios
+          key: ${{ steps.fex-build-cache.outputs.cache-primary-key }}
+
+      - name: Save FEX WoW64 module build
+        if: success() && steps.fex-wow64-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: FEX/build-wow64
+          key: ${{ steps.fex-wow64-cache.outputs.cache-primary-key }}
+
+      - name: Save FEX ARM64EC module build
+        if: success() && steps.fex-arm64ec-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: FEX/build-arm64ec
+          key: ${{ steps.fex-arm64ec-cache.outputs.cache-primary-key }}
+
+      - name: Check compilation cache changes
+        id: ccache-after
+        if: success()
+        run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
+
+      - name: Save FEX compilation cache
+        if: success() && steps.ccache-before.outputs.fingerprint != steps.ccache-after.outputs.fingerprint
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Upload FEX artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fex
+          path: |
+            app/Madeira/libFEXCore*.a
+            app/Madeira/aarch64-windows/xtajit.dll
+            app/Madeira/arm64ec-windows/xtajit64.dll
+          if-no-files-found: error
+          retention-days: 1
+
+  wine:
+    name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
+    needs: [plan, deps]
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
+      - name: Download toolchains
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-toolchains
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Download llvm-mingw
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-mingw
+          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+
+      - name: Resolve Wine build inputs
+        id: wine-inputs
+        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore completed Wine native libraries and generated headers
+        id: wine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+            app/Madeira/libntdll_unix.a
+            app/Madeira/libwineserver.a
+            app/Madeira/libwin32u_unix.a
+          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+
+      - name: wine（configure + unix 侧静态库）
+        id: wine
+        if: steps.wine-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-logs
+          brew install bison flex mingw-w64 || true
+          tools/ci/build-all.sh wine
+
+      - name: Save completed Wine
+        if: success() && steps.wine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+            app/Madeira/libntdll_unix.a
+            app/Madeira/libwineserver.a
+            app/Madeira/libwin32u_unix.a
+          key: ${{ steps.wine-cache.outputs.cache-primary-key }}
+
+      - name: Restore the arm64ec PE ntdll
+        id: wine-pe-ntdll-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/Madeira/arm64ec-windows/ntdll.dll
+          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh') }}
+
+      - name: Build the arm64ec PE ntdll (arm64x_check_call floor guard)
+        if: steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-logs
+          brew install bison flex || true
+          export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
+          bash build/wine-pe/build-ntdll.sh > >(tee ci-logs/wine-pe-ntdll.log) 2>&1
+
+      - name: Save the arm64ec PE ntdll
+        if: success() && steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/Madeira/arm64ec-windows/ntdll.dll
+          key: ${{ steps.wine-pe-ntdll-cache.outputs.cache-primary-key }}
+
+      - name: Restore native WoW64 loader build
+        id: wow64-loader-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/wine-wow64/output
+            app/Madeira/aarch64-windows/ntdll.dll
+          key: wow64-loader-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
+
+      - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
+        if: steps.wow64-loader-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-logs
+          bash build/wine-wow64/build.sh > >(tee ci-logs/wine-wow64-loader.log) 2>&1
+
+      - name: Save native WoW64 loader build
+        if: success() && steps.wow64-loader-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/wine-wow64/output
+            app/Madeira/aarch64-windows/ntdll.dll
+          key: ${{ steps.wow64-loader-cache.outputs.cache-primary-key }}
+
+      - name: Madeira Dock host（dockhost.exe）
+        run: |
+          mkdir -p ci-logs
+          bash build/madeira-dock/build.sh > >(tee ci-logs/dockhost.log) 2>&1
+
+      - name: Wine builtins the farm needs（dxva2）
+        run: |
+          mkdir -p ci-logs
+          bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
+
+      - name: Upload Wine artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-wine
+          path: |
+            app/Madeira/libntdll_unix.a
+            app/Madeira/libwineserver.a
+            app/Madeira/libwin32u_unix.a
+            app/Madeira/arm64ec-windows/ntdll.dll
+            app/Madeira/aarch64-windows/ntdll.dll
+            app/Madeira/dockhost.exe
+            app/Madeira/arm64ec-windows/dxva2.dll
+            app/Madeira/aarch64-windows/dxva2.dll
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Upload Wine logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-wine
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  dxmt:
+    name: DXMT & 32-bit WoW64 Runtime
+    needs: [plan, deps, llvm, fex, wine]
+    if: env.APP_ONLY != '1'
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
+      - name: Download LLVM
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-llvm
+          path: /Users/runner/work/Madeira/Madeira/toolchains
+
+      - name: Download llvm-mingw
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-mingw
+          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+
       - name: Restore completed DXMT
         id: dxmt-cache
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' }}
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/libdxmt_combined.a
-          key: dxmt-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.dxmtsha.outputs.sha }}-${{ steps.fexsha.outputs.sha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
+          key: dxmt-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
 
       - name: DXMT（真实图形静态库）
         id: dxmt
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' && steps.dxmt-cache.outputs.cache-hit != 'true' }}
-        run: bash build/dxmt-ios/build.sh > >(tee ci-logs/dxmt.log) 2>&1
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-logs
+          bash build/dxmt-ios/build.sh > >(tee ci-logs/dxmt.log) 2>&1
 
-      - name: Save completed DXMT before App
+      - name: Save completed DXMT
         if: ${{ !cancelled() && steps.dxmt.outcome == 'success' && steps.dxmt-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: app/Madeira/libdxmt_combined.a
           key: ${{ steps.dxmt-cache.outputs.cache-primary-key }}
 
-      # 32 位（i386）那一半也从 pinned wine 源码构建：C++ 异常是跨
-      # "i386 DLL ↔ aarch64 宿主 ntdll" 传递的，两半必须同源。混着用的时候
-      # （宿主 ntdll 自编 + i386 用上游成品）32 位抛出会带着一个退化上下文
-      # （pc=0）进宿主 ntdll，处理函数搜索原地打转。
+      - name: Restore the rebuilt DXMT PE d3d11.dll
+        id: dxmt-pe-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/arm64ec-windows/d3d11.dll
+            app/Madeira/arm64ec-windows/d3d9.dll
+          key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
+
+      - name: DXMT PE（arm64ec d3d11.dll，内嵌库编成 iOS Metal）
+        id: dxmt-pe
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-logs
+          brew install meson ninja || true
+          bash build/dxmt-pe/build.sh > >(tee ci-logs/dxmt-pe.log) 2>&1
+
+      - name: Save the rebuilt DXMT PE d3d11.dll
+        if: ${{ !cancelled() && steps.dxmt-pe-cache.outputs.cache-hit != 'true' && steps.dxmt-pe.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app/Madeira/arm64ec-windows/d3d11.dll
+            app/Madeira/arm64ec-windows/d3d9.dll
+          key: ${{ steps.dxmt-pe-cache.outputs.cache-primary-key }}
+
+      - name: Verify the DXMT PE d3d11.dll (also on a cache hit)
+        run: |
+          for dll in d3d11 d3d9; do
+            python3 build/dxmt-pe/verify-metallib.py "app/Madeira/arm64ec-windows/$dll.dll"
+          done
+
       - name: Restore 32-bit Windows runtime
         id: wow64-cache
-        if: success() && env.APP_ONLY != '1'
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ steps.dxmtsha.outputs.sha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
 
       - name: Restore incremental 32-bit build
         id: wow64-build-cache
-        if: success() && env.APP_ONLY != '1' && steps.wow64-cache.outputs.cache-hit != 'true'
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
             wine/build-i386
             dxmt/build-pe-i386
-          key: wine-i386-build-v3-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ hashFiles('build/wine-i386/build.sh') }}
-          restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-
+          key: wine-i386-build-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-
 
       - name: Build 32-bit Windows runtime (Wine i386 + DXMT i386)
         id: wow64
-        if: success() && env.APP_ONLY != '1' && steps.wow64-cache.outputs.cache-hit != 'true'
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ci-logs
+          brew install meson ninja bison flex || true
           export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$PATH"
-          brew install meson ninja
           bash build/wine-i386/build.sh > >(tee ci-logs/wine-i386.log) 2>&1
           python3 tools/ci/verify-wow64.py app/Madeira
 
@@ -662,109 +898,144 @@ jobs:
           key: ${{ steps.wow64-build-cache.outputs.cache-primary-key }}
 
       - name: Save completed 32-bit Windows runtime
-        if: success() && env.APP_ONLY != '1' && steps.wow64-cache.outputs.cache-hit != 'true'
+        if: success() && steps.wow64-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: app/Madeira/i386-windows
           key: ${{ steps.wow64-cache.outputs.cache-primary-key }}
 
       - name: Verify 32-bit Windows runtime
-        if: success() && env.APP_ONLY != '1'
+        if: success()
         run: python3 tools/ci/verify-wow64.py app/Madeira
 
-      # The app cache hands back a linked Madeira.debug.dylib, and restoring it
-      # when the archives it was linked from have changed is how a fixed build
-      # ships an old binary (that happened: the guard for MTLCopyAllDevices was
-      # missing from an IPA that should have carried it).  Content-hash the
-      # archives the link consumes and make them part of the key, so any change
-      # there invalidates the prefix restore.
-      - name: Fingerprint the staged native libraries (recorded, no longer in the key)
+      - name: Upload DXMT & WoW64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-dxmt
+          path: |
+            app/Madeira/libdxmt_combined.a
+            app/Madeira/arm64ec-windows/d3d11.dll
+            app/Madeira/arm64ec-windows/d3d9.dll
+            app/Madeira/i386-windows
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload DXMT logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-dxmt
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  app:
+    name: Build App & Publish IPA
+    needs: [plan, deps, pairing, fex, wine, dxmt]
+    if: >-
+      always()
+      && needs.plan.result == 'success'
+      && (
+        env.APP_ONLY == '1'
+        || (
+          needs.deps.result == 'success'
+          && needs.pairing.result == 'success'
+          && needs.fex.result == 'success'
+          && needs.wine.result == 'success'
+          && needs.dxmt.result == 'success'
+        )
+      )
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+          mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
+
+      - name: Download toolchains & vcruntime
+        if: env.APP_ONLY != '1'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-toolchains
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Download pairing
+        if: env.APP_ONLY != '1'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-pairing
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Download FEX
+        if: env.APP_ONLY != '1'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-fex
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Download Wine
+        if: env.APP_ONLY != '1'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-wine
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Download DXMT & WoW64
+        if: env.APP_ONLY != '1'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-dxmt
+          path: /Users/runner/work/Madeira/Madeira
+
+      - name: Touch staged PE DLLs so Xcode copies them
+        if: env.APP_ONLY != '1'
+        run: |
+          for dll in d3d11 d3d9; do
+            touch "app/Madeira/arm64ec-windows/$dll.dll"
+          done
+
+      - name: Fingerprint the staged native libraries
         id: native-fingerprint
         run: |
           sha="$(LC_ALL=C sha256sum app/Madeira/*.a | LC_ALL=C sha256sum | cut -d' ' -f1)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "staged native libraries fingerprint: $sha"
 
-      - name: Restore App incremental build
+      - name: Restore App incremental build (with Xcode CAS cache)
         id: app-cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            # Intermediates only: caching Build/Products would cache the linked
-            # dylib and the copied bundles, which is exactly how a fixed binary
-            # failed to ship once.  The compile products still come back, so the
-            # link and the copy phases just run again -- that is the point.
             ci-DD/Madeira-DD/Build/Intermediates.noindex
             ci-DD/Madeira-DD/ModuleCache.noindex
             ci-DD/Madeira-DD/SDKStatCaches.noindex
             ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
-          key: app-v3-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.channel.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ steps.dxmtsha.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.channel.outputs.configuration }}-${{ env.APP_ONLY }}-
+          key: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ needs.plan.outputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-
 
       - name: Verify committed upstream compatibility layers
         run: python3 tools/ci/verify-upstream-compat.py app/Madeira
 
-      - name: Restore the rebuilt DXMT PE d3d11.dll
-        id: dxmt-pe-cache
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' }}
-        uses: actions/cache/restore@v4
-        with:
-          # Exact key only, no restore-keys: this DLL is shipped inside the IPA, and
-          # a prefix hit could hand back one built from older sources.  A miss just
-          # rebuilds, which is what every run did before this cache existed (the step
-          # costs 2m09s of each build).
-          path: |
-            app/Madeira/arm64ec-windows/d3d11.dll
-            app/Madeira/arm64ec-windows/d3d9.dll
-          key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ steps.deps.outputs.xcode }}-${{ steps.native.outputs.wine-sha }}-${{ steps.dxmtsha.outputs.sha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
-
-      - name: DXMT PE（arm64ec d3d11.dll，内嵌库编成 iOS Metal）
-        id: dxmt-pe
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' && steps.dxmt-pe-cache.outputs.cache-hit != 'true' }}
-        run: bash build/dxmt-pe/build.sh > >(tee ci-logs/dxmt-pe.log) 2>&1
-
-      - name: Save the rebuilt DXMT PE d3d11.dll
-        if: ${{ !cancelled() && steps.dxmt-pe-cache.outputs.cache-hit != 'true' && steps.dxmt-pe.outcome == 'success' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            app/Madeira/arm64ec-windows/d3d11.dll
-            app/Madeira/arm64ec-windows/d3d9.dll
-          key: ${{ steps.dxmt-pe-cache.outputs.cache-primary-key }}
-
-      - name: Verify the DXMT PE d3d11.dll (also on a cache hit)
-        # The build script checks its own output, but a cache hit skips the build, so
-        # check the restored file too.  The touch keeps the app stage copying this
-        # DLL into the bundle even when DerivedData came back from the app cache.
-        if: ${{ !cancelled() && env.APP_ONLY != '1' && steps.native.outcome == 'success' && steps.llvm.outcome == 'success' }}
-        run: |
-          for dll in d3d11 d3d9; do
-            python3 build/dxmt-pe/verify-metallib.py "app/Madeira/arm64ec-windows/$dll.dll"
-            touch "app/Madeira/arm64ec-windows/$dll.dll"
-          done
-
-      # dockhost.exe used to be a committed binary and nothing rebuilt it, so the
-      # console-window hide added to build/madeira-dock/console-quiet.c never
-      # reached a device and the Dock's console stayed on the guest desktop next
-      # to the game (BaldrSky 2026-10-28: a 1545x434 window over an 800x600
-      # desktop = the strip to the right of the picture).
-      - name: Madeira Dock host（dockhost.exe）
-        if: ${{ !cancelled() && env.APP_ONLY != '1' }}
-        run: bash build/madeira-dock/build.sh > >(tee ci-logs/dockhost.log) 2>&1
-
-      # A game that imports a Wine builtin the farm lacks cannot start at all:
-      # amehazu.exe imports dxva2.dll ("import_dll Library dxva2.dll ... not
-      # found", 2026-10-29). Wine's dxva2 is a small builtin; build it into the
-      # farm here. Add names to this list when another game names one.
-      - name: Wine builtins the farm needs（dxva2）
-        if: ${{ !cancelled() && env.APP_ONLY != '1' }}
-        run: bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
-
       - name: app（xcodebuild 编译冒烟）
         id: app
         env:
-          MADEIRA_CONFIG: ${{ steps.channel.outputs.configuration }}
-          MADEIRA_DEBUG_DYLIB: ${{ steps.channel.outputs.debug_dylib }}
+          MADEIRA_CONFIG: ${{ needs.plan.outputs.configuration }}
+          MADEIRA_DEBUG_DYLIB: ${{ needs.plan.outputs.debug_dylib }}
         run: tools/ci/build-all.sh app
 
       - name: Save App incremental build
@@ -772,10 +1043,6 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            # Intermediates only: caching Build/Products would cache the linked
-            # dylib and the copied bundles, which is exactly how a fixed binary
-            # failed to ship once.  The compile products still come back, so the
-            # link and the copy phases just run again -- that is the point.
             ci-DD/Madeira-DD/Build/Intermediates.noindex
             ci-DD/Madeira-DD/ModuleCache.noindex
             ci-DD/Madeira-DD/SDKStatCaches.noindex
@@ -785,15 +1052,8 @@ jobs:
         if: success() && env.APP_ONLY != '1'
         run: |
           DD="$GITHUB_WORKSPACE/ci-DD/Madeira-DD"
-          APP="$DD/Build/Products/${{ steps.channel.outputs.configuration }}-iphoneos/Madeira.app"
+          APP="$DD/Build/Products/${{ needs.plan.outputs.configuration }}-iphoneos/Madeira.app"
           if [ -x "$APP/Madeira" ]; then
-            # Upstream v0.1.3 structure, read off the shipped IPA: `Madeira` is
-            # a thin launcher that loads `@rpath/Madeira.debug.dylib`, and the
-            # launcher itself carries the app entitlements -- upstream's thin
-            # `Madeira` holds increased-memory-limit + get-task-allow while
-            # `Madeira.debug.dylib` has no entitlements blob at all.  Process
-            # entitlements come from the main executable, so sign the nested
-            # Mach-O first and put the entitlement set on the launcher.
             for nested in \
               "$APP/Madeira.debug.dylib" \
               "$APP/__preview.dylib" \
@@ -823,8 +1083,8 @@ jobs:
           PY
             mkdir -p ipa/Payload
             ditto "$APP" ipa/Payload/Madeira.app
-            (cd ipa && zip -qry "${{ steps.channel.outputs.file }}" Payload)
-            echo "IPA 大小: $(du -h "ipa/${{ steps.channel.outputs.file }}" | cut -f1)"
+            (cd ipa && zip -qry "${{ needs.plan.outputs.file }}" Payload)
+            echo "IPA 大小: $(du -h "ipa/${{ needs.plan.outputs.file }}" | cut -f1)"
           else
             echo "::error::没有成功链接的 Madeira 主二进制"
             exit 1
@@ -835,17 +1095,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Madeira-app-build
-          path: ipa/${{ steps.channel.outputs.file }}
+          path: ipa/${{ needs.plan.outputs.file }}
           if-no-files-found: ignore
 
-      # nightly 预发布: 照 Verviewer 的模式（删旧 nightly → 建新预发布）。
-      # 仅完整流水线（APP_ONLY=0）发布——app-only 构建链接的是空桩原生库，
-      # 产物不可运行，发出去会误导人。Phase 4 完成后自动生效。
       - name: Delete the old release for this channel
         if: env.APP_ONLY != '1'
         uses: cb80/delrel@latest
         with:
-          tag: ${{ steps.channel.outputs.tag }}
+          tag: ${{ needs.plan.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true
 
@@ -853,12 +1110,12 @@ jobs:
         if: env.APP_ONLY != '1'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.channel.outputs.tag }}
-          name: ${{ steps.channel.outputs.title }}
+          tag_name: ${{ needs.plan.outputs.tag }}
+          name: ${{ needs.plan.outputs.title }}
           body: |
             ## 📦 下载 / Download
 
-            - 👉 **[${{ steps.channel.outputs.file }}](https://github.com/${{ github.repository }}/releases/download/${{ steps.channel.outputs.tag }}/${{ steps.channel.outputs.file }})**
+            - 👉 **[${{ needs.plan.outputs.file }}](https://github.com/${{ github.repository }}/releases/download/${{ needs.plan.outputs.tag }}/${{ needs.plan.outputs.file }})**
             - 🧾 **[对应源码（浏览）/ Corresponding source (tree)](https://github.com/${{ github.repository }}/tree/${{ github.sha }})**
             - ⬇️ **[对应源码（tar.gz） / Corresponding source (tar.gz)](https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz)**
 
@@ -884,33 +1141,9 @@ jobs:
             | 📝 提交 / Commit | [`${{ github.sha }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |
 
             ⚠️ 自动构建的夜间预览版，可能不稳定 / Automated nightly preview build.
-          prerelease: ${{ steps.channel.outputs.prerelease }}
+          prerelease: ${{ needs.plan.outputs.prerelease }}
           draft: false
-          files: ipa/${{ steps.channel.outputs.file }}
-
-      # 每轮打印一次缓存命中情况：构建变慢时先看这一段，能立刻分清
-      # 「代码真的变了」还是「缓存键写太粗，无故重编」。
-      - name: Cache report（本轮缓存命中情况）
-        if: always() && !cancelled()
-        run: |
-          echo "== 缓存命中（true 表示复用，空表示本次重建）=="
-          echo "toolchains      ${{ steps.toolchains-cache.outputs.cache-hit }}"
-          echo "fex-source      ${{ steps.fex-source-cache.outputs.cache-hit }}"
-          echo "mingw           ${{ steps.mingw-cache.outputs.cache-hit }}"
-          echo "brew            ${{ steps.brew-cache.outputs.cache-hit }}"
-          echo "fex-build       ${{ steps.fex-build-cache.outputs.cache-hit }}"
-          echo "fex-wow64       ${{ steps.fex-wow64-cache.outputs.cache-hit }}"
-          echo "fex-arm64ec     ${{ steps.fex-arm64ec-cache.outputs.cache-hit }}"
-          echo "wine            ${{ steps.wine-cache.outputs.cache-hit }}"
-          echo "wine-pe-ntdll   ${{ steps.wine-pe-ntdll-cache.outputs.cache-hit }}"
-          echo "wow64-loader    ${{ steps.wow64-loader-cache.outputs.cache-hit }}"
-          echo "pairing         ${{ steps.pairing-cache.outputs.cache-hit }}"
-          echo "llvm            ${{ steps.llvm-cache.outputs.cache-hit }}"
-          echo "dxmt            ${{ steps.dxmt-cache.outputs.cache-hit }}"
-          echo "wow64-32bit     ${{ steps.wow64-cache.outputs.cache-hit }}"
-          echo "wow64-build     ${{ steps.wow64-build-cache.outputs.cache-hit }}"
-          echo "app             ${{ steps.app-cache.outputs.cache-hit }}"
-          echo "dxmt-pe         ${{ steps.dxmt-pe-cache.outputs.cache-hit }}"
+          files: ipa/${{ needs.plan.outputs.file }}
 
       - name: Collect native compiler diagnostics
         if: always()
