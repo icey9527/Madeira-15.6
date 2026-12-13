@@ -6817,6 +6817,29 @@ void server_init_process_done(void)
         else dprintf(STDERR_FILENO, "[Wine init_done] created suspended; waiting for the parent's resume\n");
     }
     {
+        const char *dock_inst = getenv( "MADEIRA_DOCK_INSTALLERS" );
+        if (dock_inst && dock_inst[0] == '0' && main_argc > 1 && main_argv[1])
+        {
+            const char *exe = main_argv[1];
+            const char *slash = strrchr( exe, '\\' );
+            const char *fslash = strrchr( exe, '/' );
+            const char *base = slash && (!fslash || slash > fslash) ? slash + 1 : (fslash ? fslash + 1 : exe);
+            static const char *const installers[] = {
+                "vcredist_x86.exe", "vcredist_x64.exe",
+                "vc_redist.x86.exe", "vc_redist.x64.exe",
+                "dxsetup.exe", "ueprereqsetup_x64.exe", "ueprereqsetup_x86.exe"
+            };
+            for (unsigned int i = 0; i < sizeof(installers) / sizeof(installers[0]); i++)
+            {
+                if (!strcasecmp( base, installers[i] ))
+                {
+                    dprintf( STDERR_FILENO, "[dock-installers] skipping child installer %s (exit=0, MADEIRA_DOCK_INSTALLERS=0)\n", exe );
+                    NtTerminateProcess( NtCurrentProcess(), 0 );
+                }
+            }
+        }
+    }
+    {
         extern void *pLdrInitializeThunk;
         extern void *pRtlUserThreadStart;
         extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
