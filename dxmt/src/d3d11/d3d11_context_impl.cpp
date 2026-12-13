@@ -4562,8 +4562,8 @@ public:
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       bool is_nv12 = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) != 0;
-      uint32_t uv_w = is_nv12 ? std::max(1u, cmd.DstSize.width >> 1) : 0;
-      uint32_t uv_h = is_nv12 ? std::max(1u, (cmd.DstSize.height + 1) >> 1) : 0;
+      uint32_t uv_w = is_nv12 ? std::max<uint32_t>(1u, (uint32_t)(cmd.DstSize.width >> 1)) : 0;
+      uint32_t uv_h = is_nv12 ? std::max<uint32_t>(1u, (uint32_t)((cmd.DstSize.height + 1) >> 1)) : 0;
       uint32_t uv_bpr = uv_w * 2;
       uint32_t uv_bytes = uv_bpr * uv_h;
       auto [staging_buffer, offset] =
@@ -4710,7 +4710,7 @@ public:
           cmd_cptex_uv.src_offset = src_offset + (size_t)SrcRowPitch * cmd.Dst.Height;
           cmd_cptex_uv.bytes_per_row = SrcRowPitch;
           cmd_cptex_uv.bytes_per_image = SrcDepthPitch;
-          cmd_cptex_uv.size = {std::max(1u, cmd.DstSize.width >> 1), std::max(1u, (cmd.DstSize.height + 1) >> 1),
+          cmd_cptex_uv.size = {std::max<uint32_t>(1u, (uint32_t)(cmd.DstSize.width >> 1)), std::max<uint32_t>(1u, (uint32_t)((cmd.DstSize.height + 1) >> 1)),
                                cmd.DstSize.depth};
           cmd_cptex_uv.dst = texture_uv;
           cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
