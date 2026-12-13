@@ -30,6 +30,7 @@ struct TextureViewDescriptor {
   uint32_t miplevelCount   : 4 = 1;
   uint32_t firstArraySlice : 12 = 0;
   uint32_t arraySize       : 12 = 1;
+  uint32_t plane           : 2 = 0;
   // Per-channel sample swizzle. Identity for every d3d11 view (the frontend
   // never sets it, and the defaults below are what TextureView already passed
   // to newTextureView unconditionally); the Direct3D 9 frontend needs the
@@ -107,8 +108,8 @@ public:
 
 public:
 
-  WMT::Texture texture() const {
-    return obj_;
+  WMT::Texture texture(uint32_t plane = 0) const {
+    return plane == 1 ? plane1_ : obj_;
   }
 
   // The Metal buffer a buffer-backed (linear) allocation wraps, or a null
@@ -145,6 +146,7 @@ private:
   TextureAllocation(TextureAllocation &&) = delete;
 
   WMT::Reference<WMT::Texture> obj_;
+  WMT::Reference<WMT::Texture> plane1_;
   WMT::Reference<WMT::Buffer> buffer_;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
@@ -187,6 +189,8 @@ public:
    * correct. */
   uint32_t mipBias() const { return mip_bias_; }
   void setMipBias(uint32_t bias) { mip_bias_ = bias; }
+  bool isNV12() const { return is_nv12_; }
+  void setNV12(bool nv12) { is_nv12_ = nv12; }
   /* ml1252: PHYSICAL levels a mipClampBC copy could not fill (its source level
    * was clamped away). Bit n = level n, any slice. Sampling skips a lost level
    * at the top (see TextureMetadata's caller) and UpdateTexture refills it from
@@ -308,6 +312,7 @@ private:
   void prepareAllocationViews(TextureAllocation* allocation);
 
   WMTTextureInfo info_;
+  bool is_nv12_ = false;
   uint32_t mip_bias_ = 0;          /* ml745, see mipBias() */
   std::atomic<uint32_t> lost_levels_{0}; /* ml1252, see lostLevels() */
   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */

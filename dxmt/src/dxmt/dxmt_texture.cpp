@@ -30,7 +30,8 @@ TextureView::TextureView(TextureAllocation *allocation, TextureViewKey key, Text
     gpuResourceID(0),
     allocation(allocation),
     key(key) {
-  auto parent = allocation->texture();
+  auto parent = allocation->texture(descriptor.plane);
+  assert(parent);
   texture = parent.newTextureView(
       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize, descriptor.swizzle, gpuResourceID
@@ -102,6 +103,8 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
     if (viewDescriptors_[i].firstArraySlice != descriptor.firstArraySlice)
       continue;
     if (viewDescriptors_[i].arraySize != descriptor.arraySize)
+      continue;
+    if (viewDescriptors_[i].plane != descriptor.plane)
       continue;
     if (!SwizzleEqual(viewDescriptors_[i].swizzle, descriptor.swizzle))
       continue;
@@ -197,6 +200,16 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
   auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
   ta->census_owner_ = MEMOWN_TEX_PRIVATE;                  /* ml677 */
   ta->census_bytes_ = mem_census_texture_bytes(info);
+  if (is_nv12_) {
+    WMTTextureInfo plane1_info = info;
+    plane1_info.pixel_format = WMTPixelFormatRG8Unorm;
+    plane1_info.width = std::max(1u, info.width >> 1);
+    plane1_info.height = std::max(1u, info.height >> 1);
+    plane1_info.mach_port = 0;
+    ta->plane1_ = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(plane1_info)
+                                                            : device_.newTexture(plane1_info);
+    ta->census_bytes_ += mem_census_texture_bytes(plane1_info);
+  }
   mem_census_add(MEMOWN_TEX_PRIVATE, ta->census_bytes_);
   return ta;
 }

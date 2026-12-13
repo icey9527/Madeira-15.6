@@ -224,6 +224,29 @@ ResourceInitializer::initWithZero(
 
   } while (0);
 
+  if (texture->isNV12()) {
+    uint32_t uv_w = std::max(1u, width_sub >> 1);
+    uint32_t uv_h = std::max(1u, (height_sub + 1) >> 1);
+    size_t uv_bpr = (size_t)uv_w * 2;
+    size_t uv_bytes = uv_bpr * uv_h;
+    do {
+      ALLOC_ZERO(zero_uv, uv_bytes);
+      RETAIN(allocation);
+      ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
+
+      copy_uv->type = WMTBlitCommandCopyFromBufferToTexture;
+      copy_uv->src = zero_uv;
+      copy_uv->src_offset = 0;
+      copy_uv->bytes_per_row = uv_bpr;
+      copy_uv->bytes_per_image = 0;
+      copy_uv->size = {uv_w, uv_h, 1};
+      copy_uv->dst = allocation->texture(1);
+      copy_uv->slice = slice;
+      copy_uv->level = level;
+      copy_uv->origin = {0, 0, 0};
+    } while (0);
+  }
+
   return current_seq_id_;
 }
 
@@ -635,6 +658,43 @@ ResourceInitializer::initWithData(
     copy->origin = {0, 0, 0};
 
   } while (0);
+
+  if (texture->isNV12()) {
+    uint32_t uv_w = std::max(1u, width_sub >> 1);
+    uint32_t uv_h = std::max(1u, (height_sub + 1) >> 1);
+    size_t uv_bpr_needed = (size_t)uv_w * 2;
+    size_t uv_total_bytes = uv_bpr_needed * uv_h;
+    const void *uv_data = ptr_add(data, row_pitch * height_sub);
+    if (upload_bytes_since_flush_ &&
+        upload_bytes_since_flush_ + uv_total_bytes > kResourceInitializerFlushThreshold)
+      flushInternal();
+    do {
+      RETAIN(allocation);
+      ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
+      ALLOC_GPU(temp_uv, uv_total_bytes);
+
+      if (row_pitch != uv_bpr_needed) {
+        size_t uv_valid = std::min(row_pitch, uv_bpr_needed);
+        for (uint32_t row = 0; row < uv_h; row++) {
+          temp_uv.updateContents(temp_uv_offset + row * uv_bpr_needed,
+                                 ptr_add(uv_data, row * row_pitch), uv_valid);
+        }
+      } else {
+        temp_uv.updateContents(temp_uv_offset, uv_data, uv_total_bytes);
+      }
+
+      copy_uv->type = WMTBlitCommandCopyFromBufferToTexture;
+      copy_uv->src = temp_uv;
+      copy_uv->src_offset = temp_uv_offset;
+      copy_uv->bytes_per_row = uv_bpr_needed;
+      copy_uv->bytes_per_image = 0;
+      copy_uv->size = {uv_w, uv_h, 1};
+      copy_uv->dst = allocation->texture(1);
+      copy_uv->slice = slice;
+      copy_uv->level = level;
+      copy_uv->origin = {0, 0, 0};
+    } while (0);
+  }
 
   return current_seq_id_;
 }

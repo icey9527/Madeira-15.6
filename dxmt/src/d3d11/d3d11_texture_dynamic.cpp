@@ -140,11 +140,16 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
   }
 
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+    if (finalDesc.Format == DXGI_FORMAT_NV12)
+      texture->setNV12(true);
+  }
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
   if (pInitialData) {
     auto default_allocation = texture->allocate(flags);
-    InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+    InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData,
+                          default_allocation->texture(1));
     texture->rename(std::move(default_allocation));
     *ppTexture =
         reinterpret_cast<typename tag::COM_IMPL *>(

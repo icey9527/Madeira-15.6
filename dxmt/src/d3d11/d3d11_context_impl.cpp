@@ -3875,6 +3875,29 @@ public:
               cmdcp.dst_offset = dst_sub_offset + dst_offset;
             }
           }
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            uint32_t uv_rows = (cmd.SrcSize.height + 1) >> 1;
+            uint32_t uv_copy_len = ((cmd.SrcSize.width + 1) >> 1) * 2;
+            uint32_t uv_src_x = cmd.SrcOrigin.x & ~1u;
+            uint32_t uv_dst_x = cmd.DstOrigin.x & ~1u;
+            for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
+              for (unsigned offset_y = 0; offset_y < uv_rows; offset_y++) {
+                auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
+                                  (cmd.Src.Height + (cmd.SrcOrigin.y >> 1) + offset_y) * src_->bytesPerRow +
+                                  uv_src_x;
+                auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
+                                  (cmd.Dst.Height + (cmd.DstOrigin.y >> 1) + offset_y) * dst_->bytesPerRow +
+                                  uv_dst_x;
+                auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+                cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
+                cmdcp.copy_length = uv_copy_len;
+                cmdcp.src = src->buffer();
+                cmdcp.src_offset = src_sub_offset + src_offset;
+                cmdcp.dst = dst->buffer();
+                cmdcp.dst_offset = dst_sub_offset + dst_offset;
+              }
+            }
+          }
         });
         promote_flush = true;
       } else if (auto src = GetTexture(cmd.pSrc)) {
@@ -3910,6 +3933,24 @@ public:
           cmd_cpbuf.offset = offset + dst_offset;
           cmd_cpbuf.bytes_per_row = dst_->bytesPerRow;
           cmd_cpbuf.bytes_per_image = dst_->bytesPerImage;
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            auto src_uv = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ, 1);
+            auto uv_offset = cmd.DstOrigin.z * dst_->bytesPerImage +
+                             (cmd.Dst.Height + (cmd.DstOrigin.y >> 1)) * dst_->bytesPerRow +
+                             (cmd.DstOrigin.x & ~1u);
+            auto &cmd_cpbuf_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+            cmd_cpbuf_uv.type = WMTBlitCommandCopyFromTextureToBuffer;
+            cmd_cpbuf_uv.src = src_uv;
+            cmd_cpbuf_uv.slice = cmd.Src.ArraySlice;
+            cmd_cpbuf_uv.level = cmd.Src.MipLevel;
+            cmd_cpbuf_uv.origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
+            cmd_cpbuf_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+                                 cmd.SrcSize.depth};
+            cmd_cpbuf_uv.dst = dst->buffer();
+            cmd_cpbuf_uv.offset = uv_offset + dst_offset;
+            cmd_cpbuf_uv.bytes_per_row = dst_->bytesPerRow;
+            cmd_cpbuf_uv.bytes_per_image = dst_->bytesPerImage;
+          }
         });
         promote_flush = true;
       } else {
@@ -4022,6 +4063,24 @@ public:
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+            uint32_t uv_offset = cmd.SrcOrigin.z * src_->bytesPerImage +
+                                 (cmd.Src.Height + (cmd.SrcOrigin.y >> 1)) * src_->bytesPerRow +
+                                 (cmd.SrcOrigin.x & ~1u);
+            auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+            cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
+            cmd_cptex_uv.src = src->buffer();
+            cmd_cptex_uv.src_offset = uv_offset + src_offset;
+            cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
+            cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
+            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+                                 cmd.SrcSize.depth};
+            cmd_cptex_uv.dst = dst_uv;
+            cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
+            cmd_cptex_uv.level = cmd.Dst.MipLevel;
+            cmd_cptex_uv.origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+          }
         });
       } else if (auto src = GetTexture(cmd.pSrc)) {
         // on-device copy
@@ -4081,6 +4140,22 @@ public:
           cmd_cptex.dst_slice = cmd.Dst.ArraySlice;
           cmd_cptex.dst_level = cmd.Dst.MipLevel;
           cmd_cptex.dst_origin = cmd.DstOrigin;
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            auto src_uv = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ, 1);
+            auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+            auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+            cmd_cptex_uv.type = WMTBlitCommandCopyFromTextureToTexture;
+            cmd_cptex_uv.src = src_uv;
+            cmd_cptex_uv.src_slice = cmd.Src.ArraySlice;
+            cmd_cptex_uv.src_level = cmd.Src.MipLevel;
+            cmd_cptex_uv.src_origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
+            cmd_cptex_uv.src_size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+                                     cmd.SrcSize.depth};
+            cmd_cptex_uv.dst = dst_uv;
+            cmd_cptex_uv.dst_slice = cmd.Dst.ArraySlice;
+            cmd_cptex_uv.dst_level = cmd.Dst.MipLevel;
+            cmd_cptex_uv.dst_origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+          }
         });
       } else {
         UNREACHABLE
@@ -4132,6 +4207,24 @@ public:
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+            uint32_t uv_offset = cmd.SrcOrigin.z * src_->bytesPerImage +
+                                 (cmd.Src.Height + (cmd.SrcOrigin.y >> 1)) * src_->bytesPerRow +
+                                 (cmd.SrcOrigin.x & ~1u);
+            auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+            cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
+            cmd_cptex_uv.src = src->buffer();
+            cmd_cptex_uv.src_offset = uv_offset + src_offset;
+            cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
+            cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
+            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+                                 cmd.SrcSize.depth};
+            cmd_cptex_uv.dst = dst_uv;
+            cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
+            cmd_cptex_uv.level = cmd.Dst.MipLevel;
+            cmd_cptex_uv.origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+          }
         });
       } else {
         UNREACHABLE
@@ -4187,6 +4280,24 @@ public:
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
+          if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+            uint32_t uv_offset = cmd.SrcOrigin.z * src_->bytesPerImage +
+                                 (cmd.Src.Height + (cmd.SrcOrigin.y >> 1)) * src_->bytesPerRow +
+                                 (cmd.SrcOrigin.x & ~1u);
+            auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+            cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
+            cmd_cptex_uv.src = src->buffer();
+            cmd_cptex_uv.src_offset = uv_offset + src_offset;
+            cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
+            cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
+            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+                                 cmd.SrcSize.depth};
+            cmd_cptex_uv.dst = dst_uv;
+            cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
+            cmd_cptex_uv.level = cmd.Dst.MipLevel;
+            cmd_cptex_uv.origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+          }
         });
       } else {
         UNREACHABLE
@@ -4422,7 +4533,13 @@ public:
         g_bc_stream_ok[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      bool is_nv12 = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) != 0;
+      uint32_t uv_w = is_nv12 ? std::max(1u, cmd.DstSize.width >> 1) : 0;
+      uint32_t uv_h = is_nv12 ? std::max(1u, (cmd.DstSize.height + 1) >> 1) : 0;
+      uint32_t uv_bpr = uv_w * 2;
+      uint32_t uv_bytes = uv_bpr * uv_h;
+      auto [staging_buffer, offset] =
+          AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth + uv_bytes * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
@@ -4435,6 +4552,18 @@ public:
             auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
             const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
             staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
+          }
+        }
+      }
+      if (is_nv12) {
+        auto uv_base_offset = offset + bytes_per_depth_slice * cmd.DstSize.depth;
+        const char *uv_src = ((const char *)pSrcData) + (size_t)SrcRowPitch * cmd.DstSize.height;
+        if (uv_bpr == SrcRowPitch) {
+          staging_buffer.updateContents(uv_base_offset, uv_src, uv_bytes);
+        } else {
+          uint32_t copy_bytes = std::min(SrcRowPitch, uv_bpr);
+          for (uint32_t row = 0; row < uv_h; row++) {
+            staging_buffer.updateContents(uv_base_offset + row * uv_bpr, uv_src + (size_t)row * SrcRowPitch, copy_bytes);
           }
         }
       }
@@ -4452,7 +4581,7 @@ public:
       }
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
-            bytes_per_depth_slice](ArgumentEncodingContext &enc) {
+            bytes_per_depth_slice, is_nv12, uv_w, uv_h, uv_bpr, uv_bytes](ArgumentEncodingContext &enc) {
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
@@ -4465,6 +4594,21 @@ public:
         cmd_cptex.slice = cmd.Dst.ArraySlice;
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
+        if (is_nv12) {
+          auto texture_uv =
+              enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+          auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd_cptex_uv.src = staging_buffer;
+          cmd_cptex_uv.src_offset = offset + bytes_per_depth_slice * cmd.DstSize.depth;
+          cmd_cptex_uv.bytes_per_row = uv_bpr;
+          cmd_cptex_uv.bytes_per_image = uv_bytes;
+          cmd_cptex_uv.size = {uv_w, uv_h, cmd.DstSize.depth};
+          cmd_cptex_uv.dst = texture_uv;
+          cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
+          cmd_cptex_uv.level = cmd.Dst.MipLevel;
+          cmd_cptex_uv.origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+        }
       });
 
       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
@@ -4529,6 +4673,22 @@ public:
         cmd_cptex.slice = cmd.Dst.ArraySlice;
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
+        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) {
+          auto texture_uv =
+              enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
+          auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd_cptex_uv.src = src_buffer->buffer();
+          cmd_cptex_uv.src_offset = src_offset + (size_t)SrcRowPitch * cmd.Dst.Height;
+          cmd_cptex_uv.bytes_per_row = SrcRowPitch;
+          cmd_cptex_uv.bytes_per_image = SrcDepthPitch;
+          cmd_cptex_uv.size = {std::max(1u, cmd.DstSize.width >> 1), std::max(1u, (cmd.DstSize.height + 1) >> 1),
+                               cmd.DstSize.depth};
+          cmd_cptex_uv.dst = texture_uv;
+          cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
+          cmd_cptex_uv.level = cmd.Dst.MipLevel;
+          cmd_cptex_uv.origin = {cmd.DstOrigin.x >> 1, cmd.DstOrigin.y >> 1, cmd.DstOrigin.z};
+        }
       });
     }
   }

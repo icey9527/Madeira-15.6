@@ -143,6 +143,24 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
     D3D11_ASSERT(subresources.size() == sub.SubresourceId);
     auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
     if (pInitialData) {
+      if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+        if (finalDesc.Format == DXGI_FORMAT_NV12) {
+          uint32_t total_rows = h + ((h + 1) >> 1);
+          uint32_t src_pitch = pInitialData[sub.SubresourceId].SysMemPitch;
+          if (src_pitch == 0 || src_pitch == bpr) {
+            memcpy(buffer->mappedImmediateMemory(), pInitialData[sub.SubresourceId].pSysMem, buf_len);
+          } else {
+            uint8_t *dst = static_cast<uint8_t *>(buffer->mappedImmediateMemory());
+            const uint8_t *src = static_cast<const uint8_t *>(pInitialData[sub.SubresourceId].pSysMem);
+            uint32_t copy_bytes = std::min(src_pitch, bpr);
+            for (uint32_t r = 0; r < total_rows; r++) {
+              memcpy(dst + (size_t)r * bpr, src + (size_t)r * src_pitch, copy_bytes);
+            }
+          }
+          subresources.push_back(buffer);
+          continue;
+        }
+      }
       // FIXME: SysMemPitch and SysMemSlicePitch should be respected!
       memcpy(buffer->mappedImmediateMemory(), pInitialData[sub.SubresourceId].pSysMem, buf_len);
     }

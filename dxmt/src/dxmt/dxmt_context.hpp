@@ -382,10 +382,10 @@ public:
 
   template<bool PreRasterStage = false>
   WMT::Texture
-  access(Rc<Texture> const &texture, unsigned level, unsigned slice, DXMT_ENCODER_RESOURCE_ACESS flags) {
+  access(Rc<Texture> const &texture, unsigned level, unsigned slice, DXMT_ENCODER_RESOURCE_ACESS flags, uint32_t plane = 0) {
     auto allocation = texture->current();
     trackTexture<PreRasterStage>(allocation, flags);
-    return allocation->texture();
+    return allocation->texture(plane);
   }
 
   template<bool PreRasterStage = false>
