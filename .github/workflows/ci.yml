@@ -148,7 +148,7 @@ jobs:
   deps:
     name: Deps & Toolchains
     needs: plan
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -348,7 +348,7 @@ jobs:
   pairing:
     name: Pairing (Rust)
     needs: plan
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     defaults:
@@ -414,7 +414,7 @@ jobs:
   llvm:
     name: LLVM for DXMT
     needs: plan
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     defaults:
@@ -480,7 +480,7 @@ jobs:
   fex:
     name: FEXCore (iOS + WoW64 + ARM64EC)
     needs: [plan, deps]
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -618,7 +618,7 @@ jobs:
   wine:
     name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
     needs: [plan, deps]
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -772,7 +772,7 @@ jobs:
   dxmt:
     name: DXMT & 32-bit WoW64 Runtime
     needs: [plan, deps, llvm, fex, wine]
-    if: env.APP_ONLY != '1'
+    if: !inputs.app_only
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -935,7 +935,7 @@ jobs:
       always()
       && needs.plan.result == 'success'
       && (
-        env.APP_ONLY == '1'
+        inputs.app_only == true
         || (
           needs.deps.result == 'success'
           && needs.pairing.result == 'success'
@@ -968,42 +968,42 @@ jobs:
           mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
 
       - name: Download toolchains & vcruntime
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: actions/download-artifact@v4
         with:
           name: ci-toolchains
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Download pairing
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: actions/download-artifact@v4
         with:
           name: ci-pairing
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Download FEX
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: actions/download-artifact@v4
         with:
           name: ci-fex
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Download Wine
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: actions/download-artifact@v4
         with:
           name: ci-wine
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Download DXMT & WoW64
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: actions/download-artifact@v4
         with:
           name: ci-dxmt
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Touch staged PE DLLs so Xcode copies them
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         run: |
           for dll in d3d11 d3d9; do
             touch "app/Madeira/arm64ec-windows/$dll.dll"
@@ -1049,7 +1049,7 @@ jobs:
           key: ${{ steps.app-cache.outputs.cache-primary-key }}
 
       - name: Package IPA（存在 Madeira.app 时才打包）
-        if: success() && env.APP_ONLY != '1'
+        if: success() && !inputs.app_only
         run: |
           DD="$GITHUB_WORKSPACE/ci-DD/Madeira-DD"
           APP="$DD/Build/Products/${{ needs.plan.outputs.configuration }}-iphoneos/Madeira.app"
@@ -1091,7 +1091,7 @@ jobs:
           fi
 
       - name: Upload IPA artifact
-        if: success() && env.APP_ONLY != '1'
+        if: success() && !inputs.app_only
         uses: actions/upload-artifact@v4
         with:
           name: Madeira-app-build
@@ -1099,7 +1099,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Delete the old release for this channel
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: cb80/delrel@latest
         with:
           tag: ${{ needs.plan.outputs.tag }}
@@ -1107,7 +1107,7 @@ jobs:
         continue-on-error: true
 
       - name: Publish nightly pre-release
-        if: env.APP_ONLY != '1'
+        if: !inputs.app_only
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
