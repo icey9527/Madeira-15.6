@@ -806,7 +806,7 @@ jobs:
 
   dxmt:
     name: DXMT & 32-bit WoW64 Runtime
-    needs: [plan, deps, llvm, wine]
+    needs: [plan, deps, llvm]
     if: ${{ !inputs.app_only }}
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
