@@ -844,12 +844,38 @@ jobs:
             app/Madeira/arm64ec-windows/d3d9.dll
           key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
 
+      - name: Restore 32-bit Windows runtime
+        id: wow64-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/Madeira/i386-windows
+          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+
+      - name: Prepare Wine submodule & host tools (when DXMT PE or 32-bit rebuilds)
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 -- wine
+
+      - name: Resolve Wine build inputs (for DXMT PE / 32-bit)
+        id: wine-inputs
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Wine build tree (for DXMT PE / 32-bit)
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+
       - name: DXMT PE（arm64ec d3d11.dll，内嵌库编成 iOS Metal）
         id: dxmt-pe
         if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ci-logs
-          brew install meson ninja || true
+          brew install meson ninja bison flex || true
+          export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
           bash build/dxmt-pe/build.sh > >(tee ci-logs/dxmt-pe.log) 2>&1
 
       - name: Save the rebuilt DXMT PE d3d11.dll
@@ -866,31 +892,6 @@ jobs:
           for dll in d3d11 d3d9; do
             python3 build/dxmt-pe/verify-metallib.py "app/Madeira/arm64ec-windows/$dll.dll"
           done
-
-      - name: Restore 32-bit Windows runtime
-        id: wow64-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
-
-      - name: Prepare Wine submodule & host tools for 32-bit build
-        if: steps.wow64-cache.outputs.cache-hit != 'true'
-        run: git submodule update --init --depth 1 -- wine
-
-      - name: Resolve Wine build inputs (for 32-bit host tools)
-        id: wine-inputs
-        if: steps.wow64-cache.outputs.cache-hit != 'true'
-        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Wine host tools (for 32-bit build)
-        if: steps.wow64-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            wine/build-macos
-            wine/build-arm64ec
-          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: Restore incremental 32-bit build
         id: wow64-build-cache
