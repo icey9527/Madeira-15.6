@@ -740,6 +740,8 @@ jobs:
       - name: Wine builtins the farm needs（dxva2）
         run: |
           mkdir -p ci-logs
+          brew install bison flex || true
+          export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
           bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
 
       - name: Upload Wine artifacts
