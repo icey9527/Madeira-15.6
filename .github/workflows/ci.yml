@@ -503,11 +503,12 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
-      - name: Download llvm-mingw
-        uses: actions/download-artifact@v4
+      - name: Restore llvm-mingw
+        uses: actions/cache/restore@v4
         with:
-          name: ci-mingw
-          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          key: llvm-mingw-20260421-macos-universal
+          fail-on-cache-miss: true
 
       - name: Cache ccache（FEX 编译缓存）
         id: ccache
@@ -647,11 +648,12 @@ jobs:
           name: ci-toolchains
           path: /Users/runner/work/Madeira/Madeira
 
-      - name: Download llvm-mingw
-        uses: actions/download-artifact@v4
+      - name: Restore llvm-mingw
+        uses: actions/cache/restore@v4
         with:
-          name: ci-mingw
-          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          key: llvm-mingw-20260421-macos-universal
+          fail-on-cache-miss: true
 
       - name: Resolve Wine build inputs
         id: wine-inputs
@@ -801,11 +803,12 @@ jobs:
           name: ci-llvm
           path: /Users/runner/work/Madeira/Madeira/toolchains
 
-      - name: Download llvm-mingw
-        uses: actions/download-artifact@v4
+      - name: Restore llvm-mingw
+        uses: actions/cache/restore@v4
         with:
-          name: ci-mingw
-          path: /Users/runner/work/Madeira/Madeira/toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          key: llvm-mingw-20260421-macos-universal
+          fail-on-cache-miss: true
 
       - name: Restore completed DXMT
         id: dxmt-cache
