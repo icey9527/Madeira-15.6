@@ -161,13 +161,28 @@ AIRBuilderResult unpack_fvec4_from_addr(
     align = 4;
     dst_type = types._float4;
     break;
-  case MTLAttributeFormat::Int1010102Normalized:
-    assert(0 && "unused");
-    // op = "unorm.rgb10a2.v4f32";
-    // src_type = types._int;
-    // align = 4;
-    // dst_type = types._float4;
-    break;
+  case MTLAttributeFormat::Int1010102Normalized: {
+    pvalue raw = co_yield load_from_device_buffer(types._int, base_addr, aligned_offest, 0, 4);
+    auto unpack_signed = [&](int shl_bits, int ashr_bits, float inv_max) -> llvm::Value * {
+      llvm::Value *shifted = builder.CreateShl(raw, builder.getInt32(shl_bits));
+      llvm::Value *sext = builder.CreateAShr(shifted, builder.getInt32(ashr_bits));
+      llvm::Value *fval = builder.CreateSIToFP(sext, types._float);
+      llvm::Value *scaled = builder.CreateFMul(fval, llvm::ConstantFP::get(types._float, inv_max));
+      llvm::Value *neg_one = llvm::ConstantFP::get(types._float, -1.0f);
+      llvm::Value *lt = builder.CreateFCmpOLT(scaled, neg_one);
+      return builder.CreateSelect(lt, neg_one, scaled);
+    };
+    llvm::Value *fx = unpack_signed(22, 22, 1.0f / 511.0f);
+    llvm::Value *fy = unpack_signed(12, 22, 1.0f / 511.0f);
+    llvm::Value *fz = unpack_signed(2, 22, 1.0f / 511.0f);
+    llvm::Value *fw = unpack_signed(0, 30, 1.0f);
+    llvm::Value *res = llvm::UndefValue::get(types._float4);
+    res = builder.CreateInsertElement(res, fx, uint64_t(0));
+    res = builder.CreateInsertElement(res, fy, uint64_t(1));
+    res = builder.CreateInsertElement(res, fz, uint64_t(2));
+    res = builder.CreateInsertElement(res, fw, uint64_t(3));
+    co_return res;
+  }
   case MTLAttributeFormat::FloatRG11B10:
     op = "unorm.rg11b10f.v3f32";
     src_type = types._int;
