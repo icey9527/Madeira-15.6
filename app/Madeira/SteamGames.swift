@@ -874,7 +874,7 @@ struct SteamGameCell: View {
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text)
+        Text(LocalizedStringKey(text))
             .font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
@@ -1259,7 +1259,7 @@ struct SteamGameSheet: View {
             }
         } else if item.owned != nil {
             Button { steam.install(appID, library: partial ? nil : target) } label: {
-                steamActionLabel(partial ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(partial ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!steam.signedIn)
         }
     }
@@ -1267,7 +1267,7 @@ struct SteamGameSheet: View {
 
 /// Explicit glyph and title: a Label inside a bordered button in a Form row
 /// renders title-only, so the icon is drawn directly.
-func steamActionLabel(_ title: String, symbol: String) -> some View {
+func steamActionLabel(_ title: LocalizedStringKey, symbol: String) -> some View {
     HStack(spacing: 8) {
         Image(systemName: symbol)
         Text(title).fontWeight(.semibold)

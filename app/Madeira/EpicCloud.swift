@@ -341,7 +341,9 @@ struct EpicCloudSection: View {
             } header: {
                 Text("Epic Cloud saves")
             } footer: {
-                Text("Sync runs when Madeira starts and when this page opens. Replaced files are kept in Files › Madeira › Epic Cloud Backups. Sync now uploads newer device saves\(setting.autoUpload ? "; automatic upload is also on" : ""). If both sides changed, choose which saves to keep.")
+                Text(setting.autoUpload
+                     ? L("Sync runs when Madeira starts and when this page opens. Replaced files are kept in Files › Madeira › Epic Cloud Backups. Sync now uploads newer device saves; automatic upload is also on. If both sides changed, choose which saves to keep.")
+                     : L("Sync runs when Madeira starts and when this page opens. Replaced files are kept in Files › Madeira › Epic Cloud Backups. Sync now uploads newer device saves. If both sides changed, choose which saves to keep."))
             }
             .task { await cloud.check(appName, automatic: true) }
         }

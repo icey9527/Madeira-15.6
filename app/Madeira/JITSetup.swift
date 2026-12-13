@@ -728,7 +728,7 @@ struct JITSetupView: View {
                 if coordinator.resolvedMethod == .trollStore {
                     Section {
                         LabeledContent15("CS_DEBUGGED",
-                                         value: SigningStatus.current.debugged ? "Set" : "Not set")
+                                         value: SigningStatus.current.debugged ? L("Set") : L("Not set"))
                         Button("检查本地 JIT 映射") {
                             let passed = jit_trollstore_probe()
                             let detail = StikJITHelper.lastJITError
@@ -766,8 +766,8 @@ struct JITSetupView: View {
                         Text("内置 StikJIT")
                     } footer: {
                         Text(OnDevicePairing.isSupported
-                             ? "Pair in Madeira or import a pairing file made on a computer, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain."
-                             : "Import this device's pairing file, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain. Pairing in Madeira needs iOS 27 or later.")
+                             ? L("Pair in Madeira or import a pairing file made on a computer, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain.")
+                             : L("Import this device's pairing file, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain. Pairing in Madeira needs iOS 27 or later."))
                     }
 
                     Section {
@@ -793,7 +793,7 @@ struct JITSetupView: View {
                 }
 
                 if coordinator.busy {
-                    Section { HStack { ProgressView(); Text(coordinator.status ?? "Working…") } }
+                    Section { HStack { ProgressView(); Text(coordinator.status ?? L("Working…")) } }
                 } else if let error = coordinator.error {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)

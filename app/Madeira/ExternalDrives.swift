@@ -435,7 +435,7 @@ struct ExternalDrivesSection: View {
                     Text(folder.letter.uppercased() + ":").font(.body.monospaced())
                     Text(folder.name)
                     Spacer()
-                    Text(drives.mounted[folder.id] == nil ? "Not connected" : "Connected").foregroundStyle(.secondary)
+                    Text(drives.mounted[folder.id] == nil ? L("Not connected") : L("Connected")).foregroundStyle(.secondary)
                 }
                 .swipeActions { Button("Remove", role: .destructive) { removing = folder } }
                 if drives.mounted[folder.id] != nil {
@@ -463,7 +463,7 @@ struct ExternalDrivesSection: View {
                 scanning = drives.folders.last
             } catch { self.error = error.localizedDescription }
         }
-        .confirmationDialog("Remove \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        .confirmationDialog(String(localized: "Remove \(removing?.name ?? "")?"), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { folder in
             Button("Remove", role: .destructive) { drives.remove(folder.id) }
         } message: { _ in

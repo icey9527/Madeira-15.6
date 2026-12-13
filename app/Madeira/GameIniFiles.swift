@@ -348,7 +348,7 @@ struct IniFilePicker: View {
             if let found {
                 let shown = query.isEmpty ? found : found.filter { $0.localizedCaseInsensitiveContains(query) }
                 if shown.isEmpty {
-                    Text(found.isEmpty ? "No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs." : "No file matches.")
+                    Text(found.isEmpty ? L("No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs.") : L("No file matches."))
                         .foregroundStyle(.secondary)
                 }
                 ForEach(shown, id: \.self) { file in
@@ -406,7 +406,7 @@ struct IniFileEditor: View {
                 ForEach(document.sections, id: \.name) { group in
                     let rows = query.isEmpty ? group.settings : group.settings.filter { $0.key.localizedCaseInsensitiveContains(query) || group.name.localizedCaseInsensitiveContains(query) }
                     if !rows.isEmpty {
-                        Section(group.name.isEmpty ? "Settings" : "[\(group.name)]") {
+                        Section(group.name.isEmpty ? L("Settings") : "[\(group.name)]") {
                             ForEach(rows) { setting in row(setting) }
                         }
                     }

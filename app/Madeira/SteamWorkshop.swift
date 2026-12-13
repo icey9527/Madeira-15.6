@@ -430,7 +430,7 @@ struct SteamWorkshopSections: View {
                 Button {
                     model.downloadAll(appID)
                 } label: {
-                    Label(pending.count == 1 ? "Download 1 item" : "Download \(pending.count) items", systemImage: "arrow.down.circle")
+                    Label(pending.count == 1 ? L("Download 1 item") : String(localized: "Download \(pending.count) items"), systemImage: "arrow.down.circle")
                 }.disabled(!steam.workshopReady)
             }
             if let url = URL(string: "https://steamcommunity.com/app/\(appID)/workshop/") {
@@ -484,7 +484,7 @@ struct SteamWorkshopSections: View {
             }
             .swipeActions(edge: .leading) {
                 if job == nil, item.downloadable, !onDisk || model.record(appID).needsUpdate(item) {
-                    Button(onDisk ? "Update" : "Download") { model.download(item, appID: appID) }.tint(.accentColor)
+                    Button(onDisk ? L("Update") : L("Download")) { model.download(item, appID: appID) }.tint(.accentColor)
                 }
             }
     }
@@ -495,7 +495,7 @@ struct SteamWorkshopSections: View {
                 Button { model.download(item, appID: appID) } label: { Label("Download", systemImage: "arrow.down.circle") }
             } else {
                 Button { model.download(item, appID: appID) } label: {
-                    Label(model.record(appID).needsUpdate(item) ? "Update" : "Download again", systemImage: "arrow.triangle.2.circlepath")
+                    Label(model.record(appID).needsUpdate(item) ? L("Update") : L("Download again"), systemImage: "arrow.triangle.2.circlepath")
                 }
             }
         }
@@ -564,7 +564,7 @@ struct SteamWorkshopBrowseView: View {
                 } else if items.count < total, failure == nil {
                     Button("Load more") { Task { await load(reset: false) } }
                 } else if items.isEmpty, failure == nil, page > 0 {
-                    Text(order == .search ? "Nothing found." : "This game's Workshop has no items to show.").foregroundStyle(.secondary)
+                    Text(order == .search ? L("Nothing found.") : L("This game's Workshop has no items to show.")).foregroundStyle(.secondary)
                 }
             } footer: {
                 if total > 0 { Text("\(items.count) of \(total)") }
@@ -629,7 +629,7 @@ struct SteamWorkshopHub: View {
         AppNavigationView {
             List {
                 if !steam.workshopReady {
-                    Text(steam.signedIn ? "Not available while a game runs." : "Sign in to Steam (Settings › Steam) to use the Workshop.")
+                    Text(steam.signedIn ? L("Not available while a game runs.") : L("Sign in to Steam (Settings › Steam) to use the Workshop."))
                         .foregroundStyle(.secondary)
                 }
                 if installed.isEmpty {
@@ -669,10 +669,10 @@ struct SteamWorkshopHub: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6)).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(game.name)
-                    Text(count == 0 ? "No items installed" : count == 1 ? "1 item installed" : "\(count) items installed")
+                    Text(count == 0 ? L("No items installed") : count == 1 ? L("1 item installed") : String(localized: "\(count) items installed"))
                         .font(.caption).foregroundStyle(.secondary)
                     if pending > 0 {
-                        Text(pending == 1 ? "1 item to download" : "\(pending) items to download")
+                        Text(pending == 1 ? L("1 item to download") : String(localized: "\(pending) items to download"))
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }

@@ -66,8 +66,8 @@ struct WineGeckoPin {
     func refresh() { installed = Self.available }
 
     var status: String {
-        if let progress { return "Downloading… \(Int((progress * 100).rounded()))%" }
-        return installed ? "Wine Gecko \(WineGeckoPin.version) is ready" : "Not downloaded"
+        if let progress { return String(format: L("Downloading… %@"), "\(Int((progress * 100).rounded()))%") }
+        return installed ? String(localized: "Wine Gecko \(WineGeckoPin.version) is ready") : L("Not downloaded")
     }
 
     private func log(_ line: String) { LogStore.shared.log("[wine-gecko] " + line) }
@@ -209,7 +209,7 @@ struct WineGeckoSettingsSection: View {
                     Button("Remove Wine Gecko", role: .destructive) { confirmRemove = true }
                 } else {
                     Button { gecko.install() } label: {
-                        Label(gecko.error == nil ? "Download Wine Gecko" : "Try again", systemImage: "arrow.down.circle")
+                        Label(gecko.error == nil ? L("Download Wine Gecko") : L("Try again"), systemImage: "arrow.down.circle")
                     }
                 }
             }

@@ -4841,7 +4841,7 @@ extension View {
 /// and in Settings › Appearance. The overlay's top bar stays glass.
 enum TouchControlStyle {
     static let key = "madeiraControlsStyle"
-    static let styles: [(id: String, name: String)] = [("glass", "Glass"), ("solid", "Solid")]
+    static let styles: [(id: String, name: LocalizedStringKey)] = [("glass", "Glass"), ("solid", "Solid")]
     static let solidFill = Color(red: 0.17, green: 0.17, blue: 0.19)
     static func isSolid(_ style: String) -> Bool { style == "solid" }
 }

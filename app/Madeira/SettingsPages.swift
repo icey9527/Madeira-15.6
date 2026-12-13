@@ -80,9 +80,9 @@ enum SettingsPages {
 
     /// The rows of the Settings tab, in groups.
     static let groups: [(String?, [Page])] = [
-        ("Getting games", [.steam, .gog, .itch, .epic, .ea, .runtimes]),
-        ("Running games", [.graphics, .display, .memory, .pointer]),
-        ("Device", [.jit, .signing, .saves, .drives]),
+        (String(localized: "Getting games"), [.steam, .gog, .itch, .epic, .ea, .runtimes]),
+        (String(localized: "Running games"), [.graphics, .display, .memory, .pointer]),
+        (String(localized: "Device"), [.jit, .signing, .saves, .drives]),
         (nil, [.appearance, .advanced, .credits]),
     ]
 }
@@ -119,8 +119,8 @@ struct SettingsPagesList: View {
 
     private func summary(_ page: SettingsPages.Page) -> String? {
         switch page {
-        case .jit: return jitState.enabled ? "On" : "Off"
-        case .appearance: return liquidMetal.on ? "Liquid metal" : "Liquid Glass"
+        case .jit: return jitState.enabled ? String(localized: "On") : String(localized: "Off")
+        case .appearance: return liquidMetal.on ? String(localized: "Liquid metal") : String(localized: "Liquid Glass")
         default: return nil
         }
     }

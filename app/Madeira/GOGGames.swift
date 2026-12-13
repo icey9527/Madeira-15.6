@@ -245,23 +245,23 @@ struct GOGGameCell: View {
         if let download {
             badge(state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: gog.updateAvailable(item.id) ? "Update" : nil).foregroundStyle(.secondary)
+            LibraryBadges(entry: entry, note: gog.updateAvailable(item.id) ? L("Update") : nil).foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge("Not installed")
+            badge(L("Not installed"))
         }
     }
 
     private func state(_ download: GOGLibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .verifying ? "Checking files" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .verifying ? L("Checking files") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -365,8 +365,8 @@ struct GOGGameSheet: View {
                         if item.installed == nil {
                             switch gog.sizes[productID] {
                             case .known(let download, let install):
-                                if download > 0 { LabeledContent15("Download size", value: "About " + ByteCountFormatter.string(fromByteCount: download, countStyle: .file)) }
-                                if install > 0 { LabeledContent15("Size on this device", value: "About " + ByteCountFormatter.string(fromByteCount: install, countStyle: .file)) }
+                                if download > 0 { LabeledContent15("Download size", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: download, countStyle: .file))")) }
+                                if install > 0 { LabeledContent15("Size on this device", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: install, countStyle: .file))")) }
                             case .unavailable(let reason):
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             case nil:
@@ -388,7 +388,7 @@ struct GOGGameSheet: View {
                 freeSpace = GOGDownloader.freeSpace(at: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             }
             .task(id: productID) { await gog.loadSize(productID) }
-            .confirmationDialog(gog.installed[productID] == nil ? "Cancel this download? Downloaded files are deleted." : "Stop this download?",
+            .confirmationDialog(gog.installed[productID] == nil ? L("Cancel this download? Downloaded files are deleted.") : L("Stop this download?"),
                                 isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) { gog.cancel(productID) }
                 Button("Keep downloading", role: .cancel) {}
@@ -415,7 +415,7 @@ struct GOGGameSheet: View {
             }.buttonStyle(.borderedProminent)
         } else if item.owned != nil {
             Button { gog.install(productID) } label: {
-                steamActionLabel(gog.hasPartialDownload(productID) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(gog.hasPartialDownload(productID) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!gog.signedIn)
         }
     }
@@ -499,7 +499,7 @@ struct GOGEntrySection: View {
             }
             if let record {
                 LabeledContent15("Version", value: record.versionName.isEmpty ? record.buildID : record.versionName)
-                LabeledContent15("Language", value: record.language == "*" ? "Default" : record.language)
+                LabeledContent15("Language", value: record.language == "*" ? L("Default") : record.language)
                 if !record.dlc.isEmpty { LabeledContent15("DLC installed", value: "\(record.dlc.count)") }
                 if programs.count > 1, download == nil {
                     Picker("Program", selection: Binding(get: { record.launchExe.lowercased() }, set: { pick($0, id: id) })) {
@@ -509,7 +509,7 @@ struct GOGEntrySection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if record.galaxy != nil, GOGGalaxy.enabled {
-                    LabeledContent15("Achievements and stats", value: gog.signedIn ? "On while it runs" : "Sign in to GOG")
+                    LabeledContent15("Achievements and stats", value: gog.signedIn ? L("On while it runs") : L("Sign in to GOG"))
                 }
                 GOGSetupRows(record: record)
             }
@@ -564,7 +564,7 @@ struct GOGSettingsSection: View {
     var body: some View {
         Section {
             if gog.signedIn {
-                LabeledContent15("Signed in as", value: gog.accountName ?? "GOG account")
+                LabeledContent15("Signed in as", value: gog.accountName ?? L("GOG account"))
                 Button("Sign out of GOG", role: .destructive) { confirmSignOut = true }
             } else {
                 Button { open(.gogSignIn) } label: { Label("Sign in to GOG", systemImage: "person.crop.circle.badge.plus") }
@@ -601,7 +601,7 @@ struct GOGSignInView: View {
             Group {
                 if gog.signedIn {
                     Form {
-                        LabeledContent15("Signed in as", value: gog.accountName ?? "GOG account")
+                        LabeledContent15("Signed in as", value: gog.accountName ?? L("GOG account"))
                         Button("Sign out", role: .destructive) { gog.signOut() }
                     }
                 } else {

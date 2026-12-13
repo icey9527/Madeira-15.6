@@ -373,7 +373,7 @@ struct AppleSignInSheet: View {
             Form {
                 if let prompt { secondFactor(prompt) } else { credentials }
             }
-            .navigationTitle(prompt.map { $0.expectsCode ? "Two-Factor Code" : "Choose How to Get a Code" } ?? "Apple ID")
+            .navigationTitle(prompt.map { $0.expectsCode ? L("Two-Factor Code") : L("Choose How to Get a Code") } ?? L("Apple ID"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -427,7 +427,8 @@ struct AppleSignInSheet: View {
                 Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
         } footer: {
-            Text("Sign in with the Apple ID this copy of Madeira was installed with. Madeira signs in to Apple itself: your password does not leave this device and is not kept. What is kept, in this device's Keychain, is a token for Apple's developer service. An anisette server (\(URL(string: AppleSignIn.anisetteServers[0])?.host ?? "") first) supplies the device data Apple asks for, and sees neither your Apple ID nor your password.")
+            let anisetteHost = URL(string: AppleSignIn.anisetteServers[0])?.host ?? ""
+            Text("Sign in with the Apple ID this copy of Madeira was installed with. Madeira signs in to Apple itself: your password does not leave this device and is not kept. What is kept, in this device's Keychain, is a token for Apple's developer service. An anisette server (\(anisetteHost) first) supplies the device data Apple asks for, and sees neither your Apple ID nor your password.")
         }
         .disabled(signIn.working)
     }
@@ -482,24 +483,28 @@ struct AppleSignInSheet: View {
         .disabled(pending != nil)
     }
 
-    private func option(_ title: String, _ systemImage: String, _ answer: TwoFactorAnswer) -> some View {
+    private func option(_ title: LocalizedStringKey, _ systemImage: String, _ answer: TwoFactorAnswer) -> some View {
         Button { signIn.answer(answer) } label: { Label(title, systemImage: systemImage) }
     }
 
     private func instructions(for prompt: TwoFactorPrompt) -> String {
         switch prompt.method {
-        case .device: return "Enter the code Apple just sent to your trusted devices."
-        case .sms: return "Enter the code Apple texted to \(prompt.selectedNumber?.number ?? "your phone")."
-        case .choose: return "Choose how Apple should send your verification code."
+        case .device: return L("Enter the code Apple just sent to your trusted devices.")
+        case .sms:
+            let phone = prompt.selectedNumber?.number ?? L("your phone")
+            return String(localized: "Enter the code Apple texted to \(phone).")
+        case .choose: return L("Choose how Apple should send your verification code.")
         }
     }
 
     private func status(for answer: TwoFactorAnswer, in prompt: TwoFactorPrompt) -> String {
         switch answer {
-        case .code: return "Checking the code…"
-        case .resend: return "Requesting a new code…"
-        case .devices: return "Sending a code to your devices…"
-        case .sms(let id): return "Texting a code to \(prompt.numbers.first { $0.id == id }?.number ?? "your phone")…"
+        case .code: return L("Checking the code…")
+        case .resend: return L("Requesting a new code…")
+        case .devices: return L("Sending a code to your devices…")
+        case .sms(let id):
+            let phone = prompt.numbers.first { $0.id == id }?.number ?? L("your phone")
+            return String(localized: "Texting a code to \(phone)…")
         }
     }
 }

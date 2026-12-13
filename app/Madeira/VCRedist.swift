@@ -285,15 +285,16 @@ enum VCRedistInstaller {
     var complete: Bool { Self.packages.allSatisfy { installed[$0.arch].map { VCRedistInstaller.atLeastPinned($0) } ?? false } }
     var status: String {
         switch phase {
-        case .downloading(let f): return "Downloading… \(Int((f * 100).rounded()))%"
-        case .installing(let f): return "Unpacking and checking… \(Int((f * 100).rounded()))%"
+        case .downloading(let f): return String(format: L("Downloading… %@"), "\(Int((f * 100).rounded()))%")
+        case .installing(let f): return String(format: L("Unpacking and checking… %@"), "\(Int((f * 100).rounded()))%")
         case .idle:
             if complete {
                 let versions = Set(installed.values)
-                return "Installed" + (versions.count == 1 ? " (\(versions.first!))" : "")
+                return versions.count == 1 ? String(localized: "Installed (\(versions.first!))") : L("Installed")
             }
-            if installed.isEmpty { return "Not installed" }
-            return "Installed for " + installed.keys.sorted().joined(separator: ", ") + " only"
+            if installed.isEmpty { return L("Not installed") }
+            let arches = installed.keys.sorted().joined(separator: ", ")
+            return String(localized: "Installed for \(arches) only")
         }
     }
 
@@ -437,7 +438,7 @@ struct VCRedistSettingsSection: View {
             }
             if !redist.busy {
                 Button { redist.install() } label: {
-                    Label(redist.complete ? "Install again" : (redist.error == nil ? "Download and install" : "Try again"),
+                    Label(redist.complete ? L("Install again") : (redist.error == nil ? L("Download and install") : L("Try again")),
                           systemImage: "arrow.down.circle")
                 }
                 if !redist.installed.isEmpty {

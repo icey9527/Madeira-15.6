@@ -428,7 +428,7 @@ struct GameSetupShareSheet: View {
                             UIPasteboard.general.string = text
                             copied = true
                         } label: {
-                            Label(copied ? "Copied" : "Copy as Text", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            Label(copied ? L("Copied") : L("Copy as Text"), systemImage: copied ? "checkmark" : "doc.on.doc")
                         }
                         .disabled(text == nil)
                     } footer: {

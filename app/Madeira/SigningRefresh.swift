@@ -574,10 +574,10 @@ struct DeveloperPortal {
     /// "expires tomorrow", after "Madeira" or "Madeira's signing".
     var summary: String {
         switch daysLeft {
-        case nil: return "does not expire soon"
-        case 0: return "expires today"
-        case 1: return "expires tomorrow"
-        case let days?: return "expires in \(days) days"
+        case nil: return L("does not expire soon")
+        case 0: return L("expires today")
+        case 1: return L("expires tomorrow")
+        case let days?: return String(localized: "expires in \(days) days")
         }
     }
 
@@ -763,20 +763,20 @@ struct SigningSettingsSection: View {
     @ObservedObject private var signing = SigningRefresh.shared
 
     private var signIn: String {
-        if signing.signInRefused { return "No longer accepted" }
+        if signing.signInRefused { return L("No longer accepted") }
         if let until = signing.account?.tokenExpires {
-            return until > Date() ? "Until \(until.formatted(date: .abbreviated, time: .omitted))" : "Expired"
+            return until > Date() ? String(localized: "Until \(until.formatted(date: .abbreviated, time: .omitted))") : L("Expired")
         }
-        return signing.account?.appleID == nil ? "From SideInstaller" : "Signed in"
+        return signing.account?.appleID == nil ? L("From SideInstaller") : L("Signed in")
     }
 
     private var footer: String {
-        let weekly = "Madeira was signed with a free Apple ID, so it stops opening when this runs out. "
         guard let account = signing.account else {
-            return weekly + "Refresh it with the app that installed it before then, or sign in with the Apple ID it was installed with and Madeira renews its own signing when it is open and LocalDevVPN is connected. Installed with SideInstaller, Madeira needs no sign-in."
+            return L("Madeira was signed with a free Apple ID, so it stops opening when this runs out. Refresh it with the app that installed it before then, or sign in with the Apple ID it was installed with and Madeira renews its own signing when it is open and LocalDevVPN is connected. Installed with SideInstaller, Madeira needs no sign-in.")
         }
-        let source = account.appleID == nil ? "the sign-in SideInstaller gave it" : "your Apple ID's sign-in"
-        return weekly + "With \(source) (a token for Apple's developer service, not your password, kept in this device's Keychain), Madeira renews its own signing when it is open and LocalDevVPN is connected. It asks Apple and an anisette server, \(account.anisetteServers.first.flatMap { URL(string: $0)?.host } ?? "the one it was given") first."
+        let source = account.appleID == nil ? L("the sign-in SideInstaller gave it") : L("your Apple ID's sign-in")
+        let host = account.anisetteServers.first.flatMap { URL(string: $0)?.host } ?? L("the one it was given")
+        return String(localized: "Madeira was signed with a free Apple ID, so it stops opening when this runs out. With \(source) (a token for Apple's developer service, not your password, kept in this device's Keychain), Madeira renews its own signing when it is open and LocalDevVPN is connected. It asks Apple and an anisette server, \(host) first.")
     }
 
     var body: some View {
@@ -790,7 +790,7 @@ struct SigningSettingsSection: View {
                     Button {
                         signing.signingIn = true
                     } label: {
-                        Label(signing.account == nil ? "Sign in with Apple ID…" : "Sign in again…", systemImage: "person.crop.circle")
+                        Label(signing.account == nil ? L("Sign in with Apple ID…") : L("Sign in again…"), systemImage: "person.crop.circle")
                     }
                 }
                 if let appleID = signing.account?.appleID {
@@ -832,16 +832,16 @@ struct SigningRefreshOffer: ViewModifier {
     @ObservedObject private var signing = SigningRefresh.shared
 
     private var title: String {
-        if case .failed = signing.prompt { return "Couldn't Refresh Madeira" }
-        return "Madeira's signing \(signing.summary)"
+        if case .failed = signing.prompt { return L("Couldn't Refresh Madeira") }
+        return String(localized: "Madeira's signing \(signing.summary)")
     }
 
     private var message: String {
         if case .failed(let why) = signing.prompt { return why }
         if signing.signInRefused { return SigningRefresh.signInRefusedMessage }
         return LoopbackProbe.vpnInterfaceUp
-            ? "Madeira can renew it for another \(SigningProfile.week) days."
-            : "Connect LocalDevVPN and come back: Madeira then renews it for another \(SigningProfile.week) days."
+            ? String(localized: "Madeira can renew it for another \(SigningProfile.week) days.")
+            : String(localized: "Connect LocalDevVPN and come back: Madeira then renews it for another \(SigningProfile.week) days.")
     }
 
     /// What the alert offers besides closing it: a sign-in when Apple turned the last one
@@ -868,7 +868,7 @@ struct SigningRefreshOffer: ViewModifier {
                 } else if signing.prompt == .expiring, !signing.signInRefused {
                     Button("Refresh Now") { signing.refresh() }
                 }
-                Button(signing.prompt == .expiring ? "Later" : "OK", role: .cancel) {}
+                Button(signing.prompt == .expiring ? L("Later") : L("OK"), role: .cancel) {}
             } message: {
                 Text(message)
             }

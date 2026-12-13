@@ -246,23 +246,23 @@ struct EpicGameCell: View {
         if let download {
             badge(state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: epic.updateAvailable(item.id) ? "Update" : nil).foregroundStyle(.secondary)
+            LibraryBadges(entry: entry, note: epic.updateAvailable(item.id) ? L("Update") : nil).foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge("Not installed")
+            badge(L("Not installed"))
         }
     }
 
     private func state(_ download: EpicLibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .verifying ? "Checking files" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .verifying ? L("Checking files") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -373,7 +373,7 @@ struct EpicGameSheet: View {
             .task(id: epic.downloads[appName]?.state) {
                 freeSpace = EpicDownloader.freeSpace(at: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             }
-            .confirmationDialog(epic.installed[appName] == nil ? "Cancel this download? Downloaded files are deleted." : "Stop this download?",
+            .confirmationDialog(epic.installed[appName] == nil ? L("Cancel this download? Downloaded files are deleted.") : L("Stop this download?"),
                                 isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) { epic.cancel(appName) }
                 Button("Keep downloading", role: .cancel) {}
@@ -400,7 +400,7 @@ struct EpicGameSheet: View {
             }.buttonStyle(.borderedProminent)
         } else if item.owned != nil {
             Button { epic.install(appName) } label: {
-                steamActionLabel(epic.hasPartialDownload(appName) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(epic.hasPartialDownload(appName) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!epic.signedIn)
         }
     }
@@ -485,7 +485,7 @@ struct EpicSettingsSection: View {
     var body: some View {
         Section {
             if epic.signedIn {
-                LabeledContent15("Signed in as", value: epic.accountName ?? "Epic Games account")
+                LabeledContent15("Signed in as", value: epic.accountName ?? L("Epic Games account"))
                 EpicCloudSettingRows()
                 Button("Sign out of Epic Games", role: .destructive) { confirmSignOut = true }
             } else {
@@ -522,7 +522,7 @@ struct EpicSignInView: View {
             Group {
                 if epic.signedIn {
                     Form {
-                        LabeledContent15("Signed in as", value: epic.accountName ?? "Epic Games account")
+                        LabeledContent15("Signed in as", value: epic.accountName ?? L("Epic Games account"))
                         Button("Sign out", role: .destructive) { epic.signOut() }
                     }
                 } else {

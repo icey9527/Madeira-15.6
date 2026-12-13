@@ -306,11 +306,13 @@ private struct TarReader {
         switch phase {
         case .downloading(let f):
             let total = Double(WineMonoPin.tarBytes) / 1_000_000
-            return "Downloading… \(Int((f * total).rounded())) of \(Int(total.rounded())) MB"
-        case .installing(let f): return "Installing… \(Int((f * 100).rounded()))%"
+            let doneMB = Int((f * total).rounded())
+            let totalMB = Int(total.rounded())
+            return String(localized: "Downloading… \(doneMB) of \(totalMB) MB")
+        case .installing(let f): return String(format: L("Installing… %@"), "\(Int((f * 100).rounded()))%")
         case .idle:
-            if Self.bundled { return "Included in this build" }
-            return installed ? "Wine Mono \(WineMonoPin.version) is installed" : "Not installed"
+            if Self.bundled { return L("Included in this build") }
+            return installed ? String(localized: "Wine Mono \(WineMonoPin.version) is installed") : L("Not installed")
         }
     }
 
@@ -436,7 +438,7 @@ struct WineMonoSettingsSection: View {
                     Button("移除 Wine Mono", role: .destructive) { confirmRemove = true }
                 } else {
                     Button { mono.install() } label: {
-                        Label(mono.error == nil ? "Download Wine Mono" : "Try again", systemImage: "arrow.down.circle")
+                        Label(mono.error == nil ? L("Download Wine Mono") : L("Try again"), systemImage: "arrow.down.circle")
                     }
                 }
             }

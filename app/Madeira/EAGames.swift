@@ -242,23 +242,23 @@ struct EAGameCell: View {
         if let download {
             badge(state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: ea.updateAvailable(item.id) ? "Update" : nil).foregroundStyle(.secondary)
+            LibraryBadges(entry: entry, note: ea.updateAvailable(item.id) ? L("Update") : nil).foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge(item.owned?.downloadable == false ? "Not downloadable" : "Not installed")
+            badge(item.owned?.downloadable == false ? L("Not downloadable") : L("Not installed"))
         }
     }
 
     private func state(_ download: EALibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .verifying ? "Checking files" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .verifying ? L("Checking files") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -362,8 +362,8 @@ struct EAGameSheet: View {
                         if item.installed == nil {
                             switch ea.sizes[offerID] {
                             case .known(let download, let install):
-                                if download > 0 { LabeledContent15("Download size", value: "About " + ByteCountFormatter.string(fromByteCount: download, countStyle: .file)) }
-                                if install > 0 { LabeledContent15("Size on this device", value: "About " + ByteCountFormatter.string(fromByteCount: install, countStyle: .file)) }
+                                if download > 0 { LabeledContent15("Download size", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: download, countStyle: .file))")) }
+                                if install > 0 { LabeledContent15("Size on this device", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: install, countStyle: .file))")) }
                             case .unavailable(let reason):
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             case nil:
@@ -385,7 +385,7 @@ struct EAGameSheet: View {
                 freeSpace = EADownloader.freeSpace(at: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             }
             .task(id: offerID) { await ea.loadSize(offerID) }
-            .confirmationDialog(ea.installed[offerID] == nil ? "Cancel this download? Downloaded files are deleted." : "Stop this download?",
+            .confirmationDialog(ea.installed[offerID] == nil ? L("Cancel this download? Downloaded files are deleted.") : L("Stop this download?"),
                                 isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) { ea.cancel(offerID) }
                 Button("Keep downloading", role: .cancel) {}
@@ -412,7 +412,7 @@ struct EAGameSheet: View {
             }.buttonStyle(.borderedProminent)
         } else if let owned = item.owned {
             Button { ea.install(offerID) } label: {
-                steamActionLabel(ea.hasPartialDownload(offerID) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(ea.hasPartialDownload(offerID) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!ea.signedIn || !owned.downloadable)
         }
     }
@@ -487,7 +487,7 @@ struct EASettingsSection: View {
     var body: some View {
         Section {
             if ea.signedIn {
-                LabeledContent15("Signed in as", value: ea.accountName ?? "EA account")
+                LabeledContent15("Signed in as", value: ea.accountName ?? L("EA account"))
                 Button("Sign out of EA", role: .destructive) { confirmSignOut = true }
             } else {
                 Button { open(.eaSignIn) } label: { Label("Sign in to EA", systemImage: "person.crop.circle.badge.plus") }
@@ -524,7 +524,7 @@ struct EASignInView: View {
             Group {
                 if ea.signedIn {
                     Form {
-                        LabeledContent15("Signed in as", value: ea.accountName ?? "EA account")
+                        LabeledContent15("Signed in as", value: ea.accountName ?? L("EA account"))
                         Button("Sign out", role: .destructive) { ea.signOut() }
                     }
                 } else {
