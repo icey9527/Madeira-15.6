@@ -993,6 +993,9 @@ jobs:
           fi
           mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
 
+      - name: Verify committed upstream compatibility layers
+        run: python3 tools/ci/verify-upstream-compat.py app/Madeira
+
       - name: Download toolchains & vcruntime
         if: ${{ !inputs.app_only }}
         uses: actions/download-artifact@v4
@@ -1074,9 +1077,6 @@ jobs:
             ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
           key: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ needs.plan.outputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-
-
-      - name: Verify committed upstream compatibility layers
-        run: python3 tools/ci/verify-upstream-compat.py app/Madeira
 
       - name: app（xcodebuild 编译冒烟）
         id: app
