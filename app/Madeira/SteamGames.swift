@@ -587,14 +587,14 @@ struct SteamGamesSection: View {
                     // A line here, not an alert: an alert would close a page that is open.
                     if SteamOwnedLibrary.cloudEnabled, !steam.cloudUndecided.isEmpty {
                         let names = steam.cloudUndecided.compactMap { id in model.games.first { $0.id == id }?.name }
-                        Label("Steam Cloud：\(names.joined(separator: ", ")) \(names.count == 1 ? "has" : "have") saves that differ from this device's. Open the game's details to choose which to keep.",
+                        Label("Steam Cloud：\(names.joined(separator: "、")) 的存档与本设备不一致。请打开游戏详情选择要保留的版本。",
                               systemImage: "exclamationmark.icloud")
                             .font(.footnote).foregroundStyle(.orange)
                     }
                     if let waiting = steam.cloudWaitingFor {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("正在同步 \(model.games.first { $0.id == waiting }?.name ?? "the game")'s Steam Cloud saves, then starting it…")
+                            Text("正在同步 \(model.games.first { $0.id == waiting }?.name ?? "该游戏") 的 Steam Cloud 存档，完成后将自动启动…")
                         }.font(.footnote).foregroundStyle(.secondary)
                     }
                     if hideInstalled && collapsible {
@@ -874,7 +874,13 @@ struct SteamGameCell: View {
     }
 
     private func badge(_ text: String) -> some View {
-        Text(LocalizedStringKey(text))
+        let display: String
+        if text.hasPrefix("Downloading "), text.hasSuffix("%") {
+            display = String(format: L("Downloading %@"), String(text.dropFirst("Downloading ".count)))
+        } else {
+            display = text
+        }
+        return Text(LocalizedStringKey(display))
             .font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
@@ -1312,7 +1318,7 @@ struct SteamCloudQuitRow: View {
                 case .failed(let message):
                     Text("未上传，Madeira 将保持打开：\(message)").font(.callout).foregroundStyle(.orange)
                 case .conflict(let count):
-                    Text("未上传：\(count) 个存档\(count == 1 ? " was" : "s were") also changed in Steam Cloud, by another device or with no record of a sync here. Uploading would replace the cloud's \(count == 1 ? "copy" : "copies").")
+                    Text("未上传：\(count) 个存档在 Steam Cloud 中也已被修改（由其他设备更改，或本设备无同步记录）。上传将会替换云端副本。")
                         .font(.callout).foregroundStyle(.orange)
                     Button("替换 Steam Cloud 存档并关闭", role: .destructive) { confirmReplace = true }
                         .confirmationDialog("要用此设备上的存档替换 Steam Cloud 中的存档吗？", isPresented: $confirmReplace, titleVisibility: .visible) {
@@ -1410,7 +1416,7 @@ struct SteamCloudSection: View {
             ForEach(conflicts) { entry in
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.name).font(.subheadline.weight(.medium))
-                    Text("Steam Cloud：\(Self.when(entry.cloudTime)) · \(Self.size(entry.cloudSize))\(entry.kind != .cloudOnly && entry.cloudTime > entry.localTime ? " · newer" : "")")
+                    Text("Steam Cloud：\(Self.when(entry.cloudTime)) · \(Self.size(entry.cloudSize))\(entry.kind != .cloudOnly && entry.cloudTime > entry.localTime ? " · 较新" : "")")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(entry.kind == .cloudOnly ? "This device: missing (it was synced here before)"
                          : "This device: \(Self.when(entry.localTime)) · \(Self.size(entry.localSize))\(entry.localTime > entry.cloudTime ? " · newer" : "")")
@@ -1446,7 +1452,7 @@ struct SteamCloudSection: View {
         }
         if let last = state.lastDownload, last.files > 0 {
             Text("已下载 \(Self.saves(last.files))。"
-                 + (last.backedUp > 0 ? " \(Self.saves(last.backedUp)) replaced on this device \(last.backedUp == 1 ? "was" : "were") backed up." : ""))
+                 + (last.backedUp > 0 ? "本设备上被替换的 \(Self.saves(last.backedUp)) 已备份。" : ""))
                 .font(.caption).foregroundStyle(.secondary)
         }
         if let last = state.lastUpload, last > 0 {

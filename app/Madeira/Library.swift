@@ -2922,7 +2922,7 @@ struct LibraryBadges: View {
     /// read from the program before it ran and were often wrong.
     static func formatTexts(_ entry: LibraryEntry, note: String?) -> [String] {
         var texts: [String] = []
-        if entry.isBatch { texts.append("Batch") }   // ml1163
+        if entry.isBatch { texts.append(L("Batch")) }   // ml1163
         if let note { texts.append(note) }
         return texts
     }
@@ -3204,8 +3204,8 @@ enum LibraryGrouping {
                 groups[index].games.append(game)
             }
         case "installed":
-            groups = [Group(id: "installed", title: "Installed", games: games.filter(\.installed)),
-                      Group(id: "notInstalled", title: "Not installed", games: games.filter { !$0.installed })]
+            groups = [Group(id: "installed", title: L("Installed"), games: games.filter(\.installed)),
+                      Group(id: "notInstalled", title: L("Not installed"), games: games.filter { !$0.installed })]
         default:
             groups = [Group(id: "all", title: nil, games: games)]
         }
@@ -4181,19 +4181,19 @@ struct LibraryDetail: View {
         case display, controls, launch, compatibility, steam, cloud, achievements, workshop, gog, itch, library, iniFiles, advanced
         var title: String {
             switch self {
-            case .display: return "Display"
-            case .controls: return "Controls"
-            case .launch: return "Launch"
-            case .compatibility: return "Compatibility"
-            case .steam: return "Steam"
-            case .cloud: return "Steam Cloud"
-            case .workshop: return "Steam Workshop"
-            case .gog: return "GOG"
-            case .itch: return "itch.io"
-            case .achievements: return "Achievements"
-            case .library: return "Library details"
-            case .iniFiles: return "Settings files"
-            case .advanced: return "Advanced"
+            case .display: return String(localized: "Display")
+            case .controls: return String(localized: "Controls")
+            case .launch: return String(localized: "Launch")
+            case .compatibility: return String(localized: "Compatibility")
+            case .steam: return String(localized: "Steam")
+            case .cloud: return String(localized: "Steam Cloud")
+            case .workshop: return String(localized: "Steam Workshop")
+            case .gog: return String(localized: "GOG")
+            case .itch: return String(localized: "itch.io")
+            case .achievements: return String(localized: "Achievements")
+            case .library: return String(localized: "Library details")
+            case .iniFiles: return String(localized: "Settings files")
+            case .advanced: return String(localized: "Advanced")
             }
         }
         var symbol: String {
@@ -4235,13 +4235,13 @@ struct LibraryDetail: View {
     private func summary(_ page: Page) -> String? {
         switch page {
         case .display: return entry.metalFXUpscale.map { "\(entry.resolution) · MetalFX \($0 == 2 ? "2" : "1.5")×" } ?? entry.resolution
-        case .controls: return entry.controllerMode == "keys" ? "Keyboard and mouse" : entry.controllerMode == "dinput" ? "XInput and DirectInput" : nil
+        case .controls: return entry.controllerMode == "keys" ? String(localized: "Keyboard and mouse") : entry.controllerMode == "dinput" ? String(localized: "XInput and DirectInput") : nil
         case .launch: return entry.usesLaunchOptions ? (entry.runsInDesktop ? L("Wine desktop") : L("Directly")) : nil
-        case .steam: return entry.startsSteamGameDirectly ? "The game" : "Madeira Dock"
+        case .steam: return entry.startsSteamGameDirectly ? String(localized: "The game") : String(localized: "Madeira Dock")
         case .advanced: return Self.configSummary(bcd.configText)   // madeira-bcd: the game's own config file
         case .iniFiles:
             let count = GameIniFiles.files(entry.windowsPath).count
-            return count == 0 ? nil : count == 1 ? "1 file" : "\(count) files"
+            return count == 0 ? nil : count == 1 ? String(localized: "1 file") : String(localized: "\(count) files")
         default: return nil
         }
     }
@@ -4289,7 +4289,7 @@ struct LibraryDetail: View {
                     Text(shape.label).tag(shape.value)
                 }
                 // A size none of them has, so the picker never shows a blank choice.
-                if entry.resolution != metalFX?.value, let saved = ResolutionChoices.extra(entry.resolution, in: groups, note: "saved") {
+                if entry.resolution != metalFX?.value, let saved = ResolutionChoices.extra(entry.resolution, in: groups, note: String(localized: "saved")) {
                     Text(saved.label).tag(entry.resolution)
                 }
             }
@@ -4403,15 +4403,15 @@ struct LibraryDetail: View {
                 Text("Reduced (faster)").tag(LibraryEntry.X87Precision.reduced)
                 Text("Full (accurate)").tag(LibraryEntry.X87Precision.full)
             } label: {
-                compatLabel(L("x87 precision"), L("Automatic is fast for 32-bit games and accurate for 64-bit ones. Full can halve a 32-bit game's frame rate."))
+                compatLabel("x87 precision", "Automatic is fast for 32-bit games and accurate for 64-bit ones. Full can halve a 32-bit game's frame rate.")
             }
             Toggle(isOn: Binding(get: { entry.largeReservations ?? false }, set: { entry.largeReservations = $0 ? true : nil })) {
-                compatLabel(L("Large memory reservations"), L("For requests of 64 GB or more. Backs up to 16 GB by default."))
+                compatLabel("Large memory reservations", "For requests of 64 GB or more. Backs up to 16 GB by default.")
             }
             // madeira-bcd: AVX, NVIDIA and Wine's C++ runtime are LibraryPrefs, which
             // BCDLaunch exports at every launch (reloadBCD / migrateEntryOptions).
             Toggle(isOn: Binding(get: { bcd.avx }, set: { on in bcd.avx = on; LibraryPrefs.setAVX(on, for: entry.windowsPath) })) {
-                compatLabel(L("AVX and AVX2"), L("For games that quit with c000001d"))
+                compatLabel("AVX and AVX2", "For games that quit with c000001d")
             }
             // Exported for this game only when chosen (applyEnvironment).
             Picker("CPU cores reported", selection: Binding(get: { entry.cpuCount ?? 0 }, set: { entry.cpuCount = $0 == 0 ? nil : $0 })) {
@@ -4443,11 +4443,11 @@ struct LibraryDetail: View {
             }
             .disabled(GPUCards.card(bcd.gpuCard) != nil)
             Toggle(isOn: Binding(get: { bcd.wineVCRT }, set: { on in bcd.wineVCRT = on; LibraryPrefs.setWineVCRT(on, for: entry.windowsPath) })) {
-                compatLabel(L("Wine's C++ runtime"), L("Instead of the game's msvcp/vcruntime"))
+                compatLabel("Wine's C++ runtime", "Instead of the game's msvcp/vcruntime")
             }
             // Japanese locale (LibraryPrefs.japanese, BCDLaunch.applyExtras, WineProcessBridge.m).
             Toggle(isOn: Binding(get: { bcd.japanese }, set: { on in bcd.japanese = on; LibraryPrefs.setJapanese(on, for: entry.windowsPath) })) {
-                compatLabel(L("Japanese locale"), L("For Japanese games and visual novels whose text shows as squares or gibberish, or that do not start"))
+                compatLabel("Japanese locale", "For Japanese games and visual novels whose text shows as squares or gibberish, or that do not start")
             }
             // madeira-bcd: MADEIRA_REAL_SUSPEND for this game (BCDLaunch.realSuspend).
             Picker(selection: Binding(get: { bcd.realSuspend.map { $0 ? 1 : 2 } ?? 0 },
@@ -4456,7 +4456,7 @@ struct LibraryDetail: View {
                 Text("On").tag(1)
                 Text("Off").tag(2)
             } label: {
-                compatLabel(L("Pause threads fully"), L("For Unity games that crash while loading, like Megabonk. Can make other games freeze"))
+                compatLabel("Pause threads fully", "For Unity games that crash while loading, like Megabonk. Can make other games freeze")
             }
             // Fastsync-only switches: shown for every game, usable only while
             // Settings › Sync engine is Fastsync.
@@ -4474,10 +4474,10 @@ struct LibraryDetail: View {
             Text("Applies at the next launch.")
         }
     }
-    private func compatLabel(_ title: String, _ note: String) -> some View {
+    private func compatLabel(_ title: LocalizedStringKey, _ subtitle: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-            Text(note).font(.caption).foregroundStyle(.secondary)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -5003,11 +5003,11 @@ struct DockOfflineMark: View {
     static func explanation(_ mark: DockOffline.Mark) -> String {
         switch mark {
         case .ready(let saved):
-            return "Steam signed in online on this device on \(saved.formatted(date: .abbreviated, time: .omitted)) and can now sign this account in without a connection. With no internet, Madeira asks Steam to start the game offline; Steam checks its saved sign-in and its saved list of your licenses each time. Its offline sign-in expires after a while, so start a game online now and then. A game that needs its own servers still needs them."
+            return String(localized: "Steam signed in online on this device on \(saved.formatted(date: .abbreviated, time: .omitted)) and can now sign this account in without a connection. With no internet, Madeira asks Steam to start the game offline; Steam checks its saved sign-in and its saved list of your licenses each time. Its offline sign-in expires after a while, so start a game online now and then. A game that needs its own servers still needs them.")
         case .needsFirstStart:
-            return "Steam can sign this account in offline, but it prepares this game's program for your account the first time it starts, and that needs a connection. Start this game once while you are online."
+            return String(localized: "Steam can sign this account in offline, but it prepares this game's program for your account the first time it starts, and that needs a connection. Start this game once while you are online.")
         case .needsOnline:
-            return "Steam has not saved an offline sign-in on this device yet. Start any Steam game once while you are online; after that, installed games can start without a connection."
+            return String(localized: "Steam has not saved an offline sign-in on this device yet. Start any Steam game once while you are online; after that, installed games can start without a connection.")
         }
     }
 }
