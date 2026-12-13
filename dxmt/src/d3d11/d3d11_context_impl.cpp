@@ -3944,7 +3944,7 @@ public:
             cmd_cpbuf_uv.slice = cmd.Src.ArraySlice;
             cmd_cpbuf_uv.level = cmd.Src.MipLevel;
             cmd_cpbuf_uv.origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
-            cmd_cpbuf_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+            cmd_cpbuf_uv.size = {std::max<uint32_t>(1u, (uint32_t)(cmd.SrcSize.width >> 1)), std::max<uint32_t>(1u, (uint32_t)((cmd.SrcSize.height + 1) >> 1)),
                                  cmd.SrcSize.depth};
             cmd_cpbuf_uv.dst = dst->buffer();
             cmd_cpbuf_uv.offset = uv_offset + dst_offset;
@@ -4074,7 +4074,7 @@ public:
             cmd_cptex_uv.src_offset = uv_offset + src_offset;
             cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
             cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
-            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+            cmd_cptex_uv.size = {std::max<uint32_t>(1u, (uint32_t)(cmd.SrcSize.width >> 1)), std::max<uint32_t>(1u, (uint32_t)((cmd.SrcSize.height + 1) >> 1)),
                                  cmd.SrcSize.depth};
             cmd_cptex_uv.dst = dst_uv;
             cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
@@ -4149,7 +4149,7 @@ public:
             cmd_cptex_uv.src_slice = cmd.Src.ArraySlice;
             cmd_cptex_uv.src_level = cmd.Src.MipLevel;
             cmd_cptex_uv.src_origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
-            cmd_cptex_uv.src_size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
+            cmd_cptex_uv.src_size = {std::max<uint32_t>(1u, (uint32_t)(cmd.SrcSize.width >> 1)), std::max<uint32_t>(1u, (uint32_t)((cmd.SrcSize.height + 1) >> 1)),
                                      cmd.SrcSize.depth};
             cmd_cptex_uv.dst = dst_uv;
             cmd_cptex_uv.dst_slice = cmd.Dst.ArraySlice;
@@ -4208,18 +4208,32 @@ public:
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
           if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            // on-device copy: route the UV plane through a temp buffer too
+            auto src_uv = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ, 1);
             auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
-            uint32_t uv_offset = cmd.SrcOrigin.z * src_->bytesPerImage +
-                                 (cmd.Src.Height + (cmd.SrcOrigin.y >> 1)) * src_->bytesPerRow +
-                                 (cmd.SrcOrigin.x & ~1u);
+            uint32_t uv_w = std::max<uint32_t>(1u, (uint32_t)(cmd.SrcSize.width >> 1));
+            uint32_t uv_h = std::max<uint32_t>(1u, (uint32_t)((cmd.SrcSize.height + 1) >> 1));
+            uint32_t uv_bpr = uv_w * 2; // RG8 texel
+            uint32_t uv_bpi = uv_bpr * uv_h;
+            auto [uv_buffer, uv_offset] = enc.allocateTempBuffer(uv_bpi * cmd.SrcSize.depth, 256);
+            auto &cmd_cpbuf_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+            cmd_cpbuf_uv.type = WMTBlitCommandCopyFromTextureToBuffer;
+            cmd_cpbuf_uv.src = src_uv;
+            cmd_cpbuf_uv.slice = cmd.Src.ArraySlice;
+            cmd_cpbuf_uv.level = cmd.Src.MipLevel;
+            cmd_cpbuf_uv.origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
+            cmd_cpbuf_uv.size = {uv_w, uv_h, cmd.SrcSize.depth};
+            cmd_cpbuf_uv.dst = uv_buffer;
+            cmd_cpbuf_uv.offset = uv_offset;
+            cmd_cpbuf_uv.bytes_per_row = uv_bpr;
+            cmd_cpbuf_uv.bytes_per_image = uv_bpi;
             auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
             cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
-            cmd_cptex_uv.src = src->buffer();
-            cmd_cptex_uv.src_offset = uv_offset + src_offset;
-            cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
-            cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
-            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
-                                 cmd.SrcSize.depth};
+            cmd_cptex_uv.src = uv_buffer;
+            cmd_cptex_uv.src_offset = uv_offset;
+            cmd_cptex_uv.bytes_per_row = uv_bpr;
+            cmd_cptex_uv.bytes_per_image = uv_bpi;
+            cmd_cptex_uv.size = {uv_w, uv_h, cmd.SrcSize.depth};
             cmd_cptex_uv.dst = dst_uv;
             cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
             cmd_cptex_uv.level = cmd.Dst.MipLevel;
@@ -4281,18 +4295,32 @@ public:
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
           if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_NV12) && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12)) {
+            // on-device copy: route the UV plane through a temp buffer too
+            auto src_uv = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ, 1);
             auto dst_uv = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
-            uint32_t uv_offset = cmd.SrcOrigin.z * src_->bytesPerImage +
-                                 (cmd.Src.Height + (cmd.SrcOrigin.y >> 1)) * src_->bytesPerRow +
-                                 (cmd.SrcOrigin.x & ~1u);
+            uint32_t uv_w = std::max<uint32_t>(1u, (uint32_t)(cmd.SrcSize.width >> 1));
+            uint32_t uv_h = std::max<uint32_t>(1u, (uint32_t)((cmd.SrcSize.height + 1) >> 1));
+            uint32_t uv_bpr = uv_w * 2; // RG8 texel
+            uint32_t uv_bpi = uv_bpr * uv_h;
+            auto [uv_buffer, uv_offset] = enc.allocateTempBuffer(uv_bpi * cmd.SrcSize.depth, 256);
+            auto &cmd_cpbuf_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+            cmd_cpbuf_uv.type = WMTBlitCommandCopyFromTextureToBuffer;
+            cmd_cpbuf_uv.src = src_uv;
+            cmd_cpbuf_uv.slice = cmd.Src.ArraySlice;
+            cmd_cpbuf_uv.level = cmd.Src.MipLevel;
+            cmd_cpbuf_uv.origin = {cmd.SrcOrigin.x >> 1, cmd.SrcOrigin.y >> 1, cmd.SrcOrigin.z};
+            cmd_cpbuf_uv.size = {uv_w, uv_h, cmd.SrcSize.depth};
+            cmd_cpbuf_uv.dst = uv_buffer;
+            cmd_cpbuf_uv.offset = uv_offset;
+            cmd_cpbuf_uv.bytes_per_row = uv_bpr;
+            cmd_cpbuf_uv.bytes_per_image = uv_bpi;
             auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
             cmd_cptex_uv.type = WMTBlitCommandCopyFromBufferToTexture;
-            cmd_cptex_uv.src = src->buffer();
-            cmd_cptex_uv.src_offset = uv_offset + src_offset;
-            cmd_cptex_uv.bytes_per_row = src_->bytesPerRow;
-            cmd_cptex_uv.bytes_per_image = src_->bytesPerImage;
-            cmd_cptex_uv.size = {std::max(1u, cmd.SrcSize.width >> 1), std::max(1u, (cmd.SrcSize.height + 1) >> 1),
-                                 cmd.SrcSize.depth};
+            cmd_cptex_uv.src = uv_buffer;
+            cmd_cptex_uv.src_offset = uv_offset;
+            cmd_cptex_uv.bytes_per_row = uv_bpr;
+            cmd_cptex_uv.bytes_per_image = uv_bpi;
+            cmd_cptex_uv.size = {uv_w, uv_h, cmd.SrcSize.depth};
             cmd_cptex_uv.dst = dst_uv;
             cmd_cptex_uv.slice = cmd.Dst.ArraySlice;
             cmd_cptex_uv.level = cmd.Dst.MipLevel;
