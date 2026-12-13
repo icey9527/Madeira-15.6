@@ -2930,7 +2930,7 @@ struct LibraryBadges: View {
         entry.folderBytes.map { String(format: $0 < 1_000_000_000 ? "%.2f GB" : "%.1f GB", Double($0) / 1_000_000_000) }
     }
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
@@ -3932,7 +3932,12 @@ private struct LibrarySheets: ViewModifier {
             .sheet(isPresented: $browser) {
                 AppNavigationView { ExecutableBrowser(folder: LibraryModel.drive) { entry in
                     // madeira-bcd: the page shows the entry as stored, with its recommended settings.
-                    model.save(entry); browser = false; selected = model.entries.first { $0.id == entry.id } ?? entry
+                    model.save(entry)
+                    browser = false
+                    let target = model.entries.first { $0.id == entry.id } ?? entry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        selected = target
+                    }
                 } }
             }
             .sheet(item: $selected) { entry in
@@ -4087,7 +4092,7 @@ struct LibraryDetail: View {
     /// "None", or how many keys this game's own config sets.
     static func configSummary(_ config: String?) -> String {
         let count = MadeiraConfig.parse(config ?? "").count
-        return count == 0 ? "None" : count == 1 ? "1 setting" : "\(count) settings"
+        return count == 0 ? L("None") : count == 1 ? L("1 setting") : String(localized: "\(count) settings")
     }
     private func start() {
         guard !leaving else { return }
@@ -4807,7 +4812,7 @@ struct ControllerBindsPage: View {
     /// happens in this session; Game details passes none.
     var controls: [TouchControl] = []
 
-    private static let groups: [(String, [String])] = [
+    private static let groups: [(LocalizedStringKey, [String])] = [
         ("Sticks", ["LS", "RS"]),
         ("Face", ["A", "B", "X", "Y"]),
         ("Bumpers & triggers", ["LB", "RB", "LT", "RT"]),
@@ -4857,12 +4862,12 @@ struct ControllerBindsPage: View {
         return LabeledContent15 {
             Menu {
                 if name == "LS" || name == "RS" {
-                    pick(name, name == "RS" ? "Mouse" : "Nothing", .none)
-                    pick(name, "WASD", .joystickWASD)
-                    pick(name, "Arrow keys", .joystickArrows)
+                    pick(name, name == "RS" ? L("Mouse") : L("Nothing"), .none)
+                    pick(name, L("WASD"), .joystickWASD)
+                    pick(name, L("Arrow keys"), .joystickArrows)
                 } else {
-                    pick(name, "Left click", .mouseLeft)
-                    pick(name, "Right click", .mouseRight)
+                    pick(name, L("Left click"), .mouseLeft)
+                    pick(name, L("Right click"), .mouseRight)
                     Menu("字母键") { ForEach(0x41...0x5A, id: \.self) { vk in pick(name, String(UnicodeScalar(UInt8(vk))), .key(Int32(vk))) } }
                     Menu("数字键") { ForEach(0x30...0x39, id: \.self) { vk in pick(name, String(UnicodeScalar(UInt8(vk))), .key(Int32(vk))) } }
                     Menu("功能键") { ForEach(0...11, id: \.self) { i in pick(name, "F\(i + 1)", .key(Int32(0x70 + i))) } }
@@ -4886,8 +4891,8 @@ struct ControllerBindsPage: View {
                         pick(name, "Numpad *", .key(0x6A)); pick(name, "Numpad +", .key(0x6B)); pick(name, "Numpad −", .key(0x6D))
                         pick(name, "Numpad .", .key(0x6E)); pick(name, "Numpad /", .key(0x6F))
                     }
-                    pick(name, "Show keyboard", .keyboardToggle)
-                    pick(name, "Nothing", .none)
+                    pick(name, L("Show keyboard"), .keyboardToggle)
+                    pick(name, L("Nothing"), .none)
                 }
                 if changed {
                     Divider()
@@ -4917,12 +4922,12 @@ struct ControllerBindsPage: View {
     /// Row text for an action, in the words the menu uses.
     static func describe(_ action: ControlAction, input: String) -> String {
         switch action {
-        case .none:            return input == "RS" ? "Mouse" : "Nothing"
-        case .mouseLeft:       return "Left click"
-        case .mouseRight:      return "Right click"
-        case .joystickWASD:    return "WASD"
-        case .joystickArrows:  return "Arrow keys"
-        case .keyboardToggle:  return "Show keyboard"
+        case .none:            return input == "RS" ? L("Mouse") : L("Nothing")
+        case .mouseLeft:       return L("Left click")
+        case .mouseRight:      return L("Right click")
+        case .joystickWASD:    return L("WASD")
+        case .joystickArrows:  return L("Arrow keys")
+        case .keyboardToggle:  return L("Show keyboard")
         case .pad(let n):      return n
         case .key(let vk):     return keyName(vk)
         }
@@ -5110,7 +5115,7 @@ struct DisplayRateSettings: View {
 struct MadeiraCredit: View {
     let name: String
     let handle: String
-    let role: String
+    let role: LocalizedStringKey
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
@@ -5180,7 +5185,7 @@ struct MemoryHostTestRow: View {
     var body: some View {
         Button {
             running = true
-            last = "Starting…"
+            last = L("Starting…")
             MadeiraMemoryHostTest({ line in
                 LogStore.shared.log("[memhost] \(line)")
                 DispatchQueue.main.async { last = line }
@@ -5188,7 +5193,7 @@ struct MemoryHostTestRow: View {
                 DispatchQueue.main.async { running = false }
             })
         } label: {
-            Label(running ? "Testing extension memory…" : "Test extension memory", systemImage: "memorychip")
+            Label(running ? L("Testing extension memory…") : L("Test extension memory"), systemImage: "memorychip")
         }
         .disabled(running)
         if !last.isEmpty {
@@ -5223,7 +5228,7 @@ struct RuntimeMemorySyncSettings: View {
     @State private var donorPoolMB = Self.intKey("donor-pool-mb")
     @State private var coverage = Self.currentCoverage()
     @State private var wow64 = MadeiraConfig.get("swap-" + "wow64") ?? ""
-    static let wow64Choices: [(String, String)] = [("", "Donor RAM only"), ("1", "Donor RAM, then the swap file"), ("2", "Never tiered (RAM only)")]
+    static let wow64Choices: [(String, String)] = [("", L("Donor RAM only")), ("1", L("Donor RAM, then the swap file")), ("2", L("Never tiered (RAM only)"))]
     @State private var engine = SyncEngine.current
     @State private var eco = MadeiraConfig.bool("eco", default: false)
     @State private var changed = false
@@ -5242,7 +5247,7 @@ struct RuntimeMemorySyncSettings: View {
         String(format: "%g GB", Double(mb) / 1024)   // 1.5, 4, 4.25 ...
     }
 
-    private func mbPicker(_ title: String, key: String, value: Binding<Int>, choices: [Int],
+    private func mbPicker(_ title: LocalizedStringKey, key: String, value: Binding<Int>, choices: [Int],
                           zero: String, label: @escaping (Int) -> String) -> some View {
         Picker(title, selection: Binding(get: { value.wrappedValue }, set: { mb in
             value.wrappedValue = mb; changed = true
@@ -5257,11 +5262,11 @@ struct RuntimeMemorySyncSettings: View {
     var body: some View {
         Section {
             mbPicker("JIT 内存池", key: "pool", value: $poolMB, choices: Self.poolChoices,
-                     zero: "Default (896 MB)", label: { "\($0) MB" })
+                     zero: L("Default (896 MB)"), label: { "\($0) MB" })
             mbPicker("显存", key: "vram-mb", value: $vramMB, choices: Self.vramChoices,
-                     zero: "Automatic", label: Self.gb)
+                     zero: L("Automatic"), label: Self.gb)
             mbPicker("交换内存等级", key: "swap-mb", value: $swapMB, choices: Self.swapChoices,
-                     zero: "Off", label: Self.gb)
+                     zero: L("Off"), label: Self.gb)
             Picker("交换内存覆盖范围", selection: Binding(get: { coverage }, set: { mode in
                 coverage = mode; changed = true
                 // With swap-mode = 2 no key means broad, so classic is written out.
@@ -5272,7 +5277,7 @@ struct RuntimeMemorySyncSettings: View {
                 if !Self.coverageChoices.contains(where: { $0.0 == coverage }) { Text(coverage).tag(coverage) }
             }
             .disabled(swapMB == 0)
-            mbPicker("Donor pool", key: "donor-pool-mb", value: $donorPoolMB, choices: Self.donorPoolChoices, zero: "Off", label: Self.gb)
+            mbPicker("Donor pool", key: "donor-pool-mb", value: $donorPoolMB, choices: Self.donorPoolChoices, zero: L("Off"), label: Self.gb)
                 .disabled(swapMB == 0)
             Picker("32-bit programs", selection: Binding(get: { wow64 }, set: { choice in
                 wow64 = choice; changed = true
@@ -5332,8 +5337,8 @@ struct LibraryPointerSettings: View {
         Picker("指针模式", selection: mode) {
             Text("绝对模式").tag("absolute"); Text("相对模式").tag("relative"); Text("触控").tag("touch")
         }.pickerStyle(.segmented)
-        Text(input.touchMode ? "Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll."
-             : (input.relative ? "Drag to send relative mouse movement for mouse-look. Tap to click." : "Drag the pointer like a trackpad. Tap to click."))
+        Text(input.touchMode ? L("Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll.")
+             : (input.relative ? L("Drag to send relative mouse movement for mouse-look. Tap to click.") : L("Drag the pointer like a trackpad. Tap to click.")))
             .font(.caption).foregroundStyle(.secondary)
         if UIDevice.current.userInterfaceIdiom == .phone {
             Text("Using a mouse? Turn on AssistiveTouch (Settings > Accessibility > Touch), then reopen Madeira.")
@@ -5358,7 +5363,7 @@ struct GraphicsSettings: View {
         ("", L("DXMT (default)")), ("native", L("DXMT native frontend (32-bit)")), ("wined3d", L("Wine wined3d on OpenGL (Zink)")),
     ]
     static let d3d11Choices: [(String, String)] = [("", L("DXMT (default)")), ("dxvk", L("DXVK on Vulkan (experimental)"))]
-    static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", "vkd3d-proton on Vulkan")]
+    static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", L("vkd3d-proton on Vulkan"))]
     static let vulkanChoices: [(String, String)] = [("", L("Automatic")), ("moltenvk", "MoltenVK"), ("kosmickrisp", "KosmicKrisp")]
 
     static func bundled(_ path: String) -> Bool {
@@ -5409,7 +5414,7 @@ struct GraphicsSettings: View {
 
     /// A menu picker over `choices`; a stored value that is not one of them stays selectable as itself.
     private func choicePicker(_ title: String, key: String, value: Binding<String>, choices: [(String, String)],
-                              other: (String) -> String = { "Other (\($0))" }) -> some View {
+                              other: (String) -> String = { String(format: L("Other (%@)"), $0) }) -> some View {
         Picker(title, selection: Binding(get: { value.wrappedValue }, set: { choice in
             value.wrappedValue = choice
             write(key, choice.isEmpty ? nil : choice)
@@ -5463,7 +5468,7 @@ struct GraphicsSettings: View {
             if d3d9 == "wined3d" {
                 let backend = (MadeiraConfig.get(Self.glBackendKey) ?? "").lowercased()
                 if !Self.hasZink || (!backend.isEmpty && backend != "zink") {
-                    note(Self.hasZink ? "madeira.cfg sets gl-backend = \(backend); wined3d needs gl-backend = zink."
+                    note(Self.hasZink ? String(format: L("madeira.cfg sets gl-backend = %@; wined3d needs gl-backend = zink."), backend)
                                       : L("This build has no Zink OpenGL backend (gl/ folder), so wined3d cannot start."), warning: true)
                 }
             }
@@ -5473,7 +5478,7 @@ struct GraphicsSettings: View {
             note(d3d11Note)
             if !Self.hasDxvk { note(L("DXVK is not in this build."), warning: d3d11 == "dxvk") }
             if d3d11 == "dxvk" && !d3d12.isEmpty && d3d12 != "vkd3d" {
-                note("Direct3D 12 is set to \(d3d12); with DXVK only vkd3d-proton can show Direct3D 12 games.", warning: true)
+                note(String(format: L("Direct3D 12 is set to %@; with DXVK only vkd3d-proton can show Direct3D 12 games."), d3d12), warning: true)
             }
 
             choicePicker(L("Direct3D 12"), key: "d3d12", value: $d3d12,
@@ -6076,7 +6081,7 @@ struct LibraryHUD: View {
                 Toggle("性能浮层", isOn: $model.performance)
                 if model.performance {
                     ForEach(OverlayStyle.fields, id: \.self) { field in
-                        Toggle(field, isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
+                        Toggle(LocalizedStringKey(field), isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
                             model.overlayFields.removeAll { $0 == field }; if on { model.overlayFields.append(field) }
                         })).font(.subheadline)
                     }
@@ -6171,8 +6176,8 @@ enum OverlayStyle {
     static let labelsKey = "madeiraOverlayLabels", coloursKey = "madeiraOverlayColours"
     static let refreshKey = "madeiraOverlayRefresh", graphSecondsKey = "madeiraOverlayGraphSeconds"
     /// "grid": up to five cells a row (as first made); "row": one long row; "column": one figure a line.
-    static let layouts: [(id: String, name: String)] = [("grid", "Grid"), ("row", "One row"), ("column", "Column")]
-    static let backgrounds: [(id: String, name: String)] = [("glass", "Glass"), ("dark", "Dark"), ("clear", "None")]
+    static let layouts: [(id: String, name: LocalizedStringKey)] = [("grid", "Grid"), ("row", "One row"), ("column", "Column")]
+    static let backgrounds: [(id: String, name: LocalizedStringKey)] = [("glass", "Glass"), ("dark", "Dark"), ("clear", "None")]
     /// The figures the overlay can show, in the order of the menu's switches.
     static let fields = ["FPS", "Frame time", "1% lows", "0.1% lows", "Frame graph", "CPU", "GPU", "RAM", "JIT memory", "Swap & donor", "Battery", "Thermal"]
 }
