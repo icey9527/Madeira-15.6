@@ -15,10 +15,10 @@ enum JITMethod: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .automatic: return "Automatic"
-        case .trollStore: return "TrollStore"
-        case .stikDebug: return "StikDebug"
-        case .builtIn: return "Built-in StikJIT"
+        case .automatic: return L("Automatic")
+        case .trollStore: return L("TrollStore")
+        case .stikDebug: return L("StikDebug")
+        case .builtIn: return L("Built-in StikJIT")
         }
     }
 
@@ -116,7 +116,7 @@ enum JITPairingFileStore {
         guard status == errSecSuccess else {
             throw NSError(domain: "MadeiraJIT", code: 12,
                           userInfo: [NSLocalizedDescriptionKey:
-                            "The pairing file could not be saved in the Keychain (\(status)). Unlock this device and try again."])
+                            String(localized: "The pairing file could not be saved in the Keychain (\(Int(status))). Unlock this device and try again.")])
         }
         UserDefaults.standard.set(source.rawValue, forKey: sourceKey)
     }
@@ -188,7 +188,7 @@ final class JITCoordinator: ObservableObject {
             case .vpn:
                 return L("Madeira couldn't reach this device. Connect LocalDevVPN, then try again.")
             case .pairing:
-                return "This device closed the connection, which usually means it no longer accepts Madeira's pairing. Pair again, and check that LocalDevVPN is connected."
+                return L("This device closed the connection, which usually means it no longer accepts Madeira's pairing. Pair again, and check that LocalDevVPN is connected.")
             }
         }
     }
@@ -280,7 +280,7 @@ final class JITCoordinator: ObservableObject {
             if StikJITHelper.ready {
                 completion(.success(()))
             } else {
-                let message = "Close Madeira and use Open with JIT in TrollStore, then try again."
+                let message = L("Close Madeira and use Open with JIT in TrollStore, then try again.")
                 error = message
                 completion(.failure(CoordinatorError.setupRequired(message)))
             }
@@ -348,10 +348,10 @@ final class JITCoordinator: ObservableObject {
                                        vpnWasUp ? 1 : 0, probe.detail))
             self?.loopbackAnswered = probe.reachable
             guard let self, !probe.reachable, JITNetworkShortcut.shared.enabled else { proceed(false); return }
-            status = "Running the \(JITNetworkShortcut.name) shortcut…"
+            status = String(localized: "Running the \(JITNetworkShortcut.name) shortcut…")
             JITNetworkShortcut.shared.start { [weak self] outcome in
                 if case .failed(let why) = outcome {
-                    stopped("Your \(JITNetworkShortcut.name) shortcut stopped: \(why) Check its steps in Shortcuts, then try again.")
+                    stopped(String(localized: "Your \(JITNetworkShortcut.name) shortcut stopped: \(why) Check its steps in Shortcuts, then try again."))
                     return
                 }
                 // LocalDevVPN's Connect returns before its tunnel routes (about 5 s
@@ -375,12 +375,12 @@ final class JITCoordinator: ObservableObject {
     func connectWithShortcut() {
         busy = true
         error = nil
-        status = "Running the \(JITNetworkShortcut.name) shortcut…"
+        status = String(localized: "Running the \(JITNetworkShortcut.name) shortcut…")
         JITNetworkShortcut.shared.start { [weak self] outcome in
             if case .failed(let why) = outcome {
                 self?.busy = false
                 self?.status = nil
-                self?.error = "The \(JITNetworkShortcut.name) shortcut did not run: \(why)."
+                self?.error = String(localized: "The \(JITNetworkShortcut.name) shortcut did not run: \(why).")
                 return
             }
             LoopbackProbe.waitUntilReachable(within: 15) { [weak self] probe in
@@ -401,7 +401,7 @@ final class JITCoordinator: ObservableObject {
         case .automatic:
             assertionFailure("Automatic must resolve to a concrete JIT method")
         case .trollStore:
-            let message = "TrollStore JIT is enabled by opening Madeira with JIT in TrollStore."
+            let message = L("TrollStore JIT is enabled by opening Madeira with JIT in TrollStore.")
             error = message
             completion(.failure(CoordinatorError.setupRequired(message)))
         case .stikDebug:
@@ -735,7 +735,7 @@ struct JITSetupView: View {
                             trollStoreProbeResult = passed
                                 ? (StikJITHelper.isTrollStoreLite
                                    ? "双映射与代码执行检查通过"
-                                   : "TrollStore RX allocation probe passed.")
+                                   : L("TrollStore RX allocation probe passed."))
                                 : (detail.isEmpty ? "本地 JIT 检查失败。" : detail)
                         }
                         if let trollStoreProbeResult {

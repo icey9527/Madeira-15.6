@@ -84,8 +84,8 @@ struct GOGGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if gog.signedIn && !gog.refreshing && others.isEmpty && search.isEmpty {
-                    Text(gog.libraryUpdated == nil ? "Pull down to load your GOG library."
-                         : "No Windows games were found in this GOG library.").foregroundStyle(.secondary)
+                    Text(gog.libraryUpdated == nil ? L("Pull down to load your GOG library.")
+                         : L("No Windows games were found in this GOG library.")).foregroundStyle(.secondary)
                 }
                 if gog.signedIn && !others.isEmpty {
                     Button {
@@ -99,7 +99,7 @@ struct GOGGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -305,20 +305,20 @@ struct GOGDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting for the other GOG download to finish…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting for the other GOG download to finish…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return p.step.map { $0 + "…" } ?? "Preparing download…"
-            case .verifying: return "Checking installed files… \(Int(p.fraction * 100))%"
-            case .finishing: return "Finishing…"
+            case .preparing: return p.step.map { $0 + "…" } ?? L("Preparing download…")
+            case .verifying: return String(format: L("Checking installed files… %@"), "\(Int(p.fraction * 100))%")
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(gogBytes(p.doneBytes)) of \(gogBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), gogBytes(p.doneBytes), gogBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(gogBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -455,9 +455,9 @@ struct GOGSetupRows: View {
 
     static func text(_ state: GOGSetup.State) -> String {
         switch state {
-        case .pending: return "Installs at the next start"
-        case .done: return "Installed"
-        case .failed(let code): return "Failed (code \(code)); Repair runs it again"
+        case .pending: return L("Installs at the next start")
+        case .done: return L("Installed")
+        case .failed(let code): return String(localized: "Failed (code \(Int(code))); Repair runs it again")
         }
     }
 }
@@ -646,7 +646,7 @@ struct GOGSignInView: View {
     private func submit(_ text: String) {
         guard !busy else { return }
         guard let code = GOGAPI.authorizationCode(in: text) else {
-            failure = "This is not a GOG sign-in address. Copy the address of the page GOG opens after you sign in."
+            failure = L("This is not a GOG sign-in address. Copy the address of the page GOG opens after you sign in.")
             return
         }
         busy = true

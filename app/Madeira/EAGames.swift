@@ -82,8 +82,8 @@ struct EAGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if ea.signedIn && !ea.refreshing && others.isEmpty && search.isEmpty {
-                    Text(ea.libraryUpdated == nil ? "Pull down to load your EA library."
-                         : "No PC games were found in this EA account.").foregroundStyle(.secondary)
+                    Text(ea.libraryUpdated == nil ? L("Pull down to load your EA library.")
+                         : L("No PC games were found in this EA account.")).foregroundStyle(.secondary)
                 }
                 if ea.signedIn && !others.isEmpty {
                     Button {
@@ -97,7 +97,7 @@ struct EAGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -302,20 +302,20 @@ struct EADownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting for the other EA download to finish…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting for the other EA download to finish…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return p.step.map { $0 + "…" } ?? "Preparing download…"
-            case .verifying: return "Checking installed files… \(Int(p.fraction * 100))%"
-            case .finishing: return "Finishing…"
+            case .preparing: return p.step.map { $0 + "…" } ?? L("Preparing download…")
+            case .verifying: return String(format: L("Checking installed files… %@"), "\(Int(p.fraction * 100))%")
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(eaBytes(p.doneBytes)) of \(eaBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), eaBytes(p.doneBytes), eaBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(eaBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -568,7 +568,7 @@ struct EASignInView: View {
     private func submit(_ text: String) {
         guard !busy else { return }
         guard let code = EAAPI.authorizationCode(in: text) else {
-            failure = "This is not an EA sign-in address. Copy the address of the page EA opens after you sign in."
+            failure = L("This is not an EA sign-in address. Copy the address of the page EA opens after you sign in.")
             return
         }
         busy = true

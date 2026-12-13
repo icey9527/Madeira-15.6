@@ -100,19 +100,22 @@ struct GameRecommendation: Equatable {
     /// A short list of the switches it sets, for Game details.
     var switchSummary: String {
         var parts: [String] = []
-        if let avx { parts.append("AVX \(avx ? "on" : "off")") }
-        if let nvidia { parts.append("NVIDIA \(nvidia ? "on" : "off")") }
-        if let olderNvidia { parts.append("older NVIDIA card \(olderNvidia ? "on" : "off")") }
-        if let wineVCRT { parts.append("Wine's C++ runtime \(wineVCRT ? "on" : "off")") }
-        if fastSync == false { parts.append("fast synchronization off") }
-        if let semaphoreFastPath { parts.append("fast semaphore waits \(semaphoreFastPath ? "on" : "off")") }
+        if let avx { parts.append(avx ? String(localized: "AVX on") : String(localized: "AVX off")) }
+        if let nvidia { parts.append(nvidia ? String(localized: "NVIDIA on") : String(localized: "NVIDIA off")) }
+        if let olderNvidia { parts.append(olderNvidia ? String(localized: "older NVIDIA card on") : String(localized: "older NVIDIA card off")) }
+        if let wineVCRT { parts.append(wineVCRT ? String(localized: "Wine's C++ runtime on") : String(localized: "Wine's C++ runtime off")) }
+        if fastSync == false { parts.append(String(localized: "fast synchronization off")) }
+        if let semaphoreFastPath { parts.append(semaphoreFastPath ? String(localized: "fast semaphore waits on") : String(localized: "fast semaphore waits off")) }
         if let fpsMode {
-            let label = [1: "60", 3: "30", 4: "40", 0: "display maximum", 2: "uncapped"][fpsMode] ?? "\(fpsMode)"
-            parts.append("FPS limit \(label)")
+            let label = [1: "60", 3: "30", 4: "40", 0: String(localized: "display maximum"), 2: String(localized: "uncapped")][fpsMode] ?? "\(fpsMode)"
+            parts.append(String(localized: "FPS limit \(label)"))
         }
-        if let resolution { parts.append(resolution == Self.screen720 ? "this screen's shape at 720 lines" : resolution) }
-        if launchMode == "desktop" { parts.append("starts in the Wine desktop") }
-        if startServices == true { parts.append("Windows services first") }
+        if let resolution {
+            let raw = resolution == Self.screen720 ? "this screen's shape at 720 lines" : resolution
+            parts.append(resolution == Self.screen720 ? String(localized: "this screen's shape at 720 lines") : raw)
+        }
+        if launchMode == "desktop" { parts.append(String(localized: "starts in the Wine desktop")) }
+        if startServices == true { parts.append(String(localized: "Windows services first")) }
         return parts.joined(separator: ", ")
     }
 }

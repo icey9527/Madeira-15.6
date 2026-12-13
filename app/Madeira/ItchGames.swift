@@ -87,8 +87,8 @@ struct ItchGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if itch.signedIn && !itch.refreshing && others.isEmpty && search.isEmpty {
-                    Text(itch.libraryUpdated == nil ? "Pull down to load your itch.io library."
-                         : "No Windows games yet. Games you buy or claim on itch.io show here, and so do the games in your itch.io collections. For a free game, use Find a game.")
+                    Text(itch.libraryUpdated == nil ? L("Pull down to load your itch.io library.")
+                         : L("No Windows games yet. Games you buy or claim on itch.io show here, and so do the games in your itch.io collections. For a free game, use Find a game."))
                         .foregroundStyle(.secondary)
                 }
                 if itch.signedIn {
@@ -118,7 +118,7 @@ struct ItchGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -305,19 +305,19 @@ struct ItchDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting for the other itch.io download to finish…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting for the other itch.io download to finish…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return "Finding the game's Windows download…"
-            case .unpacking: return p.totalBytes > 0 ? "Unpacking… \(Int(p.fraction * 100))%" : "Unpacking…"
+            case .preparing: return L("Finding the game's Windows download…")
+            case .unpacking: return p.totalBytes > 0 ? String(format: L("Unpacking… %@"), "\(Int(p.fraction * 100))%") : L("Unpacking…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(itchBytes(p.doneBytes)) of \(itchBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), itchBytes(p.doneBytes), itchBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(itchBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -477,8 +477,8 @@ struct ItchEntrySection: View {
             Text("itch.io")
         } footer: {
             Text(record?.setup != nil
-                 ? "Play runs this game's installer in the Wine desktop. Once it has installed the game, Madeira switches Play to the game's own program."
-                 : "The game starts its own program in Wine. If Madeira picked the wrong program, change it in Launch.")
+                 ? L("Play runs this game's installer in the Wine desktop. Once it has installed the game, Madeira switches Play to the game's own program.")
+                 : L("The game starts its own program in Wine. If Madeira picked the wrong program, change it in Launch."))
         }
         .task(id: id) { await itch.loadChoice(id, force: true) }
         .confirmationDialog("Uninstall \(entry.title)? Its downloaded files are deleted from this device. Saves stored elsewhere are kept.",

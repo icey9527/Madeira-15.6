@@ -98,7 +98,7 @@ final class SteamWorkshopModel: ObservableObject {
                     SteamWorkshopRequests.details(appID: appID, ids: Array(others))
                 }
                 let found = (try? SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil).items) ?? []
-                unsubscribedInstalled[appID] = others.map { id in found.first { $0.id == id } ?? SteamWorkshopItem(id: id, appID: appID, title: "Item \(id)") }
+                unsubscribedInstalled[appID] = others.map { id in found.first { $0.id == id } ?? SteamWorkshopItem(id: id, appID: appID, title: String(format: L("Item %@"), "\(id)")) }
             }
             SteamLog.event("[steam-workshop] app=\(appID) subscribed=\(items.count) installed=\(record(appID).installed.count) pending=\(pending(appID).count)")
         } catch {
@@ -289,12 +289,12 @@ final class SteamWorkshopModel: ObservableObject {
         guard let url = URL(string: text), url.scheme == "https", let host = url.host?.lowercased(),
               host.hasSuffix(".steamusercontent.com") || host.hasSuffix(".steamstatic.com") || host.hasSuffix(".steampowered.com")
                 || host.hasSuffix(".akamaihd.net") else {
-            throw SteamError.chunkDownloadFailed("Steam gave no usable download address for this item.")
+            throw SteamError.chunkDownloadFailed(L("Steam gave no usable download address for this item."))
         }
         let (temporary, response) = try await URLSession.shared.download(from: url)
         defer { try? FileManager.default.removeItem(at: temporary) }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
-            throw SteamError.chunkDownloadFailed("Steam returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0) for this item.")
+            throw SteamError.chunkDownloadFailed(String(localized: "Steam returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0) for this item."))
         }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = folder.appendingPathComponent(SteamWorkshopRecord.legacyFileName(item))
@@ -310,12 +310,12 @@ final class SteamWorkshopModel: ObservableObject {
         let eresult: Int32
         var errorDescription: String? {
             switch eresult {
-            case 2: return "Steam could not do this right now (generic failure). Try again later."
-            case 9: return "Steam does not know this item. It may have been removed."
-            case 15: return "Steam refused: this item is not available to this account."
-            case 25: return "Steam's subscription limit was reached."
-            case 84: return "Steam is limiting requests. Wait a minute and try again."
-            default: return "Steam refused the request (error \(eresult))."
+            case 2: return L("Steam could not do this right now (generic failure). Try again later.")
+            case 9: return L("Steam does not know this item. It may have been removed.")
+            case 15: return L("Steam refused: this item is not available to this account.")
+            case 25: return L("Steam's subscription limit was reached.")
+            case 84: return L("Steam is limiting requests. Wait a minute and try again.")
+            default: return String(localized: "Steam refused the request (error \(Int(eresult))).")
             }
         }
     }
@@ -371,7 +371,7 @@ struct SteamWorkshopItemRow: View {
         case .active(let progress):
             VStack(alignment: .leading, spacing: 2) {
                 ProgressView(value: progress.fraction)
-                Text(progress.totalBytes > 0 ? "\(Int(progress.fraction * 100))% of \(workshopBytes(progress.totalBytes))" : "Preparing…")
+                Text(progress.totalBytes > 0 ? String(format: L("%@ of %@"), "\(Int(progress.fraction * 100))%", workshopBytes(progress.totalBytes)) : L("Preparing…"))
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         case .failed(let message):
@@ -382,17 +382,17 @@ struct SteamWorkshopItemRow: View {
     }
 
     private var caption: String {
-        if item.isCollection { return "Collection: subscribe to its items on Steam" }
-        if item.banned { return "Removed by Steam" }
-        if item.result != 1 && item.result != 0 { return "Not available on Steam" }
-        if !item.isContent { return "Not game content" }
+        if item.isCollection { return L("Collection: subscribe to its items on Steam") }
+        if item.banned { return L("Removed by Steam") }
+        if item.result != 1 && item.result != 0 { return L("Not available on Steam") }
+        if !item.isContent { return L("Not game content") }
         let record = model.record(appID)
         if model.isOnDisk(item, appID: appID) {
             let size = record.entries[item.id]?.size ?? 0
-            let installed = size > 0 ? "Installed · \(workshopBytes(size))" : "Installed"
-            return record.needsUpdate(item) ? installed + " · Update available" : installed
+            let installed = size > 0 ? String(format: L("Installed · %@"), workshopBytes(size)) : L("Installed")
+            return record.needsUpdate(item) ? String(format: L("%@ · Update available"), installed) : installed
         }
-        return item.fileSize > 0 ? "Not downloaded · \(workshopBytes(item.fileSize))" : "Not downloaded"
+        return item.fileSize > 0 ? String(format: L("Not downloaded · %@"), workshopBytes(item.fileSize)) : L("Not downloaded")
     }
 
     private var captionIsWarning: Bool {
@@ -455,7 +455,7 @@ struct SteamWorkshopSections: View {
                 }
             }
         } header: {
-            Text(subscribed.map { "Subscribed (\($0.count))" } ?? "Subscribed")
+            Text(subscribed.map { String(localized: "Subscribed (\($0.count))") } ?? L("Subscribed"))
         }
         if let others = model.unsubscribedInstalled[appID], !others.isEmpty {
             Section {

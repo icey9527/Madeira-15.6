@@ -161,8 +161,8 @@ struct GameSetup {
         case notASetup, newerVersion(Int)
         var errorDescription: String? {
             switch self {
-            case .notASetup: return "This isn't a Madeira setup."
-            case .newerVersion: return "This setup was made by a newer Madeira. Update Madeira to apply it."
+            case .notASetup: return String(localized: "This isn't a Madeira setup.")
+            case .newerVersion: return String(localized: "This setup was made by a newer Madeira. Update Madeira to apply it.")
             }
         }
     }
@@ -231,13 +231,13 @@ struct GameSetup {
     var contents: [String] {
         var out: [String] = []
         let fields = entry.keys.filter { !Self.controlKeys.contains($0) && !Self.sameGameKeys.contains($0) }.count
-        if fields > 0 { out.append(fields == 1 ? "1 game setting" : "\(fields) game settings") }
+        if fields > 0 { out.append(fields == 1 ? String(localized: "1 game setting") : String(localized: "\(fields) game settings")) }
         let lines = configLines.count
-        if lines > 0 { out.append(lines == 1 ? "1 config line" : "\(lines) config lines") }
+        if lines > 0 { out.append(lines == 1 ? String(localized: "1 config line") : String(localized: "\(lines) config lines")) }
         let on = switches.filter { ($0.value as? Bool) == true || (($0.value as? String).map { !$0.isEmpty } ?? false) }.count
-        if on > 0 { out.append(on == 1 ? "1 launch switch" : "\(on) launch switches") }
-        if hasControls { out.append("touch controls and controller") }
-        if !iniFiles.isEmpty { out.append(iniFiles.count == 1 ? "1 settings file" : "\(iniFiles.count) settings files") }
+        if on > 0 { out.append(on == 1 ? String(localized: "1 launch switch") : String(localized: "\(on) launch switches")) }
+        if hasControls { out.append(String(localized: "touch controls and controller")) }
+        if !iniFiles.isEmpty { out.append(iniFiles.count == 1 ? String(localized: "1 settings file") : String(localized: "\(iniFiles.count) settings files")) }
         return out
     }
 
@@ -250,7 +250,7 @@ struct GameSetup {
     /// Where each settings file goes, as the player reads it: in the game's folder or on C:.
     var iniPlaces: [String] {
         iniFiles.map { file in
-            if file.path.hasPrefix("game/") { return "Game folder/" + file.path.dropFirst(5) }
+            if file.path.hasPrefix("game/") { return String(localized: "Game folder/\(String(file.path.dropFirst(5)))") }
             if file.path.hasPrefix("drive/") { return "C:\\" + file.path.dropFirst(6).replacingOccurrences(of: "/", with: "\\") }
             return file.path
         }
@@ -412,7 +412,7 @@ struct GameSetupShareSheet: View {
                     Section { Text(error).foregroundStyle(.red) }
                 } else if let setup {
                     Section {
-                        ForEach(setup.contents.isEmpty ? ["Default settings only"] : setup.contents, id: \.self) {
+                        ForEach(setup.contents.isEmpty ? [L("Default settings only")] : setup.contents, id: \.self) {
                             Label($0, systemImage: "checkmark.circle")
                         }
                     } header: {
@@ -443,9 +443,9 @@ struct GameSetupShareSheet: View {
                     let made = try GameSetup(entry: entry)
                     setup = made
                     file = try made.temporaryFile()
-                    text = "\(made.title) setup for Madeira: " + (try made.text())
+                    text = String(localized: "\(made.title) setup for Madeira: ") + (try made.text())
                 } catch {
-                    self.error = "This game's setup could not be saved: \(error.localizedDescription)"
+                    self.error = String(localized: "This game's setup could not be saved: \(error.localizedDescription)")
                 }
             }
         }
@@ -470,7 +470,7 @@ struct GameSetupApplySheet: View {
         AppNavigationView {
             Form {
                 Section {
-                    ForEach(setup.contents.isEmpty ? ["Default settings"] : setup.contents, id: \.self) {
+                    ForEach(setup.contents.isEmpty ? [L("Default settings")] : setup.contents, id: \.self) {
                         Label($0, systemImage: "checkmark.circle")
                     }
                 } header: {
@@ -574,7 +574,7 @@ struct GameSetupInboxSheet: View {
                         model.save(entry)
                         dismiss()
                     } catch {
-                        self.error = "This setup could not be applied: \(error.localizedDescription)"
+                        self.error = String(localized: "This setup could not be applied: \(error.localizedDescription)")
                     }
                 }
             }

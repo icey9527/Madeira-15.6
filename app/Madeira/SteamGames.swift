@@ -35,6 +35,18 @@ enum SteamGamesRules {
         /// the pills of any library game (32-bit or 64-bit, graphics API, install
         /// size), and a newer build adds "Update" to them.
         var badge: String? {
+            #if os(iOS)
+            switch self {
+            case .notInstalled: return L("Not installed")
+            case .partlyInstalled: return L("Not fully installed")
+            case .installed: return nil
+            case .updateAvailable: return L("Update")
+            case .queued: return L("Waiting")
+            case .downloading(let percent): return String(format: L("Downloading %@"), "\(percent)%")
+            case .paused: return L("Paused")
+            case .failed: return L("Download failed")
+            }
+            #else
             switch self {
             case .notInstalled: return "Not installed"
             case .partlyInstalled: return "Not fully installed"
@@ -45,6 +57,7 @@ enum SteamGamesRules {
             case .paused: return "Paused"
             case .failed: return "Download failed"
             }
+            #endif
         }
 
         /// Whether the card shows the installed game's library pills.
@@ -157,10 +170,17 @@ enum SteamGamesRules {
     /// Why Play is not offered yet, or nil when Dock can be asked to start the game.
     /// Valve's client still decides at launch.
     static func blocker(installed: Bool, client: Bool, signedIn: Bool, updating: Bool = false) -> String? {
+        #if os(iOS)
+        if !installed { return L("Steam does not list this game as fully installed yet.") }
+        if updating { return L("This game is being downloaded. Play is available when it is done.") }
+        if !client { return L("Madeira Dock needs Valve's client components. Download them in Settings › Steam › Madeira Dock.") }
+        if !signedIn { return L("Sign in to Steam in Settings › Steam to play.") }
+        #else
         if !installed { return "Steam does not list this game as fully installed yet." }
         if updating { return "This game is being downloaded. Play is available when it is done." }
         if !client { return "Madeira Dock needs Valve's client components. Download them in Settings › Steam › Madeira Dock." }
         if !signedIn { return "Sign in to Steam in Settings › Steam to play." }
+        #endif
         return nil
     }
 
@@ -343,9 +363,15 @@ enum SteamDirectStart {
     /// Why Play is not offered for "The game" yet, or nil. No Steam client or sign-in
     /// is involved; the game's own program must be chosen.
     static func blocker(installed: Bool, program: String?, updating: Bool = false) -> String? {
+        #if os(iOS)
+        if !installed { return L("Steam does not list this game as fully installed yet.") }
+        if updating { return L("This game is being downloaded. Play is available when it is done.") }
+        if (program ?? "").isEmpty { return L("Choose the program to start in Game details › Steam › Program.") }
+        #else
         if !installed { return "Steam does not list this game as fully installed yet." }
         if updating { return "This game is being downloaded. Play is available when it is done." }
         if (program ?? "").isEmpty { return "Choose the program to start in Game details › Steam › Program." }
+        #endif
         return nil
     }
 }
@@ -620,7 +646,7 @@ struct SteamGamesSection: View {
                                     .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                             }.contentShape(Rectangle()).frame(minHeight: 44)
                         }.buttonStyle(.plain)
-                            .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                            .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                         if showUninstalled {
                             LibraryCells(items: groups.notInstalled, layout: layout, width: width) { item, list, dense in
                                 cell(item, list: list, dense: dense)
@@ -933,7 +959,7 @@ struct SteamDownloadStatus: View {
         guard case .active = download.state, p.phase == .downloading else { return nil }
         if let pc = p.pcName {
             if p.pcDropped { return Label("From Steam's servers (\(pc) stopped answering)", systemImage: "cloud") }
-            let sent = p.pcBytes > 0 ? " · \(formatBytes(Int64(p.pcBytes))) so far" : ""
+            let sent = p.pcBytes > 0 ? String(localized: " · \(formatBytes(Int64(p.pcBytes))) so far") : ""
             return Label("From \(pc) on this network\(sent)", systemImage: "desktopcomputer")
         }
         return Label("From Steam's servers", systemImage: "cloud")
@@ -941,30 +967,30 @@ struct SteamDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting to start…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting to start…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
             case .preparing:
                 switch p.step {
-                case .start: return "Preparing download…"
-                case .fileList: return "Getting the game's file list from Steam…"
-                case .files: return "Looking over the game's files…"
+                case .start: return L("Preparing download…")
+                case .fileList: return L("Getting the game's file list from Steam…")
+                case .files: return L("Looking over the game's files…")
                 }
             case .checking:
                 let done = p.checkTotal > 0 ? Int(Double(p.checkDone) / Double(p.checkTotal) * 100) : 0
-                return "Checking files already there: \(done)% · \(formatBytes(Int64(p.checkDone))) of \(formatBytes(Int64(p.checkTotal)))"
-            case .finishing: return "Finishing…"
+                return String(format: L("Checking files already there: %@ · %@ of %@"), "\(done)%", formatBytes(Int64(p.checkDone)), formatBytes(Int64(p.checkTotal)))
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(formatBytes(Int64(p.doneBytes))) of \(formatBytes(Int64(p.totalBytes)))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), formatBytes(Int64(p.doneBytes)), formatBytes(Int64(p.totalBytes)))]
                 // Files already on the drive are checked, not downloaded again.
-                if p.reusedBytes > 0 { parts.append("\(formatBytes(Int64(p.reusedBytes))) already there") }
+                if p.reusedBytes > 0 { parts.append(String(format: L("%@ already there"), formatBytes(Int64(p.reusedBytes)))) }
                 if p.bytesPerSecond > 0 {
                     parts.append("\(formatBytes(Int64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
                     // Unknown while files on the drive are still being checked.
-                    if left.isFinite, left > 60, p.reusedBytes == 0 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60, p.reusedBytes == 0 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -1060,18 +1086,18 @@ struct SteamBranchPicker: View {
     }
 
     static func label(_ branch: SteamAppInfo.Branch) -> String {
-        if branch.name == SteamAppInfo.publicBranch { return "Public (default)" }
+        if branch.name == SteamAppInfo.publicBranch { return L("Public (default)") }
         return branch.description.isEmpty ? branch.name : "\(branch.name) – \(branch.description.prefix(60))"
     }
     private func note(_ current: String, branches: [SteamAppInfo.Branch]) -> String? {
         let installed = installedBranch ?? SteamAppInfo.publicBranch
         if installedBranch != nil, current != installed {
-            return current == SteamAppInfo.publicBranch ? "Installed: \(installed). Download below goes back to the public build." :
-                "Installed: \(installed == SteamAppInfo.publicBranch ? "public" : installed). Download below switches to \(current)."
+            return current == SteamAppInfo.publicBranch ? String(localized: "Installed: \(installed). Download below goes back to the public build.") :
+                String(localized: "Installed: \(installed == SteamAppInfo.publicBranch ? L("public") : installed). Download below switches to \(current).")
         }
         guard current != SteamAppInfo.publicBranch else { return nil }
-        if branches.contains(where: { $0.name == current && $0.passwordRequired }), SteamBranch.code(appID) == nil { return "This beta needs its beta code." }
-        return "A beta build: it can be unstable, and its saves may not work on the public build."
+        if branches.contains(where: { $0.name == current && $0.passwordRequired }), SteamBranch.code(appID) == nil { return L("This beta needs its beta code.") }
+        return L("A beta build: it can be unstable, and its saves may not work on the public build.")
     }
     private func check() {
         let typed = code; checking = true; codeResult = nil
@@ -1079,8 +1105,8 @@ struct SteamBranchPicker: View {
             defer { checking = false }
             let (opened, problem) = await steam.enterBetaCode(typed, appID: appID)
             if let problem { codeResult = problem }
-            else if opened.isEmpty { codeResult = "Steam did not accept that code for this game." }
-            else { codeResult = "Opened: " + opened.joined(separator: ", ") + "."; if opened.count == 1 { choices.choose(appID, opened[0]) } else { choices.changed() } }
+            else if opened.isEmpty { codeResult = L("Steam did not accept that code for this game.") }
+            else { codeResult = String(localized: "Opened: \(opened.joined(separator: ", "))."); if opened.count == 1 { choices.choose(appID, opened[0]) } else { choices.changed() } }
         }
     }
 }
@@ -1118,11 +1144,11 @@ struct SteamDLCRows: View {
         }
     }
     private func detail(_ dlc: SteamOwnedDLC) -> String {
-        let size = dlc.downloadBytes > 0 ? "About " + formatBytes(Int64(clamping: dlc.downloadBytes)) : nil
+        let size = dlc.downloadBytes > 0 ? String(format: L("About %@"), formatBytes(Int64(clamping: dlc.downloadBytes))) : nil
         guard let installedDepots else { return size ?? "" }
-        if let bytes = installedDLC[dlc.id] { return bytes > 0 ? "Installed, " + formatBytes(bytes) : "Installed" }
-        if Set(dlc.depots).isSubset(of: installedDepots) { return "Installed" }
-        return size.map { $0 + ", not installed" } ?? "Not installed"
+        if let bytes = installedDLC[dlc.id] { return bytes > 0 ? String(format: L("Installed, %@"), formatBytes(bytes)) : L("Installed") }
+        if Set(dlc.depots).isSubset(of: installedDepots) { return L("Installed") }
+        return size.map { String(format: L("%@, not installed"), $0) } ?? L("Not installed")
     }
 }
 
@@ -1240,7 +1266,9 @@ struct SteamGameSheet: View {
         }
     }
 
-    static let downloadNote = "Games download directly from Steam with your account, to this iPhone or to the drive picked under Install on. You can leave Madeira while it downloads: on iOS 26 and later iOS shows the download's progress and keeps it going; on earlier versions it pauses after a short while and continues when you return. A download pauses while a game is running and continues afterwards."
+    static var downloadNote: String {
+        L("Games download directly from Steam with your account, to this iPhone or to the drive picked under Install on. You can leave Madeira while it downloads: on iOS 26 and later iOS shows the download's progress and keeps it going; on earlier versions it pauses after a short while and continues when you return. A download pauses while a game is running and continues afterwards.")
+    }
 
     @ViewBuilder private func primaryAction(_ item: SteamGamesRules.Item) -> some View {
         if let installed = item.installed {
@@ -1313,7 +1341,9 @@ struct SteamCloudQuitRow: View {
                 case .working(let text):
                     HStack(spacing: 10) { ProgressView(); Text(text).font(.callout) }
                 case .done(let count):
-                    Label(count == 0 ? "Steam Cloud is already up to date. Closing…" : "Uploaded \(count) save\(count == 1 ? "" : "s"). Closing…",
+                    Label(count == 0 ? L("Steam Cloud is already up to date. Closing…")
+                          : count == 1 ? L("Uploaded 1 save. Closing…")
+                          : String(localized: "Uploaded \(count) saves. Closing…"),
                           systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.green)
                 case .failed(let message):
                     Text("未上传，Madeira 将保持打开：\(message)").font(.callout).foregroundStyle(.orange)
@@ -1357,12 +1387,12 @@ struct SteamCloudSection: View {
     @State private var confirmDevice = false
 
     private static func when(_ seconds: UInt64) -> String {
-        seconds == 0 ? "unknown date" : Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(date: .abbreviated, time: .shortened)
+        seconds == 0 ? L("unknown date") : Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(date: .abbreviated, time: .shortened)
     }
     private static func size(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
     }
-    private static func saves(_ count: Int) -> String { "\(count) save\(count == 1 ? "" : "s")" }
+    private static func saves(_ count: Int) -> String { count == 1 ? L("1 save") : String(localized: "\(count) saves") }
 
     var body: some View {
         if SteamOwnedLibrary.cloudEnabled {
@@ -1410,16 +1440,19 @@ struct SteamCloudSection: View {
         }
         if !conflicts.isEmpty {
             let missing = conflicts.filter { $0.kind == .cloudOnly }.count
-            Label(missing == conflicts.count ? "\(Self.saves(missing)) synced here before \(missing == 1 ? "is" : "are") missing on this device"
-                  : "\(Self.saves(conflicts.count)) differ between Steam Cloud and this device", systemImage: "exclamationmark.triangle.fill")
+            Label(missing == conflicts.count
+                  ? (missing == 1 ? L("1 save synced here before is missing on this device") : String(localized: "\(missing) saves synced here before are missing on this device"))
+                  : (conflicts.count == 1 ? L("1 save differs between Steam Cloud and this device") : String(localized: "\(conflicts.count) saves differ between Steam Cloud and this device")),
+                  systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
             ForEach(conflicts) { entry in
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.name).font(.subheadline.weight(.medium))
                     Text("Steam Cloud：\(Self.when(entry.cloudTime)) · \(Self.size(entry.cloudSize))\(entry.kind != .cloudOnly && entry.cloudTime > entry.localTime ? " · 较新" : "")")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(entry.kind == .cloudOnly ? "This device: missing (it was synced here before)"
-                         : "This device: \(Self.when(entry.localTime)) · \(Self.size(entry.localSize))\(entry.localTime > entry.cloudTime ? " · newer" : "")")
+                    Text(entry.kind == .cloudOnly ? L("This device: missing (it was synced here before)")
+                         : entry.localTime > entry.cloudTime ? String(localized: "This device: \(Self.when(entry.localTime)) · \(Self.size(entry.localSize)) · newer")
+                         : String(localized: "This device: \(Self.when(entry.localTime)) · \(Self.size(entry.localSize))"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

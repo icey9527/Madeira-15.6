@@ -85,8 +85,8 @@ struct EpicGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if epic.signedIn && !epic.refreshing && others.isEmpty && search.isEmpty {
-                    Text(epic.libraryUpdated == nil ? "Pull down to load your Epic Games library."
-                         : "No Windows games were found in this Epic Games library.").foregroundStyle(.secondary)
+                    Text(epic.libraryUpdated == nil ? L("Pull down to load your Epic Games library.")
+                         : L("No Windows games were found in this Epic Games library.")).foregroundStyle(.secondary)
                 }
                 if epic.signedIn && !others.isEmpty {
                     Button {
@@ -100,7 +100,7 @@ struct EpicGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -302,20 +302,20 @@ struct EpicDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting to start…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting to start…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return "Preparing download…"
-            case .verifying: return "Checking installed files… \(Int(p.fraction * 100))%"
-            case .finishing: return "Finishing…"
+            case .preparing: return L("Preparing download…")
+            case .verifying: return String(format: L("Checking installed files… %@"), "\(Int(p.fraction * 100))%")
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(epicBytes(p.doneBytes)) of \(epicBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), epicBytes(p.doneBytes), epicBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(epicBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -568,7 +568,7 @@ struct EpicSignInView: View {
         guard !busy else { return }
         guard let code = EpicAPI.authorizationCode(in: text) else {
             failure = EpicAPI.correctiveAction(in: text).map(EpicAPI.correctiveMessage)
-                ?? "This is not an Epic sign-in code. Copy the text Epic shows after you sign in."
+                ?? L("This is not an Epic sign-in code. Copy the text Epic shows after you sign in.")
             return
         }
         busy = true
