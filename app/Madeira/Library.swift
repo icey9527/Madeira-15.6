@@ -4812,7 +4812,7 @@ struct ControllerBindsPage: View {
     /// happens in this session; Game details passes none.
     var controls: [TouchControl] = []
 
-    private static let groups: [(LocalizedStringKey, [String])] = [
+    private static let groups: [(String, [String])] = [
         ("Sticks", ["LS", "RS"]),
         ("Face", ["A", "B", "X", "Y"]),
         ("Bumpers & triggers", ["LB", "RB", "LT", "RT"]),
@@ -4822,7 +4822,7 @@ struct ControllerBindsPage: View {
 
     var body: some View {
         ForEach(Self.groups, id: \.0) { group in
-            Section(group.0) {
+            Section(LocalizedStringKey(group.0)) {
                 ForEach(group.1, id: \.self) { name in row(name) }
             }
         }
