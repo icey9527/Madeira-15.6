@@ -733,17 +733,51 @@ jobs:
             app/Madeira/aarch64-windows/ntdll.dll
           key: ${{ steps.wow64-loader-cache.outputs.cache-primary-key }}
 
+      - name: Restore Madeira Dock host (dockhost.exe)
+        id: dockhost-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/arm64ec-windows/dockhost.exe
+            app/Madeira/arm64ec-windows/dock-notices.txt
+          key: dockhost-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ hashFiles('madeira-dock/**', 'build/madeira-dock/**') }}
+
       - name: Madeira Dock host（dockhost.exe）
+        if: steps.dockhost-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ci-logs
           bash build/madeira-dock/build.sh > >(tee ci-logs/dockhost.log) 2>&1
 
+      - name: Save Madeira Dock host
+        if: success() && steps.dockhost-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app/Madeira/arm64ec-windows/dockhost.exe
+            app/Madeira/arm64ec-windows/dock-notices.txt
+          key: ${{ steps.dockhost-cache.outputs.cache-primary-key }}
+
+      - name: Restore Wine dxva2 builtin
+        id: dxva2-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/Madeira/arm64ec-windows/dxva2.dll
+          key: wine-dxva2-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
+
       - name: Wine builtins the farm needs（dxva2）
+        if: steps.dxva2-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ci-logs
           brew install bison flex || true
           export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
           bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
+
+      - name: Save Wine dxva2 builtin
+        if: success() && steps.dxva2-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/Madeira/arm64ec-windows/dxva2.dll
+          key: ${{ steps.dxva2-cache.outputs.cache-primary-key }}
 
       - name: Upload Wine artifacts
         uses: actions/upload-artifact@v4
@@ -858,24 +892,17 @@ jobs:
             app/Madeira/arm64ec-windows/d3d9.dll
           key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
 
-      - name: Restore 32-bit Windows runtime
-        id: wow64-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
-
-      - name: Prepare Wine submodule & host tools (when DXMT PE or 32-bit rebuilds)
-        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+      - name: Prepare Wine submodule & host tools (when DXMT PE rebuilds)
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
         run: git submodule update --init --depth 1 -- wine
 
-      - name: Resolve Wine build inputs (for DXMT PE / 32-bit)
+      - name: Resolve Wine build inputs (for DXMT PE)
         id: wine-inputs
-        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
         run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Wine build tree (for DXMT PE / 32-bit)
-        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true' || steps.wow64-cache.outputs.cache-hit != 'true'
+      - name: Restore Wine build tree (for DXMT PE)
+        if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -906,6 +933,83 @@ jobs:
           for dll in d3d11 d3d9; do
             python3 build/dxmt-pe/verify-metallib.py "app/Madeira/arm64ec-windows/$dll.dll"
           done
+
+      - name: Upload DXMT artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-dxmt
+          path: |
+            app/Madeira/libdxmt_combined.a
+            app/Madeira/arm64ec-windows/d3d11.dll
+            app/Madeira/arm64ec-windows/d3d9.dll
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload DXMT logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-dxmt
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  wow64:
+    name: 32-bit WoW64 Runtime (Wine i386 + DXMT i386)
+    needs: [plan, deps]
+    if: ${{ !inputs.app_only }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
+        run: |
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
+          fi
+
+      - name: Restore llvm-mingw
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+          key: llvm-mingw-20260421-macos-universal
+          fail-on-cache-miss: true
+
+      - name: Restore 32-bit Windows runtime
+        id: wow64-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/Madeira/i386-windows
+          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+
+      - name: Prepare Wine submodule & host tools (for 32-bit build)
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 -- wine
+
+      - name: Resolve Wine build inputs (for 32-bit build)
+        id: wine-inputs
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Wine host tools (for 32-bit build)
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: Restore incremental 32-bit build
         id: wow64-build-cache
@@ -948,29 +1052,25 @@ jobs:
         if: success()
         run: python3 tools/ci/verify-wow64.py app/Madeira
 
-      - name: Upload DXMT & WoW64 artifacts
+      - name: Upload WoW64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ci-dxmt
-          path: |
-            app/Madeira/libdxmt_combined.a
-            app/Madeira/arm64ec-windows/d3d11.dll
-            app/Madeira/arm64ec-windows/d3d9.dll
-            app/Madeira/i386-windows
+          name: ci-wow64
+          path: app/Madeira/i386-windows
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload DXMT logs
+      - name: Upload WoW64 logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-logs-dxmt
+          name: ci-logs-wow64
           path: ci-logs/
           if-no-files-found: ignore
 
   app:
     name: Build App & Publish IPA
-    needs: [plan, deps, pairing, fex, wine, dxmt]
+    needs: [plan, deps, pairing, fex, wine, dxmt, wow64]
     if: >-
       always()
       && needs.plan.result == 'success'
@@ -982,6 +1082,7 @@ jobs:
           && needs.fex.result == 'success'
           && needs.wine.result == 'success'
           && needs.dxmt.result == 'success'
+          && needs.wow64.result == 'success'
         )
       )
     runs-on: ${{ inputs.runner || 'macos-26' }}
@@ -1059,12 +1160,19 @@ jobs:
           name: ci-wine
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
-      - name: Download DXMT & WoW64
+      - name: Download DXMT
         if: ${{ !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-dxmt
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
+      - name: Download WoW64
+        if: ${{ !inputs.app_only }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-wow64
+          path: /Users/runner/work/Madeira/Madeira/app/Madeira/i386-windows
 
       - name: Touch staged PE DLLs so Xcode copies them
         if: ${{ !inputs.app_only }}
