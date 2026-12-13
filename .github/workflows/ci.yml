@@ -183,6 +183,10 @@ jobs:
             app/Madeira/libavcodec.a
             app/Madeira/libswresample.a
             app/Madeira/libavutil.a
+            app/Madeira/libgnutls.a
+            app/Madeira/libhogweed.a
+            app/Madeira/libnettle.a
+            app/Madeira/libgmp.a
           key: toolchains-macos26-ios15.6-v3-${{ hashFiles('build/gnutls-ios/build.sh', 'build/ffmpeg/build.sh', 'build/freetype-ios/build.sh') }}
           restore-keys: toolchains-macos26-ios15.6-v3-
 
@@ -311,6 +315,10 @@ jobs:
             app/Madeira/libavcodec.a
             app/Madeira/libswresample.a
             app/Madeira/libavutil.a
+            app/Madeira/libgnutls.a
+            app/Madeira/libhogweed.a
+            app/Madeira/libnettle.a
+            app/Madeira/libgmp.a
           key: ${{ steps.toolchains-cache.outputs.cache-primary-key }}
 
       - name: Upload toolchains & vcruntime artifact
@@ -325,15 +333,11 @@ jobs:
             app/Madeira/libavcodec.a
             app/Madeira/libswresample.a
             app/Madeira/libavutil.a
+            app/Madeira/libgnutls.a
+            app/Madeira/libhogweed.a
+            app/Madeira/libnettle.a
+            app/Madeira/libgmp.a
             app/Madeira/x86_64-vcruntime
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload llvm-mingw artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-mingw
-          path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
           if-no-files-found: error
           retention-days: 1
 
@@ -450,6 +454,7 @@ jobs:
 
       - name: LLVM for DXMT（host tablegen + iOS shader libraries）
         id: llvm
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ci-logs
           brew install cmake ninja || true
@@ -464,18 +469,6 @@ jobs:
             toolchains/llvm-host-build
             toolchains/llvm-ios-build
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
-
-      - name: Upload LLVM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-llvm
-          path: |
-            toolchains/llvm-project
-            toolchains/llvm-host-build
-            toolchains/llvm-ios-build
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
 
   fex:
     name: FEXCore (iOS + WoW64 + ARM64EC)
@@ -610,7 +603,6 @@ jobs:
         with:
           name: ci-fex
           path: |
-            app/Madeira/libFEXCore*.a
             app/Madeira/aarch64-windows/xtajit.dll
             app/Madeira/arm64ec-windows/xtajit64.dll
           if-no-files-found: error
@@ -654,6 +646,9 @@ jobs:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
           key: llvm-mingw-20260421-macos-universal
           fail-on-cache-miss: true
+
+      - name: Initialize wine submodule before restoring Wine cache
+        run: git submodule update --init --depth 1 -- wine
 
       - name: Resolve Wine build inputs
         id: wine-inputs
@@ -744,7 +739,6 @@ jobs:
 
       - name: Wine builtins the farm needs（dxva2）
         run: |
-          [ -d wine/dlls ] || git submodule update --init --depth 1 -- wine
           mkdir -p ci-logs
           bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
 
@@ -758,7 +752,8 @@ jobs:
             app/Madeira/libwin32u_unix.a
             app/Madeira/arm64ec-windows/ntdll.dll
             app/Madeira/aarch64-windows/ntdll.dll
-            app/Madeira/dockhost.exe
+            app/Madeira/arm64ec-windows/dockhost.exe
+            app/Madeira/arm64ec-windows/dock-notices.txt
             app/Madeira/arm64ec-windows/dxva2.dll
             app/Madeira/aarch64-windows/dxva2.dll
           if-no-files-found: ignore
@@ -774,7 +769,7 @@ jobs:
 
   dxmt:
     name: DXMT & 32-bit WoW64 Runtime
-    needs: [plan, deps, llvm, fex, wine]
+    needs: [plan, deps, llvm, wine]
     if: ${{ !inputs.app_only }}
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
@@ -798,11 +793,24 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
-      - name: Download LLVM
-        uses: actions/download-artifact@v4
+      - name: Restore completed DXMT
+        id: dxmt-cache
+        uses: actions/cache/restore@v4
         with:
-          name: ci-llvm
-          path: /Users/runner/work/Madeira/Madeira/toolchains
+          path: app/Madeira/libdxmt_combined.a
+          key: dxmt-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
+
+      - name: Restore iOS LLVM (only when DXMT rebuilds)
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            toolchains/llvm-project
+            toolchains/llvm-host-build
+            toolchains/llvm-ios-build
+          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ needs.plan.outputs.xcode }}
+          restore-keys: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}
+          fail-on-cache-miss: true
 
       - name: Restore llvm-mingw
         uses: actions/cache/restore@v4
@@ -810,13 +818,6 @@ jobs:
           path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
           key: llvm-mingw-20260421-macos-universal
           fail-on-cache-miss: true
-
-      - name: Restore completed DXMT
-        id: dxmt-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: app/Madeira/libdxmt_combined.a
-          key: dxmt-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
 
       - name: DXMT（真实图形静态库）
         id: dxmt
@@ -870,6 +871,24 @@ jobs:
         with:
           path: app/Madeira/i386-windows
           key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+
+      - name: Prepare Wine submodule & host tools for 32-bit build
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 -- wine
+
+      - name: Resolve Wine build inputs (for 32-bit host tools)
+        id: wine-inputs
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Wine host tools (for 32-bit build)
+        if: steps.wow64-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: Restore incremental 32-bit build
         id: wow64-build-cache
@@ -985,6 +1004,27 @@ jobs:
           name: ci-pairing
           path: /Users/runner/work/Madeira/Madeira
 
+      - name: Restore FEX source headers (for Xcode)
+        if: ${{ !inputs.app_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            FEX
+            .git/modules/FEX
+          key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', needs.plan.outputs.fexsha) || format('fex-submodule-ARM64-{0}', needs.plan.outputs.fexsha) }}
+
+      - name: Ensure FEX submodule headers exist
+        if: ${{ !inputs.app_only }}
+        run: '[ -d FEX/FEXCore/include ] || git submodule update --init --depth 1 -- FEX'
+
+      - name: Restore FEX iOS static libraries & generated headers
+        if: ${{ !inputs.app_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: FEX/build-ios
+          key: fex-build-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
+          fail-on-cache-miss: true
+
       - name: Download FEX
         if: ${{ !inputs.app_only }}
         uses: actions/download-artifact@v4
@@ -1050,6 +1090,7 @@ jobs:
             ci-DD/Madeira-DD/Build/Intermediates.noindex
             ci-DD/Madeira-DD/ModuleCache.noindex
             ci-DD/Madeira-DD/SDKStatCaches.noindex
+            ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
           key: ${{ steps.app-cache.outputs.cache-primary-key }}
 
       - name: Package IPA（存在 Madeira.app 时才打包）
