@@ -132,7 +132,7 @@ jobs:
       - name: Resolve environment & submodule metadata
         id: envmeta
         run: |
-          xcode="$(xcodebuild -version | head -1 | tr ' ' '-')"
+          xcode="$(xcodebuild -version | tr '\n' '-')"
           echo "xcode=$xcode" >> "$GITHUB_OUTPUT"
           echo "fexsha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "dxmtsha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
