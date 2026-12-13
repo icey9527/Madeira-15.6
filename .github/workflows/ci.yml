@@ -1005,7 +1005,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: ci-pairing
-          path: /Users/runner/work/Madeira/Madeira
+          path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Restore FEX source headers (for Xcode)
         if: ${{ !inputs.app_only }}
@@ -1033,21 +1033,21 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: ci-fex
-          path: /Users/runner/work/Madeira/Madeira
+          path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Download Wine
         if: ${{ !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-wine
-          path: /Users/runner/work/Madeira/Madeira
+          path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Download DXMT & WoW64
         if: ${{ !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-dxmt
-          path: /Users/runner/work/Madeira/Madeira
+          path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Touch staged PE DLLs so Xcode copies them
         if: ${{ !inputs.app_only }}
