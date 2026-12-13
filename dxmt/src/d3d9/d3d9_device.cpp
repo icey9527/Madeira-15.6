@@ -418,22 +418,30 @@ public:
     m_info.fragment_function = ps_function.handle;
     WMT::Reference<WMT::Error> err;
     m_state = m_device.newRenderPipelineState(m_info, err);
-    if (!m_state)
+    if (!m_state) {
       // Link runs once per key and a null state latches (the resolve site then
       // skips every draw with this key), so surface the failure the way d3d11
       // does rather than dropping the draw silently. Every link failure seen in
       // practice has been a deterministic descriptor bug, not transient pressure.
+      auto fmt_shader = [](const auto &sh) -> std::string {
+        if (!sh || sh->bytecodeByteLength() < sizeof(DWORD))
+          return "ffp";
+        return str::format(std::hex, sh->bytecode()[0], std::dec, "(", sh->bytecodeByteLength(), "B)");
+      };
       Logger::err(
           str::format(
               "d3d9: failed to create pipeline state: ", err ? err.description().getUTF8String() : "(no NSError)",
-              " | rt0=", (uint32_t)m_info.colors[0].pixel_format,
+              " | vs=", fmt_shader(m_vs),
+              " ps=", fmt_shader(m_ps),
+              " rt0=", (uint32_t)m_info.colors[0].pixel_format,
               " blend0=", (int)m_info.colors[0].blending_enabled,
               " ds=", (uint32_t)m_info.depth_pixel_format,
               "/", (uint32_t)m_info.stencil_pixel_format,
-              " samples=", m_info.raster_sample_count,
+              " samples=", (uint32_t)m_info.raster_sample_count,
               " topo=", (uint32_t)m_info.input_primitive_topology
           )
       );
+    }
     return this; // signals "task complete" to the scheduler
   }
 

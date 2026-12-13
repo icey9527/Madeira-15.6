@@ -157,30 +157,11 @@ compile_ffp_vs(
           .type = air::msl_float4,
       }
   );
-  // Pre-transformed passthrough varyings. A POSITIONT draw runs the
-  // fixed-function vertex generator, yet its bytecode pixel shader can read
-  // arbitrary decl semantics by name (blendweight / normal / tangent /
-  // binormal / depth, plus the harmless blendindices). Emit one user-named
-  // output per such usage so SM3's name linkage carries the raw attribute
-  // through; the names match the DXSO PS stage-in user() names compile_dxso
-  // defines. Gated on position_transformed, so an ordinary FFP draw keeps its
-  // exact signature and every non-pre-transformed consumer stays byte-for-byte
-  // unchanged. Index order matches the write site and the PS stub tail.
-  static constexpr const char *kPassthroughUser[6] = {
-      "BLENDWEIGHT0", "BLENDINDICES0", "NORMAL0", "TANGENT0", "BINORMAL0", "DEPTH0",
-  };
-  std::array<uint32_t, 6> passthrough_arg_idx{};
-  passthrough_arg_idx.fill(~0u);
-  if (position_transformed) {
-    for (int i = 0; i < 6; ++i) {
-      passthrough_arg_idx[i] = sig.DefineOutput(
-          air::OutputVertex{
-              .user = kPassthroughUser[i],
-              .type = air::msl_float4,
-          }
-      );
-    }
-  }
+  // Note: Do NOT unconditionally emit BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
+  // TANGENT0/BINORMAL0/DEPTH0 on POSITIONT FFP VS. Neither compile_ffp_ps nor
+  // compile_dxso PS (after dropping unwritten stubs) claims them, and Metal
+  // on iPadOS 15.6 (AGXMetal13_3) rejects PSOs with unmatched varyings
+  // ("Failed to materializeAll.").
   uint32_t oPts_arg_idx = ~0u;
   if (key->point_size != 0)
     oPts_arg_idx = sig.DefineOutput(air::OutputPointSize{});
@@ -860,21 +841,12 @@ compile_ffp_vs(
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
   retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
-  // Pre-transformed passthrough writes: forward each fetched decl attribute to
-  // the matching user-named output defined above. Index order matches
-  // kPassthroughUser (BLENDWEIGHT0, BLENDINDICES0, NORMAL0, TANGENT0,
-  // BINORMAL0, DEPTH0). An unbound usage writes the zero attribute default,
-  // the same seed an undeclared varying carries.
-  if (position_transformed) {
-    const DXSO_IA_INPUT_ELEMENT *passthrough_element[6] = {
-        blendweight_element, blendindices_element, normal_element,
-        tangent_element,     binormal_element,     depth_element,
-    };
-    for (int i = 0; i < 6; ++i) {
-      Value *v = passthrough_element[i] ? fetch_element(*passthrough_element[i]) : Constant::getNullValue(float4Ty);
-      retval = builder.CreateInsertValue(retval, v, {passthrough_arg_idx[i]});
-    }
-  }
+  (void)blendweight_element;
+  (void)blendindices_element;
+  (void)normal_element;
+  (void)tangent_element;
+  (void)binormal_element;
+  (void)depth_element;
   if (oPts_arg_idx != ~0u) {
     Value *point_size;
     if (key->point_scale != 0 && pos_element) {
