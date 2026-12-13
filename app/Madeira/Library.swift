@@ -392,7 +392,11 @@ struct LibraryEntry: Codable, Identifiable {
     /// else the entry's Launch arguments; an Epic game's sign-in arguments come first
     /// while its launch is being prepared.
     var programArguments: String {
-        let own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
+        var own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
+        if let project = ueShippingRedirect?.projectArg,
+           !own.split(whereSeparator: \.isWhitespace).contains(where: { $0.caseInsensitiveCompare(project) == .orderedSame }) {
+            own = own.isEmpty ? project : project + " " + own
+        }
         guard epicAppName != nil, let transient = Self.transientArguments(for: id), !transient.isEmpty else { return own }
         return own.isEmpty ? transient : transient + " " + own
     }
@@ -553,7 +557,7 @@ struct LibraryEntry: Codable, Identifiable {
     var startsSteamGameDirectly: Bool { steamAppID != nil && steamStart == "game" }
     /// What a launch starts, relative to drive_c: "The game"'s program inside the
     /// install folder, else `relativePath`.
-    var launchRelativePath: String {
+    private var baseLaunchRelativePath: String {
         if let app = epicAppName, epicAntiCheatOff != false, let program = Self.epicAntiCheatOffProgram[app] {
             // The program next to the one Epic names (Rocket League: Launcher.exe -> RocketLeague.exe).
             let folder = relativePath.split(separator: "/").dropLast().joined(separator: "/")
@@ -562,6 +566,46 @@ struct LibraryEntry: Codable, Identifiable {
         guard startsSteamGameDirectly, let program = steamProgram, !program.isEmpty else { return relativePath }
         return relativePath + "/" + program
     }
+    /// UE4/UE5 packaged games ship a small outer BootstrapPackagedGame stub (<Game>.exe) that
+    /// checks VC++ redistributables (often ARM64 on Windows-on-ARM builds) before spawning
+    /// <Project>/Binaries/Win64/<Name>-Win64-Shipping.exe. Launching the x64 shipping binary
+    /// directly bypasses the bootstrapper dialog and keeps the session in ARM64EC mode.
+    /// env.MADEIRA_UE_SKIP_BOOTSTRAP = 0 disables this redirect.
+    private var ueShippingRedirect: (relativePath: String, projectArg: String?)? {
+        guard desktop != true, MadeiraConfig.get("env.MADEIRA_UE_SKIP_BOOTSTRAP") != "0" else { return nil }
+        let baseRel = baseLaunchRelativePath
+        let lower = baseRel.lowercased()
+        guard lower.hasSuffix(".exe"), !lower.hasSuffix("-win64-shipping.exe") else { return nil }
+        let exeURL = Self.hostDrive.appendingPathComponent(baseRel)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: exeURL.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0, size < 8 * 1024 * 1024 else { return nil }
+        let rootURL = exeURL.deletingLastPathComponent()
+        let parentRel = baseRel.split(separator: "/").dropLast().joined(separator: "/")
+        let exeStem = exeURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        guard let subs = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return nil }
+        var matches: [(sub: String, exe: URL, stem: String)] = []
+        for subURL in subs {
+            guard (try? subURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let win64 = subURL.appendingPathComponent("Binaries/Win64", isDirectory: true)
+            guard let files = try? fm.contentsOfDirectory(at: win64, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for file in files {
+                let name = file.lastPathComponent
+                guard name.lowercased().hasSuffix("-win64-shipping.exe"), Self.peMachine(file) == 0x8664 else { continue }
+                let stem = String(name.dropLast("-Win64-Shipping.exe".count))
+                matches.append((subURL.lastPathComponent, file, stem))
+            }
+        }
+        guard !matches.isEmpty else { return nil }
+        let chosen: (sub: String, exe: URL, stem: String)? =
+            matches.first { $0.stem.caseInsensitiveCompare(exeStem) == .orderedSame } ?? (matches.count == 1 ? matches[0] : nil)
+        guard let hit = chosen else { return nil }
+        let relSuffix = "\(hit.sub)/Binaries/Win64/\(hit.exe.lastPathComponent)"
+        let rel = parentRel.isEmpty ? relSuffix : "\(parentRel)/\(relSuffix)"
+        let projectArg = hit.stem.caseInsensitiveCompare(hit.sub) == .orderedSame ? nil : hit.sub
+        return (rel, projectArg)
+    }
+    var launchRelativePath: String { ueShippingRedirect?.relativePath ?? baseLaunchRelativePath }
     var launchWindowsPath: String { "C:\\" + launchRelativePath.replacingOccurrences(of: "/", with: "\\") }
     /// "The game"'s working folder as a Windows path, or nil for the program's own folder.
     var steamWorkingWindowsPath: String? {
