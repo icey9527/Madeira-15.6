@@ -671,6 +671,7 @@ jobs:
         if: steps.wine-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ci-logs
+          [ -d research/freetype/include ] || git clone --depth 1 https://github.com/freetype/freetype.git research/freetype
           brew install bison flex mingw-w64 || true
           tools/ci/build-all.sh wine
 
