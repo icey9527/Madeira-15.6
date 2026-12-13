@@ -744,6 +744,7 @@ jobs:
 
       - name: Wine builtins the farm needs（dxva2）
         run: |
+          [ -d wine/dlls ] || git submodule update --init --depth 1 -- wine
           mkdir -p ci-logs
           bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
 
