@@ -822,6 +822,19 @@ jobs:
           key: llvm-mingw-20260421-macos-universal
           fail-on-cache-miss: true
 
+      - name: Restore FEX headers (for DXMT fmt dependency)
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            FEX
+            .git/modules/FEX
+          key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', needs.plan.outputs.fexsha) || format('fex-submodule-ARM64-{0}', needs.plan.outputs.fexsha) }}
+
+      - name: Ensure FEX fmt headers exist
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        run: '[ -d FEX/External/fmt/include ] || git submodule update --init --depth 1 -- FEX'
+
       - name: DXMT（真实图形静态库）
         id: dxmt
         if: steps.dxmt-cache.outputs.cache-hit != 'true'
