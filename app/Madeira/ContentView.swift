@@ -3055,6 +3055,13 @@ struct ContentView: View {
         ws_log_quiet = 1
 
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                DispatchQueue.main.async {
+                    heartbeat.invalidate()
+                    ws_log_quiet = 0
+                    logStore.uiPaused = false
+                }
+            }
             // A library entry's launch profile (executable, arguments, x87
             // precision, frame limit).
             if let profile {

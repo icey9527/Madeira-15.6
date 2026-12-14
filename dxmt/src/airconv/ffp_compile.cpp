@@ -680,9 +680,15 @@ compile_ffp_vs(
       }
     }
     auto saturate4v = [&](Value *v) {
-      Value *lo = Constant::getNullValue(float4Ty);
-      Value *hi = splat4(context, 1.f, 1.f, 1.f, 1.f);
-      return air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, v, lo), hi);
+      // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
+      // scalarize via saturate -> air.fast_clamp.f32 per lane.
+      Value *out = UndefValue::get(float4Ty);
+      for (unsigned i = 0; i < 4; i++) {
+        Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
+        Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
+        out = builder.CreateInsertElement(out, clamped, builder.getInt32(i));
+      }
+      return out;
     };
     // The lit alpha clamps like the color accumulators; a vertex color
     // above one must not leak an alpha beyond one (wined3d and DXVK
@@ -1120,9 +1126,15 @@ compile_ffp_ps(
       return ConstantVector::getSplat(ElementCount::getFixed(4), ConstantFP::get(Type::getFloatTy(context), v));
     };
     auto saturate4 = [&](Value *v) {
-      return air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, v, splat_f(0.f)), splat_f(1.f)
-      );
+      // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
+      // scalarize via saturate -> air.fast_clamp.f32 per lane.
+      Value *out = UndefValue::get(float4Ty2);
+      for (unsigned i = 0; i < 4; i++) {
+        Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
+        Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
+        out = builder.CreateInsertElement(out, clamped, builder.getInt32(i));
+      }
+      return out;
     };
     auto alpha_rep = [&](Value *v) {
       int wwww[4] = {3, 3, 3, 3};

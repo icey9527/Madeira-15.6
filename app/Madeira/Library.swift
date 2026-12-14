@@ -2205,13 +2205,30 @@ final class LibraryJITState: ObservableObject {
     static let shared = LibraryJITState()
     @Published private(set) var enabled = StikJITHelper.ready
     private var timer: Timer?
+    private var activeObserver: NSObjectProtocol?
     private init() {
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        RunLoop.main.add(timer, forMode: .common)   // keeps ticking while a list scrolls
+        activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        }
+        armTimerIfNeeded()
+    }
+    private func armTimerIfNeeded() {
+        guard !enabled, timer == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard UIApplication.shared.applicationState == .active, LibraryModel.shared.current == nil else { return }
+            self?.refresh()
+        }
+        RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
     func refresh() {
         let now = StikJITHelper.ready
+        if now {
+            timer?.invalidate()
+            timer = nil
+        } else {
+            armTimerIfNeeded()
+        }
         guard now != enabled else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { enabled = now }
     }
@@ -3034,10 +3051,10 @@ struct LibraryBadges: View {
 /// developer interface's badges), and "Ready to play" beside them once both are there.
 /// Checked every 2 s.
 struct LibraryStatus: View {
-    @State private var jit = false
+    @ObservedObject private var jitState = LibraryJITState.shared
     @State private var memory = false
-    let ticks = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
+        let jit = jitState.enabled
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 badge("JIT", jit)
@@ -3053,7 +3070,13 @@ struct LibraryStatus: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear { update() }.onReceive(ticks) { _ in update() }
+        .onAppear {
+            jitState.refresh()
+            memory = EntitlementStatus.check().increasedMemory
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            memory = EntitlementStatus.check().increasedMemory
+        }
     }
     private func badge(_ label: String, _ enabled: Bool) -> some View {
         HStack(spacing: 4) {
@@ -3066,7 +3089,6 @@ struct LibraryStatus: View {
         .background((enabled ? Color.green : Color.red).opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .ignore).accessibilityLabel("\(label)：\(enabled ? "enabled" : "unavailable")")
     }
-    private func update() { jit = StikJITHelper.ready; memory = EntitlementStatus.check().increasedMemory }
 }
 
 /// A section title with a count; with `collapsed` set, tapping the title
@@ -4005,7 +4027,7 @@ struct LibraryView: View {
                         LibraryBadges(entry: entry).foregroundStyle(.secondary)
                     }.padding(4)
                 }
-            }.foregroundStyle(.primary)
+            }.foregroundStyle(.primary).contentShape(Rectangle())
         }.libraryCardButtonStyle(grid: !list)
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(focused == entry.id && controller.connected ? Color.accentColor : .clear, lineWidth: 2))
             .id(entry.id)
@@ -4756,8 +4778,16 @@ struct LibraryDetail: View {
             .navigationTitle("游戏详情").navigationBarTitleDisplayMode(.inline)
             .navigationMaterial15(visible: true)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { model.save(entry); dismiss() } } }
-            .task {
-                if entry.graphicsAPI == nil, entry.desktop != true, let url = try? LibraryModel.executable(entry.relativePath) { entry.graphicsAPI = LibraryModel.graphicsImports(url) }
+            .task(id: entry.id) {
+                if entry.graphicsAPI == nil, entry.desktop != true {
+                    let rel = entry.relativePath
+                    if let api = await Task.detached(priority: .utility, operation: {
+                        guard let url = try? LibraryModel.executable(rel) else { return nil as String? }
+                        return LibraryModel.graphicsImports(url)
+                    }).value {
+                        entry.graphicsAPI = api
+                    }
+                }
             }
             // Play's checks read the installed games and Dock's client state, which the
             // Steam page refreshed when it was on this page.
