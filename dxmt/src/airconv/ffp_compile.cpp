@@ -594,14 +594,40 @@ compile_ffp_vs(
     Value *src_specular = pick_source((src_bits >> 2) & 3, mat_specular);
     Value *src_ambient = pick_source((src_bits >> 4) & 3, mat_ambient);
     Value *src_emissive = pick_source((src_bits >> 6) & 3, mat_emissive);
-    Value *acc_diffuse = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
-    Value *acc_specular = Constant::getNullValue(float4Ty);
-    for (uint32_t li = 0; li < 8; ++li) {
-      Value *active = builder.CreateFCmpOLT(ConstantFP::get(fTy, (double)li), light_count_f);
-      uint32_t base = 16 + li * 7;
-      Value *l_diffuse = load_u(base), *l_specular = load_u(base + 1), *l_ambient = load_u(base + 2);
-      Value *l_pos = load_u(base + 3), *l_dir = load_u(base + 4), *l_att = load_u(base + 5);
-      Value *l_spot = load_u(base + 6);
+    Value *acc_diffuse_init = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
+    Value *acc_specular_init = Constant::getNullValue(float4Ty);
+    auto *i32Ty = Type::getInt32Ty(context);
+    auto *uPtr = fn->getArg(uniforms_arg_idx);
+    auto load_u_dyn = [&](Value *idx) -> Value * {
+      return builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, idx));
+    };
+    BasicBlock *light_pre = builder.GetInsertBlock();
+    BasicBlock *light_cond = BasicBlock::Create(context, "ffp.light.cond", fn);
+    BasicBlock *light_body = BasicBlock::Create(context, "ffp.light.body", fn);
+    BasicBlock *light_end = BasicBlock::Create(context, "ffp.light.end", fn);
+    builder.CreateBr(light_cond);
+
+    builder.SetInsertPoint(light_cond);
+    PHINode *li_phi = builder.CreatePHI(i32Ty, 2, "li");
+    PHINode *acc_diff_phi = builder.CreatePHI(float4Ty, 2, "acc_diff");
+    PHINode *acc_spec_phi = builder.CreatePHI(float4Ty, 2, "acc_spec");
+    li_phi->addIncoming(builder.getInt32(0), light_pre);
+    acc_diff_phi->addIncoming(acc_diffuse_init, light_pre);
+    acc_spec_phi->addIncoming(acc_specular_init, light_pre);
+    Value *li_lt8 = builder.CreateICmpULT(li_phi, builder.getInt32(8));
+    Value *li_lt_cnt = builder.CreateFCmpOLT(builder.CreateUIToFP(li_phi, fTy), light_count_f);
+    builder.CreateCondBr(builder.CreateAnd(li_lt8, li_lt_cnt), light_body, light_end);
+
+    builder.SetInsertPoint(light_body);
+    {
+      Value *base = builder.CreateAdd(builder.getInt32(16), builder.CreateMul(li_phi, builder.getInt32(7)));
+      Value *l_diffuse = load_u_dyn(base);
+      Value *l_specular = load_u_dyn(builder.CreateAdd(base, builder.getInt32(1)));
+      Value *l_ambient = load_u_dyn(builder.CreateAdd(base, builder.getInt32(2)));
+      Value *l_pos = load_u_dyn(builder.CreateAdd(base, builder.getInt32(3)));
+      Value *l_dir = load_u_dyn(builder.CreateAdd(base, builder.getInt32(4)));
+      Value *l_att = load_u_dyn(builder.CreateAdd(base, builder.getInt32(5)));
+      Value *l_spot = load_u_dyn(builder.CreateAdd(base, builder.getInt32(6)));
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
       Value *to_light = builder.CreateFSub(l_pos, eye_pos);
@@ -633,20 +659,11 @@ compile_ffp_vs(
       Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, /*FastVariant=*/false);
       Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
       Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
-      // Outside the outer cone the falloff is zero, not pow(0, falloff): a
-      // Falloff of 0 makes pow(0, 0) evaluate to 1 (or NaN under fast-math),
-      // which would light the whole scene through the spot. Both references
-      // force zero past the outer cone; do the same after the pow so the
-      // theta==phi divide-by-zero cannot leak a NaN either.
       Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
       spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
       att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
-      // Clamp the diffuse dot to [0,1]: an unnormalized normal (length > 1
-      // with NORMALIZENORMALS off) would otherwise over-brighten before the
-      // final saturate. Both references clamp the diffuse dot; the specular
-      // dot stays fmax-only (wined3d leaves it unclamped, and it is primary).
       Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
-      Value *att4 = builder.CreateVectorSplat(4, builder.CreateSelect(active, att, ConstantFP::get(fTy, 0.0)));
+      Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
           builder.CreateFAdd(
               builder.CreateFMul(src_ambient, l_ambient),
@@ -654,20 +671,15 @@ compile_ffp_vs(
           ),
           att4
       );
-      acc_diffuse = builder.CreateFAdd(acc_diffuse, contrib);
+      Value *next_diff = builder.CreateFAdd(acc_diff_phi, contrib);
+      Value *next_spec = acc_spec_phi;
       if (key->lighting_key & 4u) {
-        // Blinn half-vector against the viewer direction: the local
-        // viewer normalizes toward the eye, otherwise the fixed -z.
         Value *view_dir = (key->lighting_key & 16u)
                               ? normalize3(builder.CreateFNeg(eye_pos))
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
         Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
         Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, /*FastVariant=*/false);
-        // The specular term only applies when the light hits the front
-        // face and the half-vector does; a zero power would otherwise
-        // contribute full white through pow(x, 0). wined3d glsl_shader.c
-        // gates on both dots the same way.
         Value *lit = builder.CreateAnd(
             builder.CreateFCmpOGT(ndotl, ConstantFP::get(fTy, 0.0)),
             builder.CreateFCmpOGT(ndoth, ConstantFP::get(fTy, 0.0))
@@ -677,9 +689,19 @@ compile_ffp_vs(
             builder.CreateFMul(builder.CreateFMul(src_specular, l_specular), builder.CreateVectorSplat(4, spec_pow)),
             att4
         );
-        acc_specular = builder.CreateFAdd(acc_specular, scontrib);
+        next_spec = builder.CreateFAdd(acc_spec_phi, scontrib);
       }
+      Value *li_next = builder.CreateAdd(li_phi, builder.getInt32(1));
+      BasicBlock *cur_bb = builder.GetInsertBlock();
+      li_phi->addIncoming(li_next, cur_bb);
+      acc_diff_phi->addIncoming(next_diff, cur_bb);
+      acc_spec_phi->addIncoming(next_spec, cur_bb);
+      builder.CreateBr(light_cond);
     }
+
+    builder.SetInsertPoint(light_end);
+    Value *acc_diffuse = acc_diff_phi;
+    Value *acc_specular = acc_spec_phi;
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
