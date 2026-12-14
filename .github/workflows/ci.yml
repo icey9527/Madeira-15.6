@@ -840,10 +840,6 @@ jobs:
           path: app/Madeira/libdxmt_combined.a
           key: dxmt-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
 
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
       - name: Restore iOS LLVM (only when DXMT rebuilds)
         if: steps.dxmt-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
@@ -1125,10 +1121,6 @@ jobs:
 
       - name: Verify committed upstream compatibility layers
         run: python3 tools/ci/verify-upstream-compat.py app/Madeira
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Download toolchains & vcruntime
         if: ${{ !inputs.app_only }}
