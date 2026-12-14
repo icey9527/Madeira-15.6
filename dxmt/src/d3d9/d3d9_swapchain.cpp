@@ -469,6 +469,7 @@ MTLD3D9SwapChain::buildBackBuffer() {
   // content-rotation scratch is extent/format-bound the same way; drop it so
   // the first multi-backbuffer Present rebuilds it against the new backbuffer.
   m_frontCanvas = nullptr;
+  m_frontSnapshot = nullptr;
   m_rotationScratch = nullptr;
   const UINT count = std::max<UINT>(1u, m_params.BackBufferCount);
 
@@ -591,6 +592,7 @@ MTLD3D9SwapChain::ResetForDeviceReset(const D3DPRESENT_PARAMETERS &params, HWND 
     old_bb->detachContainer();
   m_backBuffers.clear();
   m_frontCanvas = nullptr;
+  m_frontSnapshot = nullptr;
   // Same extent/format binding as m_frontCanvas: drop the rotation scratch so a
   // post-Reset multi-backbuffer Present re-materialises it at the new extent.
   m_rotationScratch = nullptr;
@@ -896,6 +898,16 @@ MTLD3D9SwapChain::Present(
     // first rect leaves uncovered shows the frame the app already drew.
     canvas_seed = m_frontCanvas != nullptr;
   }
+  if (m_backBuffers.size() == 1 && m_params.SwapEffect != D3DSWAPEFFECT_COPY && m_frontCanvas == nullptr &&
+      m_frontSnapshot == nullptr) {
+    const char *snap_env = std::getenv("MADEIRA_D3D9_FRONT_SNAPSHOT");
+    if (m_frontSnapshotArmed || (snap_env && snap_env[0] == '1')) {
+      WMTTextureInfo cinfo = {};
+      D3DSURFACE_DESC cdesc;
+      backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);
+      m_frontSnapshot = buildResolveTarget(m_device, cinfo);
+    }
+  }
   // Clamp the rects to the backbuffer/canvas extent; wined3d clips the
   // same way rather than rejecting. Null means the full extent.
   auto clamp_rect = [](const RECT *r, uint32_t w, uint32_t h, WMTOrigin &origin, WMTSize &size) {
@@ -1058,6 +1070,7 @@ MTLD3D9SwapChain::Present(
   auto bb_dxmt = m_backBuffers[0]->dxmtTexture();
   Rc<dxmt::Texture> resolve_target = m_resolveTarget;
   Rc<dxmt::Texture> canvas = m_frontCanvas;
+  Rc<dxmt::Texture> front_snapshot = m_frontSnapshot;
   if (d9PresentDbgEnabled()) {
     const char *path = (bb_dxmt->sampleCount() > 1 && resolve_target != nullptr) ? "resolve"
                        : (canvas != nullptr)                                     ? "canvas"
@@ -1104,7 +1117,8 @@ MTLD3D9SwapChain::Present(
   }
   Rc<Presenter> presenter = std::move(active_presenter);
   chunk->emitcc([backbuffer = std::move(bb_dxmt), resolve_target = std::move(resolve_target),
-                 canvas = std::move(canvas), canvas_seed, canvas_rect_blit, rect_src_origin, rect_src_size,
+                 canvas = std::move(canvas), front_snapshot = std::move(front_snapshot), canvas_seed,
+                 canvas_rect_blit, rect_src_origin, rect_src_size,
                  rect_dst_origin, rect_dst_size, presenter = std::move(presenter), vsync_duration, bb_w, bb_h,
                  rotation_textures = std::move(rotation_textures), rotation_scratch = std::move(rotation_scratch),
                  state = std::move(state)](ArgumentEncodingContext &ctx) mutable {
@@ -1122,6 +1136,13 @@ MTLD3D9SwapChain::Present(
           backbuffer, backbuffer->fullView, resolve_target, resolve_target->fullView, ResolveTextureMode::Average,
           WMTScissorRect{0, 0, bb_w, bb_h}, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
       );
+      if (front_snapshot != nullptr) {
+        ctx.stretch_blit_cmd.blit(
+            resolve_target, resolve_target->fullView, front_snapshot, front_snapshot->fullView,
+            StretchBlitContext::Filter::Point, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1},
+            WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
+        );
+      }
       ctx.present(resolve_target, presenter, vsync_duration, state.metadata);
     } else if (canvas != nullptr) {
       // COPY front canvas: composite this present's contribution, then blit
@@ -1141,6 +1162,13 @@ MTLD3D9SwapChain::Present(
         );
       ctx.present(canvas, presenter, vsync_duration, state.metadata);
     } else {
+      if (front_snapshot != nullptr) {
+        ctx.stretch_blit_cmd.blit(
+            backbuffer, backbuffer->fullView, front_snapshot, front_snapshot->fullView,
+            StretchBlitContext::Filter::Point, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1},
+            WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
+        );
+      }
       ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
     }
     // Advance the flip chain's backbuffer CONTENT one slot, after this present has

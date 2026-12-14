@@ -656,7 +656,7 @@ compile_ffp_vs(
       Value *spot_t =
           builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
       spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
-      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, /*FastVariant=*/false);
+      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff);
       Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
       Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
       Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
@@ -679,7 +679,7 @@ compile_ffp_vs(
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
         Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
-        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, /*FastVariant=*/false);
+        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power);
         Value *lit = builder.CreateAnd(
             builder.CreateFCmpOGT(ndotl, ConstantFP::get(fTy, 0.0)),
             builder.CreateFCmpOGT(ndoth, ConstantFP::get(fTy, 0.0))

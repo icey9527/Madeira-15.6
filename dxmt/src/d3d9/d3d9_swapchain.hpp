@@ -72,6 +72,16 @@ public:
     return m_frontCanvas;
   }
 
+  Rc<dxmt::Texture>
+  frontSnapshot() const {
+    return m_frontSnapshot;
+  }
+
+  void
+  armFrontSnapshot() {
+    m_frontSnapshotArmed = true;
+  }
+
   // The single-sample twin an MSAA backbuffer resolves into at Present;
   // null on single-sample chains. Front-buffer readback resolves into
   // and reads from it, since the MSAA backbuffer itself cannot feed a
@@ -175,6 +185,12 @@ private:
   // previous contents the way the native front buffer does. Null until
   // an app passes rects; dropped on Reset.
   Rc<dxmt::Texture> m_frontCanvas;
+  // Snapshot of the last presented frame for single-buffer non-COPY chains
+  // (DXVK PR #3948): keeps GetFrontBufferData from reading an in-progress
+  // backbuffer after partial draws. Armed lazily on first GetFrontBufferData
+  // or immediately when MADEIRA_D3D9_FRONT_SNAPSHOT=1.
+  Rc<dxmt::Texture> m_frontSnapshot;
+  bool m_frontSnapshotArmed = false;
   // Persistent scratch for multi-backbuffer content rotation. Present saves slot
   // 0's just-presented content here, shifts slots 1..N-1 down, then restores it
   // into slot N-1, advancing the flip chain (new[i] = old[(i+1) % N]) without

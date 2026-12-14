@@ -5167,11 +5167,16 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
   if (front->metalTexture().handle == 0 || dst->cpuPtr() == nullptr)
     return D3DERR_INVALIDCALL;
 
+  chain->armFrontSnapshot();
+  Rc<dxmt::Texture> front_snapshot = chain->frontSnapshot();
+  Rc<dxmt::Texture> front_canvas = chain->frontCanvas();
   // Same drain + ring-readback + wait shape as readbackSurfaceMirror:
-  // pull the whole backbuffer into an upload-ring block, then finish
-  // the placement / conversion on the CPU against the dst mirror.
-  FlushDrawBatch();
-  flushOpenWork();
+  // when reading the last presented snapshot or COPY front canvas, avoid
+  // flushing in-progress backbuffer draws that haven't been presented yet.
+  if (front_snapshot == nullptr && front_canvas == nullptr) {
+    FlushDrawBatch();
+    flushOpenWork();
+  }
 
   const uint32_t src_w = sd.Width;
   const uint32_t src_h = sd.Height;
@@ -5188,20 +5193,16 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
     return D3DERR_OUTOFVIDEOMEMORY;
   const uint64_t block_offset = span.offset;
 
-  // The COPY front canvas, when rect presents materialised one, is the
-  // image the presenter actually blits; read the front from it so the
-  // grab reflects composited partial presents. Chains without rect
-  // presents keep reading the backbuffer.
-  Rc<dxmt::Texture> front_canvas = chain->frontCanvas();
   WMT::Reference<WMT::Texture> src_tex_retain(
-      msaa_resolve != nullptr   ? msaa_resolve->current()->texture()
+      front_snapshot != nullptr ? front_snapshot->current()->texture()
+      : msaa_resolve != nullptr ? msaa_resolve->current()->texture()
       : front_canvas != nullptr ? front_canvas->current()->texture()
                                 : front->metalTexture()
   );
   obj_handle_t src_texture_handle = src_tex_retain.handle;
   obj_handle_t ring_buffer_handle = span.handle;
-  uint32_t src_mip = msaa_resolve != nullptr || front_canvas != nullptr ? 0 : front->mipLevel();
-  Rc<dxmt::Texture> resolve_src = msaa_resolve != nullptr ? front->dxmtTexture() : nullptr;
+  uint32_t src_mip = (front_snapshot != nullptr || msaa_resolve != nullptr || front_canvas != nullptr) ? 0 : front->mipLevel();
+  Rc<dxmt::Texture> resolve_src = (front_snapshot == nullptr && msaa_resolve != nullptr) ? front->dxmtTexture() : nullptr;
 
   uint64_t signal_seq = m_currentCmdSeq;
   obj_handle_t event_handle = m_completionEvent.handle;
