@@ -21,13 +21,14 @@ on:
     - cron: '23 6 * * 1'
   workflow_dispatch:
     inputs:
-      runner:
-        description: Build host for timing comparison
-        type: choice
+      arm_runner:
+        description: 'arm 组机器标签（wine / dxmt / wow64 / app；默认 macos-26，填错标签会一直排队到取消）'
+        type: string
         default: macos-26
-        options:
-          - macos-26-intel
-          - macos-26
+      intel_runner:
+        description: 'intel 组机器标签（deps / pairing / llvm / fex；默认 macos-26-intel，填错标签会一直排队到取消）'
+        type: string
+        default: macos-26-intel
       app_only:
         description: 只编译 App（跳过 FEX/Wine/LLVM，约 3 分钟，用来快速找 Swift 错误）
         type: boolean
@@ -130,7 +131,7 @@ jobs:
     name: Deps & Toolchains
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -334,7 +335,7 @@ jobs:
     name: Pairing (Rust)
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -406,7 +407,7 @@ jobs:
     name: LLVM for DXMT
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     defaults:
       run:
@@ -465,7 +466,7 @@ jobs:
     name: FEXCore (iOS + WoW64 + ARM64EC)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -617,7 +618,7 @@ jobs:
     name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -817,7 +818,7 @@ jobs:
     name: DXMT & 32-bit WoW64 Runtime
     needs: [plan, deps, llvm]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -970,7 +971,7 @@ jobs:
     name: 32-bit WoW64 Runtime (Wine i386 + DXMT i386)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -1102,7 +1103,7 @@ jobs:
           && needs.wow64.result == 'success'
         )
       )
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 90
     defaults:
       run:
