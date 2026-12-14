@@ -420,6 +420,12 @@ compile_ffp_vs(
     Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v);
     return builder.CreateSelect(le0, ConstantFP::get(fTy, 0.0), builder.CreateFMul(v, inv));
   };
+  auto safe_fmax = [&](Value *a, Value *b) {
+    return builder.CreateSelect(builder.CreateFCmpOGT(a, b), a, b);
+  };
+  auto safe_fmin = [&](Value *a, Value *b) {
+    return builder.CreateSelect(builder.CreateFCmpOLT(a, b), a, b);
+  };
   // NORMALIZENORMALS drives both the lighting normal (key bit 3) and the
   // generated-texcoord normal (texgen bit 24); they encode the same render
   // state, so either being set means the shared eye normal is normalized.
@@ -624,7 +630,7 @@ compile_ffp_vs(
       Value *spot_t =
           builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
       spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
-      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff);
+      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, /*FastVariant=*/false);
       Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
       Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
       // Outside the outer cone the falloff is zero, not pow(0, falloff): a
@@ -639,11 +645,7 @@ compile_ffp_vs(
       // with NORMALIZENORMALS off) would otherwise over-brighten before the
       // final saturate. Both references clamp the diffuse dot; the specular
       // dot stays fmax-only (wined3d leaves it unclamped, and it is primary).
-      Value *ndotl = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin,
-          air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)),
-          ConstantFP::get(fTy, 1.0)
-      );
+      Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
       Value *att4 = builder.CreateVectorSplat(4, builder.CreateSelect(active, att, ConstantFP::get(fTy, 0.0)));
       Value *contrib = builder.CreateFMul(
           builder.CreateFAdd(
@@ -660,9 +662,8 @@ compile_ffp_vs(
                               ? normalize3(builder.CreateFNeg(eye_pos))
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
-        Value *ndoth =
-            air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
-        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power);
+        Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
+        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, /*FastVariant=*/false);
         // The specular term only applies when the light hits the front
         // face and the half-vector does; a zero power would otherwise
         // contribute full white through pow(x, 0). wined3d glsl_shader.c
@@ -868,8 +869,8 @@ compile_ffp_vs(
       point_size = builder.CreateFMul(builder.CreateFMul(base, vph), inv);
       Value *mn = builder.CreateExtractElement(size_mm, builder.getInt32(1));
       Value *mx = builder.CreateExtractElement(size_mm, builder.getInt32(2));
-      point_size = air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, point_size, mn);
-      point_size = air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, point_size, mx);
+      point_size = safe_fmax(point_size, mn);
+      point_size = safe_fmin(point_size, mx);
     } else if (key->point_size_per_vertex != 0) {
       // Per-vertex D3DDECLUSAGE_PSIZE: the attribute is the size, clamped by the
       // bounds the uniforms carry. A PSIZE declared on an unfed stream carries
@@ -879,12 +880,8 @@ compile_ffp_vs(
       Value *size_mm = builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, builder.getInt32(9)));
       point_size = psize_element ? builder.CreateExtractElement(fetch_element(*psize_element), builder.getInt32(0))
                                  : ConstantFP::get(fTy, 1.0);
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmax, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1))
-      );
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2))
-      );
+      point_size = safe_fmax(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1)));
+      point_size = safe_fmin(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2)));
     } else {
       // Plain render-state size: read D3DRS_POINTSIZE from the uniform
       // (float4 9 lane 0) and clamp it against the same min/max the scale
@@ -893,12 +890,8 @@ compile_ffp_vs(
       auto *uPtr = fn->getArg(uniforms_arg_idx);
       Value *size_mm = builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, builder.getInt32(9)));
       point_size = builder.CreateExtractElement(size_mm, builder.getInt32(0));
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmax, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1))
-      );
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2))
-      );
+      point_size = safe_fmax(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1)));
+      point_size = safe_fmin(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2)));
     }
     retval = builder.CreateInsertValue(retval, point_size, {oPts_arg_idx});
   }
@@ -1283,11 +1276,7 @@ compile_ffp_ps(
               ),
               builder.CreateExtractElement(lum, builder.getInt32(1))
           );
-          auto *sfTy = Type::getFloatTy(context);
-          f = air.CreateFPBinOp(
-              llvm::air::AIRBuilder::fmin,
-              air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, f, ConstantFP::get(sfTy, 0.0)), ConstantFP::get(sfTy, 1.0)
-          );
+          f = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, f);
           texture_val = builder.CreateFMul(texture_val, builder.CreateVectorSplat(4, f));
         }
       }

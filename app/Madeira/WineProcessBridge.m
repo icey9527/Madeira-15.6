@@ -2715,15 +2715,13 @@ static void *wine_process_thread(void *arg) {
                 }
                 LOG("MADEIRA_WINE_VCRT=1: Wine's ARM64EC VC++ runtime builtins kept, no MS overlay");
                 dprintf(STDERR_FILENO, "[WineProc] MADEIRA_WINE_VCRT=1: MS VC++ runtime overlay skipped\n");
-            } else
-            if (use_arm64ec) {
-                /* madeira-vcruntime-sources: two sources, not one.
-                 *
-                 * The bundle is read-only and signature-sealed, so DLLs placed
-                 * there can only arrive by rebuilding the app -- which for a
-                 * sideloaded build is the entire install cycle. Documents is
-                 * user-writable (UIFileSharingEnabled), so it is searched
-                 * first and a user-supplied file shadows a bundled one. */
+            } else {
+                /* Overlay MS x86_64 VC++ runtime DLLs into system32 when
+                 * running in ARM64EC mode, and into sysx64 in every session so
+                 * x64 children spawned from an aarch64 host (e.g. Madeira Dock)
+                 * see the real MS runtime instead of Wine's arm64ec stubs. */
+                NSString *sysx64Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
+                NSString *targetDir = use_arm64ec ? sys32Dir : sysx64Dir;
                 NSString *vcrtBundleSource = [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"];
                 NSString *vcrtDocsSource = [NSSearchPathForDirectoriesInDomains(
                     NSDocumentDirectory, NSUserDomainMask, YES).firstObject
@@ -2753,7 +2751,7 @@ static void *wine_process_thread(void *arg) {
                 BOOL mfcOff = mfcEnv && mfcEnv[0] == '0';
                 for (NSString *dll in vcrtDlls) {
                     if ([[dll lowercaseString] hasPrefix:@"mfc"]) {
-                        NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+                        NSString *dst = [targetDir stringByAppendingPathComponent:dll];
                         if (mfcOff) {
                             [fm removeItemAtPath:dst error:nil];   /* a link from an earlier session */
                             vcrtSkipped++;
@@ -2798,13 +2796,13 @@ static void *wine_process_thread(void *arg) {
                         continue;
                     }
                     NSString *src = vcrtHome[[dll lowercaseString]];
-                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+                    NSString *dst = [targetDir stringByAppendingPathComponent:dll];
                     [fm removeItemAtPath:dst error:nil];
                     if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil])
                         vcrtLinked++;
                 }
-                LOG("Symlinked %d MS VC++ Runtime DLLs (x86_64 native) over arm64ec builtins, skipped %d", vcrtLinked, vcrtSkipped);
-                dprintf(STDERR_FILENO, "[WineProc] Symlinked %d MS VC++ Runtime DLLs over arm64ec builtins (skipped %d for native EC SEH)\n", vcrtLinked, vcrtSkipped);
+                LOG("Symlinked %d MS VC++ Runtime DLLs (x86_64 native) into %s over arm64ec builtins, skipped %d", vcrtLinked, use_arm64ec ? "system32" : "sysx64", vcrtSkipped);
+                dprintf(STDERR_FILENO, "[WineProc] Symlinked %d MS VC++ Runtime DLLs into %s over arm64ec builtins (skipped %d for native EC SEH)\n", vcrtLinked, use_arm64ec ? "system32" : "sysx64", vcrtSkipped);
             }
 
             /* Desktop OpenGL for x64 games: Mesa's opengl32.dll and its

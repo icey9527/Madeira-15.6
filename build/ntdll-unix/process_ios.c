@@ -1727,7 +1727,7 @@ static int madeira_is_x64_pe( const char *path )
 static int madeira_try_ue_shipping_redirect( UNICODE_STRING *path, RTL_USER_PROCESS_PARAMETERS *params,
                                              UNICODE_STRING *nt_name, char **unix_name,
                                              HANDLE *file_handle, struct pe_image_info *pe_info,
-                                             char **unixdir )
+                                             int *unixdir )
 {
     const char *sw = getenv( "MADEIRA_UE_SKIP_BOOTSTRAP" );
     const char *u = *unix_name, *slash;
@@ -1922,16 +1922,22 @@ static int madeira_try_ue_shipping_redirect( UNICODE_STRING *path, RTL_USER_PROC
                 }
             }
         }
-        /* Update unixdir to <dir_path>/<sub>/Binaries/Win64 so relative content lookups work. */
+        /* Update unixdir fd to <dir_path>/<sub>/Binaries/Win64 so relative content lookups work. */
         if (unixdir)
         {
             size_t nd_len = strlen( dir_path ) + 1 + strlen( sub ) + sizeof("/Binaries/Win64") + 1;
             char *nd = malloc( nd_len );
             if (nd)
             {
+                int newfd;
                 snprintf( nd, nd_len, "%s/%s/Binaries/Win64", dir_path, sub );
-                free( *unixdir );
-                *unixdir = nd;
+                newfd = open( nd, O_RDONLY );
+                if (newfd >= 0)
+                {
+                    if (*unixdir >= 0) close( *unixdir );
+                    *unixdir = newfd;
+                }
+                free( nd );
             }
         }
         free( dir_path );
