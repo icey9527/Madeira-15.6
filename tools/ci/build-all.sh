@@ -718,6 +718,67 @@ else:
     io.open(p, 'w', encoding='utf-8').write(s)
     print('[patch] applied: arm64x_check_call iOS floor guard')
 
+# MADEIRA: do not permanently cache the private futex_queues fallback when
+# 0xf00d fails during early init; retry on later calls and publish atomically.
+p = 'wine/dlls/ntdll/sync.c'
+s = io.open(p, encoding='utf-8').read()
+if 'MADEIRA: retry 0xf00d' in s:
+    print('[patch] already applied: ios_get_futex_table retry')
+else:
+    old = (
+        'static struct futex_queue *ios_shared_queues;\n'
+        'static const char ios_futex_shared_pe_marker[] __attribute__((used)) = "ios-futex-shared-pe rev=ml441";\n'
+        '\n'
+        'static struct futex_queue *ios_get_futex_table(void)\n'
+        '{\n'
+        '    void *ptr = NULL;\n'
+        '    ULONG len;\n'
+        '\n'
+        '    if (ios_shared_queues) return ios_shared_queues;\n'
+        '    if (!NtQuerySystemInformation( (SYSTEM_INFORMATION_CLASS)0xf00d, &ptr, sizeof(ptr), &len ) && ptr)\n'
+        '        ios_shared_queues = ptr;\n'
+        '    else\n'
+        '        ios_shared_queues = futex_queues;\n'
+        '    return ios_shared_queues;\n'
+        '}\n'
+    )
+    new = (
+        '/* MADEIRA: retry 0xf00d until unix returns the shared table; never pin private futex_queues. */\n'
+        'static struct futex_queue * volatile ios_shared_queues;\n'
+        'static LONG ios_futex_fail_logged;\n'
+        'static LONG ios_futex_retry_logged;\n'
+        'static const char ios_futex_shared_pe_marker[] __attribute__((used)) = "ios-futex-shared-pe rev=ml441+futex-ios";\n'
+        '\n'
+        'static struct futex_queue *ios_get_futex_table(void)\n'
+        '{\n'
+        '    struct futex_queue *cached;\n'
+        '    void *ptr = NULL;\n'
+        '    ULONG len = 0;\n'
+        '    NTSTATUS status;\n'
+        '\n'
+        '    cached = InterlockedCompareExchangePointer((void * volatile *)&ios_shared_queues, NULL, NULL);\n'
+        '    if (cached) return cached;\n'
+        '    status = NtQuerySystemInformation( (SYSTEM_INFORMATION_CLASS)0xf00d, &ptr, sizeof(ptr), &len );\n'
+        '    if (!status && ptr)\n'
+        '    {\n'
+        '        InterlockedCompareExchangePointer((void * volatile *)&ios_shared_queues, ptr, NULL);\n'
+        '        if (InterlockedCompareExchange(&ios_futex_fail_logged, 0, 0) &&\n'
+        '            !InterlockedCompareExchange(&ios_futex_retry_logged, 1, 0))\n'
+        '            ERR("[futex-ios] 0xf00d retry succeeded: ptr=%p\\n", ptr);\n'
+        '        return (struct futex_queue *)ptr;\n'
+        '    }\n'
+        '    if (!InterlockedCompareExchange(&ios_futex_fail_logged, 1, 0))\n'
+        '        ERR("[futex-ios] 0xf00d query failed: status=%#x ptr=%p (using private fallback)\\n",\n'
+        '            (unsigned int)status, ptr);\n'
+        '    return futex_queues;\n'
+        '}\n'
+    )
+    count = s.count(old)
+    assert count == 1, f'ios_get_futex_table pattern matched {count} times in {p}'
+    s = s.replace(old, new, 1)
+    io.open(p, 'w', encoding='utf-8').write(s)
+    print('[patch] applied: ios_get_futex_table retry')
+
 # MADEIRA: the SAME missing lower bound, one layer over.
 #
 # ntdll's arm64x_check_call now rejects a target at or below the iOS user-space

@@ -1,0 +1,100 @@
+name: Rerun on runner shortage
+
+on:
+  workflow_run:
+    workflows: ["port-ci", "Build IPA"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: Rerun failed jobs on runner shortage
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      || github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Inspect cancelled jobs and rerun if runner-shortage
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["RUN_ID"]
+          attempt = int(os.environ["RUN_ATTEMPT"])
+
+          if attempt >= 20:
+              print(f"Run {run_id} reached max auto-rerun attempt ({attempt}); skipping.")
+              sys.exit(0)
+
+          def gh_api(path):
+              out = subprocess.check_output(
+                  ["gh", "api", path, "--paginate"],
+                  text=True,
+              )
+              # --paginate across multiple pages emits concatenated JSON objects/arrays
+              decoder = json.JSONDecoder()
+              idx = 0
+              items = []
+              out = out.strip()
+              while idx < len(out):
+                  obj, end = decoder.raw_decode(out, idx)
+                  if isinstance(obj, dict) and "jobs" in obj:
+                      items.extend(obj["jobs"])
+                  elif isinstance(obj, list):
+                      items.extend(obj)
+                  else:
+                      items.append(obj)
+                  idx = end
+                  while idx < len(out) and out[idx].isspace():
+                      idx += 1
+              return items
+
+          jobs = gh_api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+          if not jobs:
+              print("No jobs found; skipping.")
+              sys.exit(0)
+
+          real_failures = []
+          shortage_jobs = []
+
+          for job in jobs:
+              name = job.get("name", "<unknown>")
+              conclusion = job.get("conclusion")
+              steps = job.get("steps") or []
+              if conclusion == "failure":
+                  if any(s.get("conclusion") == "failure" for s in steps) or len(steps) > 0:
+                      real_failures.append(name)
+                      continue
+              if conclusion == "cancelled" and len(steps) == 0:
+                  shortage_jobs.append(f"{name} (0-step cancelled)")
+                  continue
+              if conclusion in ("cancelled", "failure"):
+                  annotations = gh_api(f"/repos/{repo}/check-runs/{job['id']}/annotations")
+                  if any("not acquired by runner" in (a.get("message") or "").lower() for a in annotations):
+                      shortage_jobs.append(f"{name} (runner not acquired)")
+
+          if real_failures:
+              print(f"Real step failures detected ({real_failures}); not rerunning.")
+              sys.exit(0)
+
+          if not shortage_jobs:
+              print("No 0-step cancelled or runner-shortage jobs detected; skipping.")
+              sys.exit(0)
+
+          print(f"Runner shortage detected on attempt {attempt}: {shortage_jobs}. Rerunning failed jobs...")
+          subprocess.run(
+              ["gh", "run", "rerun", run_id, "--repo", repo, "--failed"],
+              check=True,
+          )
+          PY

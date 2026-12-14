@@ -27,6 +27,14 @@ if ! grep -q "madeira_ec_floor_log" "$patched"; then
     exit 1
 fi
 touch "$patched"
+patched_sync="$R/wine/dlls/ntdll/sync.c"
+if ! grep -q "futex-ios" "$patched_sync"; then
+    echo "build-ntdll.sh: sync.c does not carry the futex-ios retry guard --" >&2
+    echo "tools/ci/build-all.sh's patch did not run. Refusing to produce a" >&2
+    echo "stock ntdll that would permanently cache private futex_queues." >&2
+    exit 1
+fi
+touch "$patched_sync"
 TC="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
 export PATH="$TC:$PATH"
 B="$R/wine/build-arm64ec"
