@@ -906,7 +906,7 @@ struct SteamGameCell: View {
         } else {
             display = text
         }
-        return Text(LocalizedStringKey(display))
+        return Text(verbatim: display)
             .font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))

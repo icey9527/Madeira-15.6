@@ -412,6 +412,14 @@ compile_ffp_vs(
     Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2);
     return builder.CreateSelect(is0, v, builder.CreateFMul(v, builder.CreateVectorSplat(4, inv)));
   };
+  auto safe_sqrt = [&](Value *v) {
+    // Avoid air.fast_sqrt.f32 (rejected by iOS 15.6 AGXMetal13_3); compute
+    // sqrt(v) = v * rsqrt(v) with a non-positive guard, using rsqrt which is
+    // proven safe in dxso_compile.cpp.
+    Value *le0 = builder.CreateFCmpOLE(v, ConstantFP::get(fTy, 0.0));
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v);
+    return builder.CreateSelect(le0, ConstantFP::get(fTy, 0.0), builder.CreateFMul(v, inv));
+  };
   // NORMALIZENORMALS drives both the lighting normal (key bit 3) and the
   // generated-texcoord normal (texgen bit 24); they encode the same render
   // state, so either being set means the shared eye normal is normalized.
@@ -511,7 +519,7 @@ compile_ffp_vs(
     // the coordinate, the EXP/EXP2/LINEAR formulas below are unchanged.
     Value *depth;
     if (key->range_fog) {
-      depth = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dot3(eye_pos, eye_pos));
+      depth = safe_sqrt(dot3(eye_pos, eye_pos));
     } else {
       // The planar fog coordinate is the eye-space depth MAGNITUDE, not the
       // signed z: a primitive spanning the eye plane must fog by distance, so
@@ -592,7 +600,7 @@ compile_ffp_vs(
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
       Value *to_light = builder.CreateFSub(l_pos, eye_pos);
       Value *dist2 = dot3(to_light, to_light);
-      Value *dist = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dist2);
+      Value *dist = safe_sqrt(dist2);
       Value *L_point = normalize3(to_light);
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
       Value *L = builder.CreateSelect(is_directional, L_dirl, L_point);
@@ -761,7 +769,7 @@ compile_ffp_vs(
         Value *m2 = builder.CreateFAdd(
             builder.CreateFAdd(builder.CreateFMul(rx, rx), builder.CreateFMul(ry, ry)), builder.CreateFMul(rz1, rz1)
         );
-        Value *m = builder.CreateFMul(ConstantFP::get(fTy, 2.0), air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, m2));
+        Value *m = builder.CreateFMul(ConstantFP::get(fTy, 2.0), safe_sqrt(m2));
         Value *half_c = ConstantFP::get(fTy, 0.5);
         Value *u = builder.CreateFAdd(builder.CreateFDiv(rx, m), half_c);
         Value *sv = builder.CreateFAdd(builder.CreateFDiv(ry, m), half_c);
@@ -834,7 +842,7 @@ compile_ffp_vs(
       // sqrt(A + B*d + C*d*d) with d the shared eye-space distance, then
       // the min/max clamp applies (wined3d's process_vertices shape).
       Value *dist2 = dot3(eye_pos, eye_pos);
-      Value *dist = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dist2);
+      Value *dist = safe_sqrt(dist2);
       Value *scale_abc = load_u(8);
       Value *size_mm = load_u(9);
       Value *a = builder.CreateExtractElement(scale_abc, builder.getInt32(0));

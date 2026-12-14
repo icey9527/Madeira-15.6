@@ -572,6 +572,8 @@ struct LibraryEntry: Codable, Identifiable {
         guard startsSteamGameDirectly, let program = steamProgram, !program.isEmpty else { return relativePath }
         return relativePath + "/" + program
     }
+    private static var ueRedirectCache: [String: (relativePath: String, projectArg: String?)?] = [:]
+
     /// UE4/UE5 packaged games ship a small outer BootstrapPackagedGame stub (<Game>.exe) that
     /// checks VC++ redistributables (often ARM64 on Windows-on-ARM builds) before spawning
     /// <Project>/Binaries/Win64/<Name>-Win64-Shipping.exe. Launching the x64 shipping binary
@@ -580,16 +582,27 @@ struct LibraryEntry: Codable, Identifiable {
     private var ueShippingRedirect: (relativePath: String, projectArg: String?)? {
         guard desktop != true, MadeiraConfig.get("env.MADEIRA_UE_SKIP_BOOTSTRAP") != "0" else { return nil }
         let baseRel = baseLaunchRelativePath
+        let cacheKey = "\(id.uuidString)|\(baseRel)"
+        if let cached = Self.ueRedirectCache[cacheKey] { return cached }
         let lower = baseRel.lowercased()
-        guard lower.hasSuffix(".exe"), !lower.hasSuffix("-win64-shipping.exe") else { return nil }
+        guard lower.hasSuffix(".exe"), !lower.hasSuffix("-win64-shipping.exe") else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
         let exeURL = Self.hostDrive.appendingPathComponent(baseRel)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: exeURL.path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0, size < 8 * 1024 * 1024 else { return nil }
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0, size < 8 * 1024 * 1024 else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
         let rootURL = exeURL.deletingLastPathComponent()
         let parentRel = baseRel.split(separator: "/").dropLast().joined(separator: "/")
         let exeStem = exeURL.deletingPathExtension().lastPathComponent
         let fm = FileManager.default
-        guard let subs = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return nil }
+        guard let subs = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
         var matches: [(sub: String, exe: URL, stem: String)] = []
         for subURL in subs {
             guard (try? subURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
@@ -602,14 +615,22 @@ struct LibraryEntry: Codable, Identifiable {
                 matches.append((subURL.lastPathComponent, file, stem))
             }
         }
-        guard !matches.isEmpty else { return nil }
+        guard !matches.isEmpty else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
         let chosen: (sub: String, exe: URL, stem: String)? =
             matches.first { $0.stem.caseInsensitiveCompare(exeStem) == .orderedSame } ?? (matches.count == 1 ? matches[0] : nil)
-        guard let hit = chosen else { return nil }
+        guard let hit = chosen else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
         let relSuffix = "\(hit.sub)/Binaries/Win64/\(hit.exe.lastPathComponent)"
         let rel = parentRel.isEmpty ? relSuffix : "\(parentRel)/\(relSuffix)"
         let projectArg = hit.stem.caseInsensitiveCompare(hit.sub) == .orderedSame ? nil : hit.sub
-        return (rel, projectArg)
+        let result = (rel, projectArg)
+        Self.ueRedirectCache[cacheKey] = result
+        return result
     }
     private var resolvedLaunchTarget: (windowsPath: String, projectArg: String?) {
         if let hit = ueShippingRedirect {
@@ -1450,24 +1471,15 @@ final class LibraryModel: ObservableObject {
     @discardableResult
     private func persist(_ next: [LibraryEntry], wait: Bool = false, metadata: Set<UUID>? = nil) -> Bool {
         guard !readOnly else { return false }
-        // The background writer and the change log belong to the new grid; with it off, the library is written as it always was.
-        if !LibraryGridArm.enabled {
-            LibraryFileWriter.drain()   // a snapshot queued while the setting was on lands before this one
-            do {
-                try LibraryFileWriter.encode(next, to: file)
-                entries = next
-                return true
-            } catch { self.error = "Could not save the library: " + error.localizedDescription; return false }
-        }
         if wait {
             do { try LibraryFileWriter.shared.writeNow(next, to: file) } catch {
                 self.error = "Could not save the library: " + error.localizedDescription; return false
             }
-            record(metadata == nil ? .edit : .metadata, metadata ?? [])
+            if LibraryGridArm.enabled { record(metadata == nil ? .edit : .metadata, metadata ?? []) }
             entries = next
             return true
         }
-        record(metadata == nil ? .edit : .metadata, metadata ?? [])
+        if LibraryGridArm.enabled { record(metadata == nil ? .edit : .metadata, metadata ?? []) }
         entries = next
         LibraryFileWriter.shared.write(next, to: file) { [weak self] error in
             self?.error = "Could not save the library: " + error.localizedDescription
@@ -2459,19 +2471,35 @@ enum SteamCatalog {
     static func hero(_ id: Int) -> URL? { URL(string: "https://cdn.cloudflare.steamstatic.com/steam/apps/\(id)/library_hero.jpg") }
 }
 
+@MainActor
+private enum LibraryArtworkCache {
+    private static let cache = NSCache<NSString, UIImage>()
+    static func cached(_ name: String) -> UIImage? { cache.object(forKey: name as NSString) }
+    static func invalidate(_ name: String) { cache.removeObject(forKey: name as NSString) }
+    static func load(_ name: String) async -> UIImage? {
+        if let hit = cached(name) { return hit }
+        let path = LibraryModel.documents.appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
+        let img = await Task.detached(priority: .utility) { UIImage(contentsOfFile: path) }.value
+        if let img { cache.setObject(img, forKey: name as NSString) }
+        return img
+    }
+}
+
 struct LibraryArtwork: View {
     let entry: LibraryEntry
     var backdrop = false
+    @State private var loadedCover: UIImage?
     var body: some View {
+        let cachedCover = entry.coverFile.flatMap { LibraryArtworkCache.cached($0) }
+        let displayedCover = cachedCover ?? loadedCover
         GeometryReader { geometry in
         ZStack {
             Color(uiColor: .secondarySystemFill)
             Image(systemName: entry.desktop == true ? "desktopcomputer" : "gamecontroller.fill").font(.largeTitle).foregroundStyle(.secondary)
-            if let name = entry.coverFile,
-               let image = UIImage(contentsOfFile: LibraryModel.documents.appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path) {
+            if entry.coverFile != nil, let image = displayedCover {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
-            } else if let id = entry.steamID ?? entry.steamAppID {   // a store match, else the Steam game itself
+            } else if entry.coverFile == nil, let id = entry.steamID ?? entry.steamAppID {   // a store match, else the Steam game itself
                 AsyncImage(url: backdrop ? SteamCatalog.hero(id) : SteamCatalog.cover(id)) { image in
                     image.resizable().scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
@@ -2480,6 +2508,13 @@ struct LibraryArtwork: View {
         }
         .frame(width: geometry.size.width, height: geometry.size.height)
         .clipped().accessibilityHidden(true)
+        }
+        .task(id: entry.coverFile) {
+            if let name = entry.coverFile, LibraryArtworkCache.cached(name) == nil {
+                loadedCover = await LibraryArtworkCache.load(name)
+            } else {
+                loadedCover = nil
+            }
         }
     }
 }
@@ -2762,7 +2797,7 @@ struct AmbientGlow: View {
 /// What a card's glow is made of: the same artwork the card shows.
 enum AmbientArt {
     case steam(Int)
-    case library(LibraryEntry)
+    case library(coverFile: String?, steamID: Int?, steamAppID: Int?)
 }
 
 /// A grid card's artwork frame and what its glow is made of, reported up to the
@@ -2836,19 +2871,22 @@ enum AmbientArtwork {
             for url in SteamGamesRules.artwork(appID: appID, owned: { SteamOwnedLibrary.shared.game($0) }) {
                 if let found = await fetch(url) { image = found; break }
             }
-        case .library(let entry):
-            if let name = entry.coverFile {
-                image = UIImage(contentsOfFile: LibraryModel.documents
-                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
-            } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
+        case .library(let coverFile, let steamID, let steamAppID):
+            if let name = coverFile {
+                let path = LibraryModel.documents
+                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
+                image = await Task.detached(priority: .utility) { UIImage(contentsOfFile: path) }.value
+            } else if let id = steamID ?? steamAppID, let url = SteamCatalog.cover(id) {
                 image = await fetch(url)
             }
         }
         guard let image, image.size.width > 0 else { return nil }
         let size = CGSize(width: 96, height: (96 * image.size.height / image.size.width).rounded())
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        let small = await Task.detached(priority: .utility) {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        }.value
         cache.setObject(small, forKey: item.id as NSString)
         return small
     }
@@ -2986,7 +3024,7 @@ struct LibraryBadges: View {
         entry.folderBytes.map { String(format: $0 < 1_000_000_000 ? "%.2f GB" : "%.1f GB", Double($0) / 1_000_000_000) }
     }
     private func badge(_ text: String) -> some View {
-        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+        Text(verbatim: text).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
@@ -3961,7 +3999,7 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         LibraryArtwork(entry: entry).aspectRatio(2.0 / 3.0, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 12))
                             .modifier(LibraryCardArtworkPress { pressed, bounds in
-                                AmbientGlowItem(id: "entry-\(entry.id)", seed: entry.id.hashValue, art: .library(entry), pressed: pressed, bounds: bounds)
+                                AmbientGlowItem(id: "entry-\(entry.id)", seed: entry.id.hashValue, art: .library(coverFile: entry.coverFile, steamID: entry.steamID, steamAppID: entry.steamAppID), pressed: pressed, bounds: bounds)
                             })
                         Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                         LibraryBadges(entry: entry).foregroundStyle(.secondary)
@@ -4760,7 +4798,7 @@ struct LibraryDetail: View {
                 let dir = LibraryModel.documents.appendingPathComponent("madeira-art", isDirectory: true)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let name = entry.id.uuidString + ".jpg"; try jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)
-                LibraryCoverCache.Source.coverFileChanged(named: name); entry.coverFile = name
+                LibraryCoverCache.Source.coverFileChanged(named: name); LibraryArtworkCache.invalidate(name); entry.coverFile = name
             } catch { self.error = error.localizedDescription }
         }
         .confirmationDialog("Remove this library entry? Your executable and saves stay in drive_c.", isPresented: $remove, titleVisibility: .visible) {
@@ -4877,12 +4915,13 @@ struct ControllerBindsPage: View {
     ]
 
     var body: some View {
+        let fromLayout = PadBindings.build(controls: controls)
         ForEach(Self.groups, id: \.0) { group in
             Section(LocalizedStringKey(group.0)) {
-                ForEach(group.1, id: \.self) { name in row(name) }
+                ForEach(group.1, id: \.self) { name in row(name, fromLayout: fromLayout) }
             }
         }
-        if effective("RS").stickKeys == nil {
+        if effective("RS", fromLayout: fromLayout).stickKeys == nil {
             Section("右摇杆映射为鼠标") {
                 LabeledContent15("垂直速度") {
                     HStack {
@@ -4907,13 +4946,12 @@ struct ControllerBindsPage: View {
     func reset() { binds = nil; mouseVertical = nil }
 
     /// What the input does in this session: the table's entry, else the layout's, else the template's.
-    private func effective(_ name: String) -> ControlAction {
-        let fromLayout = PadBindings.build(controls: controls)
+    private func effective(_ name: String, fromLayout: PadBindings) -> ControlAction {
         return binds?[name] ?? (name == "LS" ? fromLayout.leftStick : name == "RS" ? fromLayout.rightStick : fromLayout.buttons[name] ?? .none)
     }
 
-    private func row(_ name: String) -> some View {
-        let effective = effective(name)
+    private func row(_ name: String, fromLayout: PadBindings) -> some View {
+        let effective = effective(name, fromLayout: fromLayout)
         let changed = binds?[name] != nil
         return LabeledContent15 {
             Menu {
