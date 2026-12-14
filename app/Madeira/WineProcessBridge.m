@@ -2704,28 +2704,31 @@ static void *wine_process_thread(void *arg) {
              * Tsushima dies right after loading the MS x86_64 concrt140,
              * in the x64<->EC transition the two exemptions below describe. */
             const char *wineVcrt = getenv("MADEIRA_WINE_VCRT");
-            if (use_arm64ec && wineVcrt && wineVcrt[0] == '1') {
-                for (NSString *dll in [fm contentsOfDirectoryAtPath:[bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"] error:nil]) {
-                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
-                    NSString *builtin = [[bundlePath stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:dll];
-                    if ([fm fileExistsAtPath:builtin]) {
-                        [fm removeItemAtPath:dst error:nil];
-                        [fm createSymbolicLinkAtPath:dst withDestinationPath:builtin error:nil];
+            NSString *sysx64Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
+            NSString *targetDir = use_arm64ec ? sys32Dir : sysx64Dir;
+            NSString *vcrtBundleSource = [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"];
+            NSString *vcrtDocsSource = [NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                stringByAppendingPathComponent:@"vcruntime"];
+            if (wineVcrt && wineVcrt[0] == '1') {
+                for (NSString *dir in @[vcrtDocsSource, vcrtBundleSource]) {
+                    for (NSString *dll in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                        if (![[dll pathExtension] isEqualToString:@"dll"]) continue;
+                        NSString *dst = [targetDir stringByAppendingPathComponent:dll];
+                        NSString *builtin = [[bundlePath stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:dll];
+                        if ([fm fileExistsAtPath:builtin]) {
+                            [fm removeItemAtPath:dst error:nil];
+                            [fm createSymbolicLinkAtPath:dst withDestinationPath:builtin error:nil];
+                        }
                     }
                 }
-                LOG("MADEIRA_WINE_VCRT=1: Wine's ARM64EC VC++ runtime builtins kept, no MS overlay");
-                dprintf(STDERR_FILENO, "[WineProc] MADEIRA_WINE_VCRT=1: MS VC++ runtime overlay skipped\n");
+                LOG("MADEIRA_WINE_VCRT=1: Wine's ARM64EC VC++ runtime builtins kept in %s, no MS overlay", use_arm64ec ? "system32" : "sysx64");
+                dprintf(STDERR_FILENO, "[WineProc] MADEIRA_WINE_VCRT=1: MS VC++ runtime overlay skipped (%s)\n", use_arm64ec ? "system32" : "sysx64");
             } else {
                 /* Overlay MS x86_64 VC++ runtime DLLs into system32 when
                  * running in ARM64EC mode, and into sysx64 in every session so
                  * x64 children spawned from an aarch64 host (e.g. Madeira Dock)
                  * see the real MS runtime instead of Wine's arm64ec stubs. */
-                NSString *sysx64Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
-                NSString *targetDir = use_arm64ec ? sys32Dir : sysx64Dir;
-                NSString *vcrtBundleSource = [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"];
-                NSString *vcrtDocsSource = [NSSearchPathForDirectoriesInDomains(
-                    NSDocumentDirectory, NSUserDomainMask, YES).firstObject
-                    stringByAppendingPathComponent:@"vcruntime"];
                 NSMutableArray *vcrtNames = [NSMutableArray array];
                 NSMutableDictionary *vcrtHome = [NSMutableDictionary dictionary];
                 for (NSString *dir in @[vcrtDocsSource, vcrtBundleSource]) {
