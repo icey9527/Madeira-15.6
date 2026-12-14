@@ -130,7 +130,7 @@ jobs:
     name: Deps & Toolchains
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -406,7 +406,7 @@ jobs:
     name: LLVM for DXMT
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 180
     defaults:
       run:
@@ -465,7 +465,7 @@ jobs:
     name: FEXCore (iOS + WoW64 + ARM64EC)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -600,6 +600,16 @@ jobs:
           path: |
             app/Madeira/aarch64-windows/xtajit.dll
             app/Madeira/arm64ec-windows/xtajit64.dll
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload FEX iOS static libraries & generated headers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fex-ios
+          path: |
+            FEX/build-ios
+            !FEX/build-ios/**/*.o
           if-no-files-found: error
           retention-days: 1
 
@@ -1149,13 +1159,12 @@ jobs:
         if: ${{ !inputs.app_only }}
         run: '[ -d FEX/FEXCore/include ] || git submodule update --init --depth 1 -- FEX'
 
-      - name: Restore FEX iOS static libraries & generated headers
+      - name: Download FEX iOS static libraries & generated headers
         if: ${{ !inputs.app_only }}
-        uses: actions/cache/restore@v4
+        uses: actions/download-artifact@v4
         with:
-          path: FEX/build-ios
-          key: fex-build-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
-          fail-on-cache-miss: true
+          name: ci-fex-ios
+          path: /Users/runner/work/Madeira/Madeira/FEX/build-ios
 
       - name: Download FEX
         if: ${{ !inputs.app_only }}
