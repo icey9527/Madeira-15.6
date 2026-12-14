@@ -35,13 +35,7 @@ jobs:
           python3 tests/host/check-ffmpeg-source-reuse.py
           python3 tests/host/check-ci-llvm-cache.py
           python3 tests/host/check-clean-bootstrap.py
-          python3 tests/host/check-app-link-inputs.py
           python3 tests/host/check-runtime-components.py
-      - name: Check touch control layouts and editor
-        run: python3 tests/host/check-control-presets.py
-      - name: Check Steam connection recovery
-        if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
-        run: python3 tests/host/check-steam-cm-transport.py
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
@@ -74,6 +68,15 @@ jobs:
           test -s dist/Madeira.ipa
           unzip -tq dist/Madeira.ipa
           python3 tools/build/runtime-components.py ipa dist/Madeira.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('dist/Madeira.ipa') as zf:
+              info = plistlib.loads(zf.read('Payload/Madeira.app/Info.plist'))
+          sdk = str(info.get('DTSDKName', ''))
+          assert sdk.startswith('iphoneos'), f'unexpected DTSDKName: {sdk!r}'
+          ver = float(sdk.removeprefix('iphoneos').split('.', 1)[0])
+          assert ver >= 27, f'stale SDK IPA ({sdk}); require iphoneos27+'
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: Madeira-ipa
@@ -395,6 +398,13 @@ jobs:
           pattern: runtime-*
           path: .runtime-cache
           merge-multiple: true
+      - name: Check app link inputs & Swift host tests
+        run: |
+          python3 tests/host/check-app-link-inputs.py
+          python3 tests/host/check-control-presets.py
+          if [ -f tests/host/check-steam-cm-transport.py ]; then
+            python3 tests/host/check-steam-cm-transport.py
+          fi
       - name: Build IPA
         run: tools/build-ipa.sh
       - uses: actions/cache/save@v4
