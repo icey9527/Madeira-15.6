@@ -131,7 +131,7 @@ jobs:
     name: Deps & Toolchains
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
