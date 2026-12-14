@@ -818,15 +818,10 @@ compile_dxso(
   uint32_t clip_dist_field_idx = ~0u;
   if (is_vertex) {
     sig.DefineOutput(air::OutputPosition{.type = air::msl_float4});
-    // 8-element clip-distance array: every VS unconditionally writes
-    // the array even when D3DRS_CLIPPLANEENABLE is 0, because the host
-    // packs only enabled planes consecutively and signals "no plane is
-    // enabled" by setting clip_count to 0; the per-lane select below
-    // then short-circuits to 0.0, which the GPU treats as "not
-    // clipped". This avoids per-draw VS variants keyed on
-    // CLIPPLANEENABLE; DXVK uses the same shape via a spec constant
-    // (src/dxso/dxso_compiler.cpp) for the same reason.
-    clip_dist_field_idx = sig.DefineOutput(air::OutputClipDistance{.count = 8});
+    // Note: Do NOT emit OutputClipDistance on iOS 15.6 (air64-apple-ios15.0.0 /
+    // Metal 2.4). [[clip_distance]] is unsupported on iOS < 16 / Metal 3 and
+    // causes AGXMetal13_3 PSO link failures ("Failed to materializeAll.").
+    (void)clip_dist_field_idx;
     if (sm12_vs_varyings) {
       bool oD_used[2] = {};
       bool oT_used[8] = {};
@@ -4047,38 +4042,9 @@ compile_dxso(
         pos = builder.CreateInsertElement(pos, rhw, builder.getInt32(3));
       }
       retval = builder.CreateInsertValue(retval, pos, {0});
-      // User clip planes: emit clip_distance[i] = (i < clip_count)
-      //   ? dot(planes[i], pos) : 0.0
-      // for the 8 plane slots. The host packs enabled planes
-      // consecutively into the buffer; clip_count is the popcount of
-      // D3DRS_CLIPPLANEENABLE. dot is computed lane-wise rather than
-      // through an intrinsic so the IR stays at the same level the
-      // rest of compile_dxso uses (LLVM optimisation passes coalesce
-      // the four FMul + three FAdd into a single fdot).
-      auto *fTy = Type::getFloatTy(context);
-      auto *i32Ty = Type::getInt32Ty(context);
-      auto *cdArrTy = ArrayType::get(fTy, 8);
-      Value *cdArr = UndefValue::get(cdArrTy);
-      auto *cpPtr = fn->getArg(clip_planes_arg_idx);
-      auto *ccPtr = fn->getArg(clip_count_arg_idx);
-      Value *count = builder.CreateLoad(i32Ty, ccPtr);
-      Value *zero_f = ConstantFP::get(fTy, 0.0);
-      for (uint32_t i = 0; i < 8; ++i) {
-        auto *gep = builder.CreateGEP(float4Ty, cpPtr, builder.getInt32(i));
-        Value *plane = builder.CreateLoad(float4Ty, gep);
-        Value *prod = builder.CreateFMul(plane, pos);
-        Value *x = builder.CreateExtractElement(prod, builder.getInt32(0));
-        Value *y = builder.CreateExtractElement(prod, builder.getInt32(1));
-        Value *z = builder.CreateExtractElement(prod, builder.getInt32(2));
-        Value *w = builder.CreateExtractElement(prod, builder.getInt32(3));
-        Value *xy = builder.CreateFAdd(x, y);
-        Value *zw = builder.CreateFAdd(z, w);
-        Value *dot = builder.CreateFAdd(xy, zw);
-        Value *enabled = builder.CreateICmpULT(builder.getInt32(i), count);
-        Value *lane = builder.CreateSelect(enabled, dot, zero_f);
-        cdArr = builder.CreateInsertValue(cdArr, lane, {i});
-      }
-      retval = builder.CreateInsertValue(retval, cdArr, {clip_dist_field_idx});
+      // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
+      (void)clip_planes_arg_idx;
+      (void)clip_count_arg_idx;
     } else {
       // PS: each oC# slot lands at the field DefineOutput assigned
       // in pre-scan order. oC_arg_idx[N] gives the struct index. An oC# whose

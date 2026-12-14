@@ -379,7 +379,7 @@ struct LibraryEntry: Codable, Identifiable {
     /// ml1163: a .bat or .cmd target runs through cmd.exe. For "The game" (a Steam
     /// game started as its own program) the target is that program.
     var isBatch: Bool {
-        let path = launchRelativePath.lowercased()
+        let path = baseLaunchRelativePath.lowercased()
         return path.hasSuffix(".bat") || path.hasSuffix(".cmd")
     }
     /// ml1163's launch options apply to what the library starts itself: a game you
@@ -392,13 +392,17 @@ struct LibraryEntry: Codable, Identifiable {
     /// else the entry's Launch arguments; an Epic game's sign-in arguments come first
     /// while its launch is being prepared.
     var programArguments: String {
-        var own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
-        if let project = ueShippingRedirect?.projectArg,
+        let own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
+        guard epicAppName != nil, let transient = Self.transientArguments(for: id), !transient.isEmpty else { return own }
+        return own.isEmpty ? transient : transient + " " + own
+    }
+    private func launchProgramArguments(ueProjectArg: String?) -> String {
+        var own = programArguments
+        if let project = ueProjectArg,
            !own.split(whereSeparator: \.isWhitespace).contains(where: { $0.caseInsensitiveCompare(project) == .orderedSame }) {
             own = own.isEmpty ? project : project + " " + own
         }
-        guard epicAppName != nil, let transient = Self.transientArguments(for: id), !transient.isEmpty else { return own }
-        return own.isEmpty ? transient : transient + " " + own
+        return own
     }
     /// Arguments for the launch being prepared only (an Epic game's one-use sign-in
     /// code): never part of the saved entry. ContentView sets them before the launch;
@@ -433,7 +437,7 @@ struct LibraryEntry: Codable, Identifiable {
     var launchDirectory: String {
         let chosen = (workingDirectory ?? "").trimmingCharacters(in: .whitespaces)
         if !chosen.isEmpty { return chosen }
-        return steamWorkingWindowsPath ?? Self.folder(of: launchWindowsPath)
+        return steamWorkingWindowsPath ?? Self.folder(of: resolvedLaunchTarget.windowsPath)
     }
     /// C:\a\b\x.exe -> C:\a\b (C:\ for a file in the root).
     static func folder(of windowsPath: String) -> String {
@@ -475,9 +479,10 @@ struct LibraryEntry: Codable, Identifiable {
             for _ in 0..<expansions { text = text.replacingOccurrences(of: "%", with: "%%") }
             return text
         }
+        let targetInfo = resolvedLaunchTarget
         let expansions = isBatch ? 2 : 1   // the program's line: CALL for a .bat
-        let extra = batchText(programArguments.trimmingCharacters(in: .whitespaces), expansions: expansions)
-        let target = quoted(batchText(launchWindowsPath, expansions: expansions))
+        let extra = batchText(launchProgramArguments(ueProjectArg: targetInfo.projectArg).trimmingCharacters(in: .whitespaces), expansions: expansions)
+        let target = quoted(batchText(targetInfo.windowsPath, expansions: expansions))
         let run = isBatch ? "call \(target)" : "start \"\" \(target)"
         let lines: [String] = [
             "@echo off",
@@ -504,8 +509,9 @@ struct LibraryEntry: Codable, Identifiable {
     /// "<parent>" "<program>" args, in the Wine desktop or directly.
     private func launchCommand(parent: String?) -> (exe: String, args: String) {
         func quoted(_ s: String) -> String { "\"\(s)\"" }
-        var path = launchWindowsPath
-        var extra = programArguments.trimmingCharacters(in: .whitespaces)
+        let targetInfo = resolvedLaunchTarget
+        var path = targetInfo.windowsPath
+        var extra = launchProgramArguments(ueProjectArg: targetInfo.projectArg).trimmingCharacters(in: .whitespaces)
         var batch = isBatch
         if servicesScript != nil { path = servicesScriptPath; extra = ""; batch = true }
         func withExtra(_ s: String) -> String { extra.isEmpty ? s : s + " " + extra }
@@ -516,7 +522,7 @@ struct LibraryEntry: Codable, Identifiable {
         }
         if batch { return ("C:\\windows\\system32\\cmd.exe", withExtra("/c \(quoted(path))")) }
         if let parent { return (parent, withExtra(quoted(path))) }
-        return (path, programArguments)   // upstream's direct launch, arguments verbatim
+        return (path, launchProgramArguments(ueProjectArg: targetInfo.projectArg))   // upstream's direct launch, arguments verbatim
     }
     /// ml2320: an Epic game's x64 program starts as the child of a process with the Epic client's
     /// name (build/epic-parent), as it does under the Epic client on Windows. A publisher's launcher
@@ -527,7 +533,7 @@ struct LibraryEntry: Codable, Identifiable {
         guard epicAppName != nil, !isBatch, servicesScript == nil,
               MadeiraConfig.get("env.MADEIRA_EPIC_LAUNCHER_PARENT") != "0",
               Bundle.main.url(forResource: "EpicGamesLauncher", withExtension: "exe", subdirectory: "arm64ec-windows") != nil,
-              let url = Self.hostURL(ofWindowsPath: launchWindowsPath), Self.peMachine(url) == 0x8664 else { return nil }
+              let url = Self.hostURL(ofWindowsPath: resolvedLaunchTarget.windowsPath), Self.peMachine(url) == 0x8664 else { return nil }
         return "C:\\windows\\system32\\EpicGamesLauncher.exe"
     }
     /// The PE machine of an executable (0x14c: 32-bit x86, 0x8664: x64), nil when unreadable.
@@ -605,7 +611,13 @@ struct LibraryEntry: Codable, Identifiable {
         let projectArg = hit.stem.caseInsensitiveCompare(hit.sub) == .orderedSame ? nil : hit.sub
         return (rel, projectArg)
     }
-    var launchRelativePath: String { ueShippingRedirect?.relativePath ?? baseLaunchRelativePath }
+    private var resolvedLaunchTarget: (windowsPath: String, projectArg: String?) {
+        if let hit = ueShippingRedirect {
+            return ("C:\\" + hit.relativePath.replacingOccurrences(of: "/", with: "\\"), hit.projectArg)
+        }
+        return (launchWindowsPath, nil)
+    }
+    var launchRelativePath: String { baseLaunchRelativePath }
     var launchWindowsPath: String { "C:\\" + launchRelativePath.replacingOccurrences(of: "/", with: "\\") }
     /// "The game"'s working folder as a Windows path, or nil for the program's own folder.
     var steamWorkingWindowsPath: String? {

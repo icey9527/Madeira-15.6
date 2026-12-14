@@ -130,7 +130,13 @@ compile_ffp_vs(
   }
 
   sig.DefineOutput(air::OutputPosition{.type = air::msl_float4});
-  uint32_t clip_dist_field_idx = sig.DefineOutput(air::OutputClipDistance{.count = 8});
+  // Note: Do NOT emit OutputClipDistance on iOS 15.6 (air64-apple-ios15.0.0 /
+  // Metal 2.4). [[clip_distance]] is unsupported on iOS < 16 / Metal 3 and
+  // causes AGXMetal13_3 newRenderPipelineState to fail with "Failed to
+  // materializeAll." (keep clip_planes/clip_count inputs so binding indices
+  // stay unchanged).
+  (void)clip_planes_arg_idx;
+  (void)clip_count_arg_idx;
   // The full legacy varying set, matching the bytecode-PS stub tail
   // (COLOR0..1, TEXCOORD0..7, FOG0) so any pixel shader links.
   std::array<uint32_t, 2> oD_arg_idx{};
@@ -543,34 +549,8 @@ compile_ffp_vs(
 
   Value *retval = UndefValue::get(fn->getReturnType());
   retval = builder.CreateInsertValue(retval, pos, {0});
-  // Clip distances: dot(plane, clip_pos) for the host-packed enabled planes,
-  // 0.0 (pass) beyond clip_count. D3D9 defines world*VP fixed-function clip
-  // planes in world space (MSDN + DXVK d3d9_fixed_function.cpp); the host
-  // pre-multiplies each plane by (View*Projection)^-1 before packing it, so
-  // this dot against the clip-space position equals the world-space dot. A
-  // POSITIONT draw instead clips in window space against the raw pre-remap
-  // position (clip_pos), which pairs with the raw plane the host packs there.
-  {
-    auto *cdArrTy = ArrayType::get(fTy, 8);
-    Value *cdArr = UndefValue::get(cdArrTy);
-    auto *cpPtr = fn->getArg(clip_planes_arg_idx);
-    auto *ccPtr = fn->getArg(clip_count_arg_idx);
-    Value *count = builder.CreateLoad(Type::getInt32Ty(context), ccPtr);
-    Value *zero_f = ConstantFP::get(fTy, 0.0);
-    for (uint32_t i = 0; i < 8; ++i) {
-      auto *gep = builder.CreateGEP(float4Ty, cpPtr, builder.getInt32(i));
-      Value *plane = builder.CreateLoad(float4Ty, gep);
-      Value *prod = builder.CreateFMul(plane, clip_pos);
-      Value *x = builder.CreateExtractElement(prod, builder.getInt32(0));
-      Value *y = builder.CreateExtractElement(prod, builder.getInt32(1));
-      Value *z = builder.CreateExtractElement(prod, builder.getInt32(2));
-      Value *w = builder.CreateExtractElement(prod, builder.getInt32(3));
-      Value *dot = builder.CreateFAdd(builder.CreateFAdd(x, y), builder.CreateFAdd(z, w));
-      Value *enabled = builder.CreateICmpULT(builder.getInt32(i), count);
-      cdArr = builder.CreateInsertValue(cdArr, builder.CreateSelect(enabled, dot, zero_f), {i});
-    }
-    retval = builder.CreateInsertValue(retval, cdArr, {clip_dist_field_idx});
-  }
+  // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
+  (void)clip_pos;
   Value *specular =
       (key->has_specular && specular_element) ? fetch_element(*specular_element) : splat4(context, 0.f, 0.f, 0.f, 1.f);
   if ((key->lighting_key & 1u) && pos_element) {
