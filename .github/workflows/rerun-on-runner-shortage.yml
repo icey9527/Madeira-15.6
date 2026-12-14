@@ -8,6 +8,7 @@ on:
 permissions:
   actions: write
   checks: read
+  contents: read
 
 jobs:
   rerun:
@@ -20,6 +21,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
     steps:
       - name: Inspect cancelled jobs and rerun if runner-shortage
         run: |
@@ -28,10 +33,15 @@ jobs:
           import os
           import subprocess
           import sys
+          import urllib.parse
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          run_id = os.environ["RUN_ID"]
+          run_id = int(os.environ["RUN_ID"])
           attempt = int(os.environ["RUN_ATTEMPT"])
+          head_sha = os.environ["HEAD_SHA"]
+          head_branch = os.environ.get("HEAD_BRANCH", "")
+          run_event = os.environ.get("RUN_EVENT", "")
+          workflow_id = os.environ.get("WORKFLOW_ID", "")
 
           if attempt >= 20:
               print(f"Run {run_id} reached max auto-rerun attempt ({attempt}); skipping.")
@@ -39,18 +49,24 @@ jobs:
 
           def gh_api(path):
               out = subprocess.check_output(
+                  ["gh", "api", path],
+                  text=True,
+              )
+              return json.loads(out)
+
+          def gh_api_list(path, key=None):
+              out = subprocess.check_output(
                   ["gh", "api", path, "--paginate"],
                   text=True,
               )
-              # --paginate across multiple pages emits concatenated JSON objects/arrays
               decoder = json.JSONDecoder()
               idx = 0
               items = []
               out = out.strip()
               while idx < len(out):
                   obj, end = decoder.raw_decode(out, idx)
-                  if isinstance(obj, dict) and "jobs" in obj:
-                      items.extend(obj["jobs"])
+                  if key and isinstance(obj, dict) and key in obj:
+                      items.extend(obj[key])
                   elif isinstance(obj, list):
                       items.extend(obj)
                   else:
@@ -60,13 +76,42 @@ jobs:
                       idx += 1
               return items
 
-          jobs = gh_api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+          # 1. Never revive a run whose head_sha is no longer the branch tip.
+          if head_branch and run_event != "pull_request":
+              ref_name = urllib.parse.quote(head_branch, safe="")
+              ref_info = gh_api(f"/repos/{repo}/git/ref/heads/{ref_name}")
+              tip_sha = ref_info.get("object", {}).get("sha", "")
+              if tip_sha and tip_sha != head_sha:
+                  print(
+                      f"Run {run_id} head_sha {head_sha[:8]} != branch {head_branch} tip {tip_sha[:8]}; "
+                      "superseded by newer commit, skipping."
+                  )
+                  sys.exit(0)
+
+          # 2. Never revive an older run when a newer run exists for the same workflow+branch.
+          if head_branch and workflow_id:
+              branch_q = urllib.parse.quote(head_branch, safe="")
+              latest = gh_api(
+                  f"/repos/{repo}/actions/workflows/{workflow_id}/runs?branch={branch_q}&per_page=1"
+              )
+              latest_runs = latest.get("workflow_runs") or []
+              if latest_runs and int(latest_runs[0]["id"]) > run_id:
+                  print(
+                      f"Run {run_id} is superseded by newer run {latest_runs[0]['id']}; skipping."
+                  )
+                  sys.exit(0)
+
+          jobs = gh_api_list(
+              f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+              key="jobs",
+          )
           if not jobs:
               print("No jobs found; skipping.")
               sys.exit(0)
 
           real_failures = []
           shortage_jobs = []
+          concurrency_cancelled = []
 
           for job in jobs:
               name = job.get("name", "<unknown>")
@@ -76,25 +121,33 @@ jobs:
                   if any(s.get("conclusion") == "failure" for s in steps) or len(steps) > 0:
                       real_failures.append(name)
                       continue
-              if conclusion == "cancelled" and len(steps) == 0:
-                  shortage_jobs.append(f"{name} (0-step cancelled)")
-                  continue
               if conclusion in ("cancelled", "failure"):
-                  annotations = gh_api(f"/repos/{repo}/check-runs/{job['id']}/annotations")
-                  if any("not acquired by runner" in (a.get("message") or "").lower() for a in annotations):
+                  annotations = gh_api_list(f"/repos/{repo}/check-runs/{job['id']}/annotations")
+                  messages = [(a.get("message") or "").lower() for a in annotations]
+                  if any("canceling since a higher priority" in m for m in messages):
+                      concurrency_cancelled.append(name)
+                      continue
+                  if any("not acquired by runner" in m for m in messages):
                       shortage_jobs.append(f"{name} (runner not acquired)")
+                      continue
+                  if conclusion == "cancelled" and len(steps) == 0:
+                      shortage_jobs.append(f"{name} (0-step cancelled)")
+
+          if concurrency_cancelled:
+              print(f"Concurrency cancellation detected ({concurrency_cancelled}); skipping.")
+              sys.exit(0)
 
           if real_failures:
               print(f"Real step failures detected ({real_failures}); not rerunning.")
               sys.exit(0)
 
           if not shortage_jobs:
-              print("No 0-step cancelled or runner-shortage jobs detected; skipping.")
+              print("No runner-shortage jobs detected; skipping.")
               sys.exit(0)
 
           print(f"Runner shortage detected on attempt {attempt}: {shortage_jobs}. Rerunning failed jobs...")
           subprocess.run(
-              ["gh", "run", "rerun", run_id, "--repo", repo, "--failed"],
+              ["gh", "run", "rerun", str(run_id), "--repo", repo, "--failed"],
               check=True,
           )
           PY
