@@ -7,6 +7,12 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Verify committed upstream compatibility layers (single, before stages overwrite)
+      if: inputs.mode == 'single'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: python3 tools/ci/verify-upstream-compat.py app/Madeira
+
     - name: Cache toolchains（llvm-mingw / gnutls / ffmpeg / freetype 产物）
       id: toolchains-cache
       uses: actions/cache/restore@v4
