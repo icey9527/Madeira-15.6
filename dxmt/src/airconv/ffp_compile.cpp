@@ -1188,8 +1188,8 @@ compile_ffp_ps(
     // D3DTOP_DISABLE (color op 1).
     auto *float4Ty2 = FixedVectorType::get(Type::getFloatTy(context), 4);
     Value *diffuse_in = fn->getArg(color0_arg_idx);
-    Value *specular_in =
-        color1_arg_idx != ~0u ? fn->getArg(color1_arg_idx) : Constant::getNullValue(float4Ty2);
+    Value *specular_in = color1_arg_idx != ~0u ? static_cast<Value *>(fn->getArg(color1_arg_idx))
+                                               : static_cast<Value *>(Constant::getNullValue(float4Ty2));
     Value *current = diffuse_in;
     Value *temp_reg = Constant::getNullValue(float4Ty2);
     auto *cPtr = fn->getArg(ps_consts_arg_idx);
