@@ -1,0 +1,278 @@
+name: CI Build App & Publish IPA
+description: CI Build App & Publish IPA
+inputs:
+  mode:
+    description: split or single
+    required: true
+  app_only:
+    description: app_only
+    required: true
+  xcode:
+    description: xcode
+    required: true
+  configuration:
+    description: configuration
+    required: true
+  debug_dylib:
+    description: debug_dylib
+    required: true
+  dxmtsha:
+    description: dxmtsha
+    required: true
+  fexsha:
+    description: fexsha
+    required: true
+  file:
+    description: file
+    required: true
+  tag:
+    description: tag
+    required: true
+  title:
+    description: title
+    required: true
+  prerelease:
+    description: prerelease
+    required: true
+  github_token:
+    description: github_token
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify committed upstream compatibility layers
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: python3 tools/ci/verify-upstream-compat.py app/Madeira
+
+    - name: Download toolchains & vcruntime
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-toolchains
+        path: /Users/runner/work/Madeira/Madeira
+
+    - name: Download pairing
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-pairing
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
+    - name: Restore FEX source headers (for Xcode)
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          FEX
+          .git/modules/FEX
+        key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', inputs.fexsha) || format('fex-submodule-ARM64-{0}', inputs.fexsha) }}
+
+    - name: Ensure FEX submodule headers exist
+      if: inputs.app_only != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: '[ -d FEX/FEXCore/include ] || git submodule update --init --depth 1 -- FEX'
+
+    - name: Download FEX iOS static libraries & generated headers
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-fex-ios
+        path: /Users/runner/work/Madeira/Madeira/FEX/build-ios
+
+    - name: Download FEX
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-fex
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
+    - name: Download Wine
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-wine
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
+    - name: Download DXMT
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-dxmt
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
+    - name: Download WoW64
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-wow64
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira/i386-windows
+
+    - name: Touch staged PE DLLs so Xcode copies them
+      if: inputs.app_only != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        for dll in d3d11 d3d9; do
+          touch "app/Madeira/arm64ec-windows/$dll.dll"
+        done
+
+    - name: Fingerprint the staged native libraries
+      id: native-fingerprint
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        sha="$(LC_ALL=C sha256sum app/Madeira/*.a | LC_ALL=C sha256sum | cut -d' ' -f1)"
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        echo "staged native libraries fingerprint: $sha"
+
+    - name: Restore App incremental build (with Xcode CAS cache)
+      id: app-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ci-DD/Madeira-DD/Build/Intermediates.noindex
+          ci-DD/Madeira-DD/ModuleCache.noindex
+          ci-DD/Madeira-DD/SDKStatCaches.noindex
+          ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
+        key: app-v3-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ inputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-
+
+    - name: app（xcodebuild 编译冒烟）
+      id: app
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      env:
+        MADEIRA_CONFIG: ${{ inputs.configuration }}
+        MADEIRA_DEBUG_DYLIB: ${{ inputs.debug_dylib }}
+      run: tools/ci/build-all.sh app
+
+    - name: Save App incremental build
+      if: ${{ !cancelled() && (steps.app.outcome == 'success' || steps.app.outcome == 'failure') }}
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ci-DD/Madeira-DD/Build/Intermediates.noindex
+          ci-DD/Madeira-DD/ModuleCache.noindex
+          ci-DD/Madeira-DD/SDKStatCaches.noindex
+          ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
+        key: ${{ steps.app-cache.outputs.cache-primary-key }}
+
+    - name: Package IPA（存在 Madeira.app 时才打包）
+      if: success() && inputs.app_only != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        mkdir -p ci-logs
+        DD="$GITHUB_WORKSPACE/ci-DD/Madeira-DD"
+        APP="$DD/Build/Products/${{ inputs.configuration }}-iphoneos/Madeira.app"
+        if [ -x "$APP/Madeira" ]; then
+          for nested in \
+            "$APP/Madeira.debug.dylib" \
+            "$APP/__preview.dylib" \
+            "$APP/d3d12/libmetalirconverter.dylib" \
+            "$APP/Frameworks/StikJIT.framework/StikJIT" \
+            "$APP/PlugIns/MadeiraJITHelper.appex/MadeiraJITHelper" \
+            "$APP/PlugIns/MadeiraJITHelper.appex/MadeiraJITHelper.debug.dylib" \
+            "$APP/PlugIns/MadeiraJITHelper.appex/__preview.dylib"; do
+            [ -e "$nested" ] || continue
+            codesign --force --sign - --timestamp=none "$nested"
+          done
+          codesign --force --sign - --timestamp=none --generate-entitlement-der \
+            --entitlements app/Madeira/Madeira.entitlements "$APP/Madeira"
+          codesign --display --entitlements :- "$APP/Madeira" > ci-logs/nightly-main-entitlements.plist
+          python3 - <<'PY'
+        import plistlib
+        from pathlib import Path
+        actual = plistlib.loads(Path('ci-logs/nightly-main-entitlements.plist').read_bytes())
+        expected = plistlib.loads(Path('app/Madeira/Madeira.entitlements').read_bytes())
+        banned = {'dynamic-codesigning', 'com.apple.private.cs.debugger', 'com.apple.private.skip-library-validation'}
+        if actual != expected or banned.intersection(actual):
+            raise SystemExit('Unexpected or banned main executable entitlements')
+        application_id = 'TROLLTROLL.com.willfaust.madeora'
+        if actual.get('application-identifier') != application_id or actual.get('com.apple.developer.team-identifier') != 'TROLLTROLL' or actual.get('keychain-access-groups') != [application_id]:
+            raise SystemExit('Missing or unexpected TrollStore Keychain identity')
+        print('Packaged main executable entitlements verified')
+        PY
+          mkdir -p ipa/Payload
+          ditto "$APP" ipa/Payload/Madeira.app
+          (cd ipa && zip -qry "${{ inputs.file }}" Payload)
+          echo "IPA 大小: $(du -h "ipa/${{ inputs.file }}" | cut -f1)"
+        else
+          echo "::error::没有成功链接的 Madeira 主二进制"
+          exit 1
+        fi
+
+    - name: Upload IPA artifact
+      if: success() && inputs.app_only != 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: Madeira-app-build
+        path: ipa/${{ inputs.file }}
+        if-no-files-found: ignore
+
+    - name: Delete the old release for this channel
+      if: inputs.app_only != 'true'
+      uses: cb80/delrel@latest
+      with:
+        tag: ${{ inputs.tag }}
+        token: ${{ inputs.github_token }}
+      continue-on-error: true
+
+    - name: Publish nightly pre-release
+      if: inputs.app_only != 'true'
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ inputs.tag }}
+        name: ${{ inputs.title }}
+        body: |
+          ## 📦 下载 / Download
+
+          - 👉 **[${{ inputs.file }}](https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/${{ inputs.file }})**
+          - 🧾 **[对应源码（浏览）/ Corresponding source (tree)](https://github.com/${{ github.repository }}/tree/${{ github.sha }})**
+          - ⬇️ **[对应源码（tar.gz） / Corresponding source (tar.gz)](https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz)**
+
+          **对应源码 / Corresponding source**
+
+          This unsigned IPA is built from the commit above. That commit tree
+          contains the complete corresponding source for the copyleft
+          components it ships: Madeira Dock is vendored at `madeira-dock/`,
+          the Wine and DXMT sources are pinned as submodules under `wine/` and
+          `dxmt/`, the GPL/LGPL patches are in `build/`, and the build scripts
+          here document how each binary was produced. The Windows compatibility
+          DLLs are the unmodified upstream Madeira v0.1.3 binaries and their
+          upstream source is the `willfaust/Madeira` v0.1.3 tree.
+
+          ⚠️ **未签名 IPA**：需用 TrollStore / SideStore / AltStore / Sideloadly
+          安装。当前优先验证 iPadOS 15.6 上的 UI 启动；游戏兼容性尚未验收。
+          小探针已验证 TrollStore 的 Open with JIT 路径，主 App 的 JIT 路径仍需适配。
+
+          | 信息 / Info | 详情 / Details |
+          |---|---|
+          | 🎯 目标系统 / Target | iPadOS 15.6+（移植版，尚待完整包真机验收） |
+          | 🕐 构建时间 / Build time | ${{ github.event.head_commit.timestamp }} |
+          | 📝 提交 / Commit | [`${{ github.sha }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |
+
+          ⚠️ 自动构建的夜间预览版，可能不稳定 / Automated nightly preview build.
+        prerelease: ${{ inputs.prerelease == 'true' }}
+        draft: false
+        files: ipa/${{ inputs.file }}
+
+    - name: Collect native compiler diagnostics
+      if: always()
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        while IFS= read -r diagnostic; do
+          mkdir -p "ci-logs/native-diagnostics/$(dirname "$diagnostic")"
+          cp "$diagnostic" "ci-logs/native-diagnostics/$diagnostic"
+        done < <(find build wine -type f \( -name '*.err' -o -name 'err-*.txt' -o -name 'config.log' \) 2>/dev/null)
+
+    - name: upload logs
+      if: always() && inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-logs
+        path: ci-logs/
+        if-no-files-found: ignore

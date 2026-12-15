@@ -1,0 +1,57 @@
+name: CI Pairing (Rust)
+description: CI Pairing (Rust)
+inputs:
+  mode:
+    description: split or single
+    required: true
+  xcode:
+    description: xcode
+    required: true
+  rust_version:
+    description: rust_version
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache pairing dependencies
+      id: pairing-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          build/rppairing-ios/target
+          app/Madeira/libmadeira_rppairing.a
+          app/Madeira/legal/LICENSES-rppairing-crates.txt
+        key: pairing-v2-ios15.6-${{ runner.arch }}-${{ inputs.rust_version }}-${{ inputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
+
+    - name: Pairing library（真实 iOS 静态库）
+      id: pairing
+      if: steps.pairing-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        mkdir -p ci-logs
+        rustup target add aarch64-apple-ios
+        bash build/rppairing-ios/build.sh > >(tee ci-logs/rppairing.log) 2>&1
+
+    - name: Save completed pairing
+      if: ${{ !cancelled() && steps.pairing.outcome == 'success' && steps.pairing-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          build/rppairing-ios/target
+          app/Madeira/libmadeira_rppairing.a
+          app/Madeira/legal/LICENSES-rppairing-crates.txt
+        key: ${{ steps.pairing-cache.outputs.cache-primary-key }}
+
+    - name: Upload pairing artifact
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-pairing
+        path: |
+          app/Madeira/libmadeira_rppairing.a
+          app/Madeira/legal/LICENSES-rppairing-crates.txt
+        if-no-files-found: error
+        retention-days: 1

@@ -1,0 +1,39 @@
+name: CI LLVM for DXMT
+description: CI LLVM for DXMT
+inputs:
+  xcode:
+    description: xcode
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore iOS LLVM
+      id: llvm-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          toolchains/llvm-project
+          toolchains/llvm-host-build
+          toolchains/llvm-ios-build
+        key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ inputs.xcode }}
+        restore-keys: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}
+
+    - name: LLVM for DXMT（host tablegen + iOS shader libraries）
+      id: llvm
+      if: steps.llvm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        mkdir -p ci-logs
+        brew install cmake ninja || true
+        bash build/llvm-ios/build.sh > >(tee ci-logs/llvm-ios.log) 2>&1
+
+    - name: Save completed iOS LLVM
+      if: ${{ !cancelled() && steps.llvm.outcome == 'success' && steps.llvm-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          toolchains/llvm-project
+          toolchains/llvm-host-build
+          toolchains/llvm-ios-build
+        key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
