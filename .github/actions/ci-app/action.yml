@@ -41,6 +41,7 @@ runs:
   using: composite
   steps:
     - name: Verify committed upstream compatibility layers
+      if: inputs.mode == 'split'
       shell: bash
       working-directory: /Users/runner/work/Madeira/Madeira
       run: python3 tools/ci/verify-upstream-compat.py app/Madeira
