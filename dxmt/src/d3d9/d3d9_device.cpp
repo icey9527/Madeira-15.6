@@ -5180,9 +5180,11 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
                            : msaa_resolve != nullptr ? "msaa_resolve"
                            : front_canvas != nullptr ? "canvas"
                                                      : "backbuffer";
+    D3DPRESENT_PARAMETERS pp{};
+    chain->GetPresentParameters(&pp);
     Logger::warn(str::format(
-        "d9 front-readback #", n, " swapEffect=", (uint32_t)chain->presentParams().SwapEffect,
-        " bbCount=", chain->presentParams().BackBufferCount,
+        "d9 front-readback #", n, " swapEffect=", (uint32_t)pp.SwapEffect,
+        " bbCount=", pp.BackBufferCount,
         " msaa=", (uint32_t)sd.MultiSampleType, " src=", src_kind
     ));
   }
@@ -10274,11 +10276,11 @@ MTLD3D9Device::ResolveClusterState(
     if (ffp_vs || ffp_ps) {
       std::string st_hex;
       for (int s = 0; s < 8; ++s) {
-        if (ffp_stages[s].color_op == D3DTOP_DISABLE && s > 0 && !ffp_stages[s].enabled)
+        if (s > 0 && ffp_stages[s][0] == 0 && ffp_stages[s][1] == 0 && ffp_stages[s][2] == 0)
           continue;
         st_hex += str::format(
-            " s", s, "=", std::hex, ffp_stages[s].color_op, ":", ffp_stages[s].alpha_op, ":",
-            ffp_stages[s].tex_coord_index, ":", (int)ffp_stages[s].enabled, std::dec
+            " s", s, "=", std::hex, ffp_stages[s][0], ":", ffp_stages[s][1], ":",
+            ffp_stages[s][2], std::dec
         );
       }
       ffp_diag = str::format(
