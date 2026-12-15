@@ -472,15 +472,23 @@ public:
   // culprit axis, and keep drawing with the first reduced pair that
   // links instead of dropping every draw with this key. Step 0 is
   // descriptor-only (blend off, full write mask, alpha-to-coverage
-  // off); steps 1-3 recompile the FFP side(s) reduced (epilogue, then
-  // texture stages, then lighting/texcoords) under the same reduced
-  // descriptor. A mixed draw reuses its bytecode function untouched.
-  // m_info stays the original key inputs; only a local copy mutates.
+  // off); steps 1-5 recompile the FFP side(s) reduced under the same
+  // reduced descriptor. Steps 1-2 (varying reorder / minimal set) reshape the
+  // interface and run only for FFP+FFP pairs; step 3 lighting off,
+  // step 4 alpha/epilogue off, step 5 texture stages off. A mixed
+  // draw reuses its bytecode function untouched. m_info stays the
+  // original key inputs; only a local copy mutates.
   void
   runFfpBisect(WMT::Function vs_function, WMT::Function ps_function) {
     if (!m_bisect.present)
       return;
-    for (int step = 0; step <= 3; ++step) {
+    for (int step = 0; step <= 5; ++step) {
+      if (step >= 1 && step <= 2 && !(m_bisect.ffp_vs && m_bisect.ffp_ps)) {
+        Logger::err(str::format(
+            "[ffp-bisect] step=", step, " result=skip (varying reshape needs FFP+FFP pair)", m_ffpDiag
+        ));
+        continue;
+      }
       WMTRenderPipelineInfo info = m_info;
       for (auto &color : info.colors) {
         color.blending_enabled = false;
