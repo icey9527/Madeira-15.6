@@ -131,8 +131,10 @@ struct D9FfpBisectSnapshot {
 };
 
 // Synchronously compile the reduced FFP function(s) for bisect step
-// 1..3 (cumulative: 1 = epilogue off, 2 = + no texture stages,
-// 3 = + no lighting/texcoords). Only FFP sides compile; a non-FFP
+// 1..5 (cumulative: 1 = texcoord-before-color reorder, 2 = minimal
+// varyings, 3 = + no lighting/texcoords, 4 = + alpha/epilogue off,
+// 5 = + no texture stages; steps 1-2 are FFP+FFP-pair only). Only
+// FFP sides compile; a non-FFP
 // side's output stays null and the caller reuses its original
 // function. Returns false when a needed compile failed. Runs on the
 // PSO pool thread; reuses compile_ffp_to_function directly and never
