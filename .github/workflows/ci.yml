@@ -22,11 +22,11 @@ on:
   workflow_dispatch:
     inputs:
       arm_runner:
-        description: 'arm 组机器标签（wine / dxmt / wow64 / app；默认 macos-26，填错标签会一直排队到取消）'
+        description: 'arm 组机器标签（deps / fex / wine / dxmt / wow64 / app；默认 macos-26，填错标签会一直排队到取消）'
         type: string
         default: macos-26
       intel_runner:
-        description: 'intel 组机器标签（deps / pairing / llvm / fex；默认 macos-26-intel，填错标签会一直排队到取消）'
+        description: 'intel 组机器标签（pairing / llvm；默认 macos-26-intel，注意勿将 fex 跑在 Intel 否则冷编超 120 分钟超时，填错标签会一直排队到取消）'
         type: string
         default: macos-26-intel
       app_only:
@@ -45,9 +45,10 @@ concurrency:
   group: port-ci-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && !contains(github.event.head_commit.message || '', '[build]') && '-skipped' || '' }}
   cancel-in-progress: true
 
-# nightly 预发布需要用默认 GITHUB_TOKEN 创建/删除 Release
+# nightly 预发布需要用默认 GITHUB_TOKEN 创建/删除 Release；schedule 跳过检查需要 actions: read
 permissions:
   contents: write
+  actions: read
 
 env:
   APP_ONLY: ${{ inputs.app_only && '1' || '0' }}
@@ -74,14 +75,49 @@ jobs:
       fexsha: ${{ steps.envmeta.outputs.fexsha }}
       dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
       winesha: ${{ steps.envmeta.outputs.winesha }}
+      skip: ${{ steps.schedule_guard.outputs.skip }}
     steps:
+      - name: Skip weekly cache-warming if another port-ci build is active
+        id: schedule_guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          active=$(python3 - <<'PY'
+          import json, os, subprocess
+          repo = os.environ["GITHUB_REPOSITORY"]
+          self_id = int(os.environ["GITHUB_RUN_ID"])
+          found = []
+          for st in ("in_progress", "queued"):
+              out = subprocess.check_output(
+                  ["gh", "api", f"/repos/{repo}/actions/workflows/ci.yml/runs?status={st}&per_page=20"],
+                  text=True,
+              )
+              for r in json.loads(out).get("workflow_runs", []):
+                  if int(r["id"]) != self_id:
+                      found.append(f"{r['id']}({st})")
+          print(",".join(found))
+          PY
+          )
+          if [ -n "$active" ]; then
+            echo "::notice::Skipping weekly cache-warming because port-ci already has active run(s): $active"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.schedule_guard.outputs.skip != 'true'
         with:
           ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
           submodules: false
           fetch-depth: 1
 
       - name: Guard — 只允许 port/ios15.6
+        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
             echo "定时缓存保温构建: $(git rev-parse --short HEAD) $(git branch --show-current)"
@@ -95,6 +131,7 @@ jobs:
 
       - name: Release channel
         id: channel
+        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           if [ "$GITHUB_REF" = "refs/heads/dev" ]; then
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
@@ -116,12 +153,14 @@ jobs:
 
       - name: Resolve environment & submodule metadata
         id: envmeta
+        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           echo "fexsha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "dxmtsha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "winesha=$(git ls-tree HEAD wine | awk '{print $3}')" >> "$GITHUB_OUTPUT"
 
       - name: Record runner hardware
+        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           echo "Plan host: ubuntu-latest ($RUNNER_ARCH)"
           uname -m
@@ -130,7 +169,7 @@ jobs:
   deps:
     name: Deps & Toolchains
     needs: plan
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -334,7 +373,7 @@ jobs:
   pairing:
     name: Pairing (Rust)
     needs: plan
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     defaults:
@@ -406,7 +445,7 @@ jobs:
   llvm:
     name: LLVM for DXMT
     needs: plan
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     defaults:
@@ -465,8 +504,8 @@ jobs:
   fex:
     name: FEXCore (iOS + WoW64 + ARM64EC)
     needs: [plan, deps]
-    if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -617,7 +656,7 @@ jobs:
   wine:
     name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
     needs: [plan, deps]
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -702,7 +741,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/arm64ec-windows/ntdll.dll
-          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh') }}
+          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build the arm64ec PE ntdll (arm64x_check_call floor guard)
         if: steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
@@ -726,7 +765,7 @@ jobs:
           path: |
             build/wine-wow64/output
             app/Madeira/aarch64-windows/ntdll.dll
-          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
+          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
         if: steps.wow64-loader-cache.outputs.cache-hit != 'true'
@@ -817,7 +856,7 @@ jobs:
   dxmt:
     name: DXMT & 32-bit WoW64 Runtime
     needs: [plan, deps, llvm]
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -970,7 +1009,7 @@ jobs:
   wow64:
     name: 32-bit WoW64 Runtime (Wine i386 + DXMT i386)
     needs: [plan, deps]
-    if: ${{ !inputs.app_only }}
+    if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
     runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
@@ -1009,7 +1048,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          key: wine-i386-v2-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Prepare Wine submodule & host tools (for 32-bit build)
         if: steps.wow64-cache.outputs.cache-hit != 'true'
@@ -1092,6 +1131,7 @@ jobs:
     if: >-
       always()
       && needs.plan.result == 'success'
+      && needs.plan.outputs.skip != 'true'
       && (
         inputs.app_only == true
         || (
@@ -1134,21 +1174,21 @@ jobs:
         run: python3 tools/ci/verify-upstream-compat.py app/Madeira
 
       - name: Download toolchains & vcruntime
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-toolchains
           path: /Users/runner/work/Madeira/Madeira
 
       - name: Download pairing
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-pairing
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Restore FEX source headers (for Xcode)
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -1157,46 +1197,46 @@ jobs:
           key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', needs.plan.outputs.fexsha) || format('fex-submodule-ARM64-{0}', needs.plan.outputs.fexsha) }}
 
       - name: Ensure FEX submodule headers exist
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         run: '[ -d FEX/FEXCore/include ] || git submodule update --init --depth 1 -- FEX'
 
       - name: Download FEX iOS static libraries & generated headers
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-fex-ios
           path: /Users/runner/work/Madeira/Madeira/FEX/build-ios
 
       - name: Download FEX
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-fex
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Download Wine
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-wine
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Download DXMT
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-dxmt
           path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
       - name: Download WoW64
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: actions/download-artifact@v4
         with:
           name: ci-wow64
           path: /Users/runner/work/Madeira/Madeira/app/Madeira/i386-windows
 
       - name: Touch staged PE DLLs so Xcode copies them
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         run: |
           for dll in d3d11 d3d9; do
             touch "app/Madeira/arm64ec-windows/$dll.dll"
@@ -1290,7 +1330,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Delete the old release for this channel
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: cb80/delrel@latest
         with:
           tag: ${{ needs.plan.outputs.tag }}
@@ -1298,7 +1338,7 @@ jobs:
         continue-on-error: true
 
       - name: Publish nightly pre-release
-        if: ${{ !inputs.app_only }}
+        if: ${{ needs.plan.outputs.skip != 'true' && !inputs.app_only }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
