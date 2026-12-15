@@ -859,7 +859,7 @@ compile_ffp_vs(
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
   retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
-  auto emit_extra = [&](const D3D9InputElement *el, float x, float y, float z, float w, uint32_t arg_idx) {
+  auto emit_extra = [&](const DXSO_IA_INPUT_ELEMENT *el, float x, float y, float z, float w, uint32_t arg_idx) {
     Value *v = el ? fetch_element(*el) : splat4(context, x, y, z, w);
     retval = builder.CreateInsertValue(retval, v, {arg_idx});
   };
