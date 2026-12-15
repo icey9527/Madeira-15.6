@@ -70,6 +70,11 @@ void log_shader_dump(
 // diagnostic tags files with, so the two stay in lockstep.
 uint64_t bytecode_hash(const DWORD *byte_code, size_t dwordCount);
 
+// Disk shader-cache epoch (kD9ShaderCacheEpoch, d3d9_shader.cpp). Exposed
+// for the device-startup log line only; reading it must not instantiate
+// the ShaderCache store.
+uint32_t d9_shader_cache_epoch();
+
 // Compiled-shader module: the shared, bytecode-derived artifact owning
 // the frozen bytecode blob, its metadata, and the per-variant MTLFunction
 // caches. dxmt's analogue of DXVK's D3D9CommonShader
