@@ -614,6 +614,75 @@ compile_ffp_to_function(
   return function;
 }
 
+bool
+d9_ffp_bisect_compile(
+    const D9FfpBisectSnapshot &snap, int step, WMT::Reference<WMT::Function> &out_vs,
+    WMT::Reference<WMT::Function> &out_ps
+) {
+  if (!snap.present || !snap.device || step < 1 || step > 3)
+    return false;
+  // Cumulative reductions. Step 1 strips the PS epilogue axes (fog,
+  // alpha test, flat shading, sample mask, unorm snap) and vertex fog;
+  // step 2 additionally kills every texture stage; step 3 additionally
+  // kills lighting and all texcoord routing. Layout and the diffuse
+  // contract survive every step so the reduced pair still links
+  // against the same vertex buffers and render targets.
+  if (snap.ffp_vs) {
+    std::vector<DXSO_IA_INPUT_ELEMENT> elements;
+    elements.reserve(snap.elements.size());
+    for (const auto &e : snap.elements) {
+      DXSO_IA_INPUT_ELEMENT elem{};
+      elem.reg = e.reg;
+      elem.slot = e.slot;
+      elem.aligned_byte_offset = e.aligned_byte_offset;
+      elem.format = e.format;
+      elem.step_function = e.step_function ? 1u : 0u;
+      elem.step_rate = e.step_rate;
+      elements.push_back(elem);
+    }
+    DXSO_SHADER_IA_INPUT_LAYOUT_DATA layout{};
+    layout.slot_mask = snap.layout_slot_mask;
+    layout.num_elements = static_cast<uint32_t>(elements.size());
+    layout.elements = elements.data();
+    layout.index_buffer_format = static_cast<DXSO_INDEX_BUFFER_FORMAT>(snap.layout_index_buffer_format);
+    layout.position_transformed = snap.layout_position_transformed;
+    layout.vs_float_const_count = snap.layout_vs_float_const_count;
+    const bool no_light = step >= 3;
+    out_vs = compile_ffp_to_function(
+        snap.device, 0, &layout, snap.has_diffuse, snap.has_texcoord0, snap.has_specular, 0, nullptr,
+        no_light ? 0u : snap.lighting_key, no_light ? 0u : snap.texcoord_mask,
+        no_light ? 0u : snap.texcoord_transform_key, 0 /*fog_vertex_mode: step>=1*/, false /*range_fog*/,
+        no_light ? false : snap.point_size, false /*point_sprite: PS axis*/, no_light ? false : snap.point_scale,
+        no_light ? 0u : snap.vertex_blend, no_light ? 0u : snap.texgen_key,
+        no_light ? 0u : snap.texcoord_index_key, 0 /*sampler_kind_key: PS axis*/, false /*flat_shading: PS axis*/,
+        no_light ? false : snap.point_size_per_vertex, snap.decl_has_diffuse, -1 /*ps_fog_mode*/, false, 8,
+        false /*emit_sample_mask*/, 0 /*unorm_snap_mask*/, "vs-bisect"
+    );
+    if (!out_vs)
+      return false;
+  }
+  if (snap.ffp_ps) {
+    uint32_t stages[8][3] = {};
+    std::memcpy(stages, snap.stages, sizeof(stages));
+    const bool no_tex = step >= 2;
+    if (no_tex) {
+      std::memset(stages, 0, sizeof(stages));
+      stages[0][0] = 1; // D3DTOP_DISABLE: chain ends, diffuse passes through
+    }
+    out_ps = compile_ffp_to_function(
+        snap.device, 1, nullptr, false, false, false, 2, stages,
+        no_tex ? 0u : (snap.specular_enable ? 4u : 0u), 0, 0, 0 /*fog_vertex_mode*/, false /*range_fog*/,
+        false /*point_size: VS axis*/, no_tex ? false : snap.point_sprite, false /*point_scale: VS axis*/, 0, 0, 0,
+        no_tex ? 0u : snap.sampler_kind_key, false /*flat_shading: step>=1*/, false, false,
+        -1 /*fog_mode: step>=1*/, false /*fog_coord_w*/, 8 /*alpha_func ALWAYS: step>=1*/,
+        false /*emit_sample_mask: step>=1*/, 0 /*unorm_snap_mask: step>=1*/, "ps-bisect"
+    );
+    if (!out_ps)
+      return false;
+  }
+  return true;
+}
+
 // Per-variant compile inputs, one struct per compile shape. Each is fully
 // self-contained so the pool thread needs nothing from the transient
 // encode-side resolve state: layout.elements points into per-resolve scratch
