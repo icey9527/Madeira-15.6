@@ -72,6 +72,11 @@ export CXX="$(xcrun --sdk macosx -f clang++) -target $MAC_TARGET -isysroot $SDKR
 # input remains" never advanced -- Galaxy Angel froze in acmStreamConvert).
 # Every other entry is a symlink back into the submodule.
 SOURCE="$R/build/wine-i386/source"
+python3 "$R/tools/ci/patch-wine-ntdll.py"
+if ! grep -q "futex-ios" "$R/wine/dlls/ntdll/sync.c"; then
+    echo "wine-i386/build.sh: sync.c missing futex-ios patch" >&2
+    exit 1
+fi
 python3 "$R/build/wine-i386/prepare.py" "$R/wine" "$SOURCE"
 
 # ---------------------------------------------------------------- configure
