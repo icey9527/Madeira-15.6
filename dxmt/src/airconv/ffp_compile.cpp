@@ -139,30 +139,56 @@ compile_ffp_vs(
   (void)clip_count_arg_idx;
   // The full legacy varying set, matching the bytecode-PS stub tail
   // (COLOR0..1, TEXCOORD0..7, FOG0) so any pixel shader links.
-  std::array<uint32_t, 2> oD_arg_idx{};
-  std::array<uint32_t, 8> oT_arg_idx{};
-  for (int i = 0; i < 2; ++i) {
-    oD_arg_idx[i] = sig.DefineOutput(
+  // diag_varying_mode (auto-bisect, FFP+FFP pairs only): 1 declares
+  // TEXCOORD0..7 before COLOR0..1 (mtld3d's texcoord-before-color
+  // Metal shader-compiler crash workaround); 2 additionally drops
+  // COLOR1 / TEXCOORD1..7 / FOG0, leaving COLOR0 + TEXCOORD0. The PS
+  // side mirrors the same mode; dropped outputs keep ~0u indices and
+  // their writes below are guarded on that.
+  const bool diag_tex_first = key->diag_varying_mode >= 1;
+  const bool diag_minimal = key->diag_varying_mode >= 2;
+  std::array<uint32_t, 2> oD_arg_idx{~0u, ~0u};
+  std::array<uint32_t, 8> oT_arg_idx;
+  oT_arg_idx.fill(~0u);
+  uint32_t oFog_arg_idx = ~0u;
+  auto define_color_outputs = [&]() {
+    for (int i = 0; i < 2; ++i) {
+      if (diag_minimal && i > 0)
+        continue;
+      oD_arg_idx[i] = sig.DefineOutput(
+          air::OutputVertex{
+              .user = "COLOR" + std::to_string(i),
+              .type = air::msl_float4,
+          }
+      );
+    }
+  };
+  auto define_texcoord_outputs = [&]() {
+    for (int i = 0; i < 8; ++i) {
+      if (diag_minimal && i > 0)
+        continue;
+      oT_arg_idx[i] = sig.DefineOutput(
+          air::OutputVertex{
+              .user = "TEXCOORD" + std::to_string(i),
+              .type = air::msl_float4,
+          }
+      );
+    }
+  };
+  if (diag_tex_first) {
+    define_texcoord_outputs();
+    define_color_outputs();
+  } else {
+    define_color_outputs();
+    define_texcoord_outputs();
+  }
+  if (!diag_minimal)
+    oFog_arg_idx = sig.DefineOutput(
         air::OutputVertex{
-            .user = "COLOR" + std::to_string(i),
+            .user = "FOG0",
             .type = air::msl_float4,
         }
     );
-  }
-  for (int i = 0; i < 8; ++i) {
-    oT_arg_idx[i] = sig.DefineOutput(
-        air::OutputVertex{
-            .user = "TEXCOORD" + std::to_string(i),
-            .type = air::msl_float4,
-        }
-    );
-  }
-  uint32_t oFog_arg_idx = sig.DefineOutput(
-      air::OutputVertex{
-          .user = "FOG0",
-          .type = air::msl_float4,
-      }
-  );
   // Note: Do NOT unconditionally emit BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
   // TANGENT0/BINORMAL0/DEPTH0 on POSITIONT FFP VS. Neither compile_ffp_ps nor
   // compile_dxso PS (after dropping unwritten stubs) claims them, and Metal
@@ -727,7 +753,8 @@ compile_ffp_vs(
       specular = saturate4v(acc_specular);
   }
   retval = builder.CreateInsertValue(retval, diffuse, {oD_arg_idx[0]});
-  retval = builder.CreateInsertValue(retval, specular, {oD_arg_idx[1]});
+  if (oD_arg_idx[1] != ~0u)
+    retval = builder.CreateInsertValue(retval, specular, {oD_arg_idx[1]});
   // Fog mode 4: the fog factor is the vertex specular alpha, emitted on the
   // smooth oFog varying (written below) so it interpolates independently of the
   // flat-shaded specular color. The distance modes set fog_factor above.
@@ -835,7 +862,8 @@ compile_ffp_vs(
     }
     if (!v)
       v = splat4(context, 0.f, 0.f, 0.f, 1.f);
-    retval = builder.CreateInsertValue(retval, v, {oT_arg_idx[i]});
+    if (oT_arg_idx[i] != ~0u)
+      retval = builder.CreateInsertValue(retval, v, {oT_arg_idx[i]});
   }
   // FOG0 carries the vertex-fog value in x and the table (pixel) fog coordinate
   // in y. A pre-transformed draw with a fog decl attribute forwards that raw
@@ -857,7 +885,8 @@ compile_ffp_vs(
     Value *fog_coord = builder.CreateExtractElement(clip_pos, builder.getInt32(2));
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
-  retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
+  if (oFog_arg_idx != ~0u)
+    retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
   (void)blendweight_element;
   (void)blendindices_element;
   (void)normal_element;
@@ -949,45 +978,72 @@ compile_ffp_ps(
           .interpolation = air::Interpolation::center_no_perspective,
       }
   );
-  uint32_t color0_arg_idx = 0;
-  uint32_t color1_arg_idx = 0;
-  for (int i = 0; i < 2; ++i) {
-    uint32_t idx = sig.DefineInput(
-        air::InputFragmentStageIn{
-            .user = "COLOR" + std::to_string(i),
-            .type = air::msl_float4,
-            // D3DSHADE_FLAT holds the colors at the first vertex's
-            // value; Metal's flat interpolation uses the same
-            // provoking vertex.
-            .interpolation = key->flat_shading != 0 ? air::Interpolation::flat : air::Interpolation::center_perspective,
-            .pull_mode = false,
-        }
-    );
-    if (i == 0)
-      color0_arg_idx = idx;
-    else
-      color1_arg_idx = idx;
+  // diag_varying_mode mirrors the VS side exactly (auto-bisect,
+  // FFP+FFP pairs only): 1 claims TEXCOORD0..7 before COLOR0..1;
+  // 2 claims only TEXCOORD0 + COLOR0. Dropped claims keep ~0u indices;
+  // every use below substitutes a constant / TEXCOORD0 / no-fog.
+  const bool diag_tex_first = key->diag_varying_mode >= 1;
+  const bool diag_minimal = key->diag_varying_mode >= 2;
+  if (diag_minimal)
+    ps_fog_mode = -1; // FOG0 unclaimed: no fog blend can read it
+  uint32_t color0_arg_idx = ~0u;
+  uint32_t color1_arg_idx = ~0u;
+  uint32_t texcoord_arg_idx[8];
+  for (int i = 0; i < 8; ++i)
+    texcoord_arg_idx[i] = ~0u;
+  auto define_color_inputs = [&]() {
+    for (int i = 0; i < 2; ++i) {
+      if (diag_minimal && i > 0)
+        continue;
+      uint32_t idx = sig.DefineInput(
+          air::InputFragmentStageIn{
+              .user = "COLOR" + std::to_string(i),
+              .type = air::msl_float4,
+              // D3DSHADE_FLAT holds the colors at the first vertex's
+              // value; Metal's flat interpolation uses the same
+              // provoking vertex.
+              .interpolation = key->flat_shading != 0 ? air::Interpolation::flat : air::Interpolation::center_perspective,
+              .pull_mode = false,
+          }
+      );
+      if (i == 0)
+        color0_arg_idx = idx;
+      else
+        color1_arg_idx = idx;
+    }
+  };
+  auto define_texcoord_inputs = [&]() {
+    for (int i = 0; i < 8; ++i) {
+      if (diag_minimal && i > 0)
+        continue;
+      texcoord_arg_idx[i] = sig.DefineInput(
+          air::InputFragmentStageIn{
+              .user = "TEXCOORD" + std::to_string(i),
+              .type = air::msl_float4,
+              .interpolation = air::Interpolation::center_perspective,
+              .pull_mode = false,
+          }
+      );
+    }
+  };
+  if (diag_tex_first) {
+    define_texcoord_inputs();
+    define_color_inputs();
+  } else {
+    define_color_inputs();
+    define_texcoord_inputs();
   }
-  uint32_t texcoord_arg_idx[8] = {};
-  for (int i = 0; i < 8; ++i) {
-    texcoord_arg_idx[i] = sig.DefineInput(
+  uint32_t texcoord0_arg_idx = texcoord_arg_idx[0];
+  uint32_t fog0_arg_idx = ~0u;
+  if (!diag_minimal)
+    fog0_arg_idx = sig.DefineInput(
         air::InputFragmentStageIn{
-            .user = "TEXCOORD" + std::to_string(i),
+            .user = "FOG0",
             .type = air::msl_float4,
             .interpolation = air::Interpolation::center_perspective,
             .pull_mode = false,
         }
     );
-  }
-  uint32_t texcoord0_arg_idx = texcoord_arg_idx[0];
-  uint32_t fog0_arg_idx = sig.DefineInput(
-      air::InputFragmentStageIn{
-          .user = "FOG0",
-          .type = air::msl_float4,
-          .interpolation = air::Interpolation::center_perspective,
-          .pull_mode = false,
-      }
-  );
   // Point sprites: [[point_coord]] replaces the texcoord sample
   // coordinate; the same unconditional substitution the bytecode PS
   // variant applies (D3D9 replaces all texcoord reads uniformly).
@@ -1132,7 +1188,8 @@ compile_ffp_ps(
     // D3DTOP_DISABLE (color op 1).
     auto *float4Ty2 = FixedVectorType::get(Type::getFloatTy(context), 4);
     Value *diffuse_in = fn->getArg(color0_arg_idx);
-    Value *specular_in = fn->getArg(color1_arg_idx);
+    Value *specular_in =
+        color1_arg_idx != ~0u ? fn->getArg(color1_arg_idx) : Constant::getNullValue(float4Ty2);
     Value *current = diffuse_in;
     Value *temp_reg = Constant::getNullValue(float4Ty2);
     auto *cPtr = fn->getArg(ps_consts_arg_idx);
@@ -1184,7 +1241,7 @@ compile_ffp_ps(
         if (point_coord_arg_idx != ~0u && !coord3) {
           coord = fn->getArg(point_coord_arg_idx);
         } else {
-          Value *coord4 = fn->getArg(texcoord_arg_idx[i]);
+          Value *coord4 = fn->getArg(texcoord_arg_idx[i] != ~0u ? texcoord_arg_idx[i] : texcoord0_arg_idx);
           if ((w0 & (1u << 18)) && !coord3) {
             // D3DTTFF_PROJECTED: the vertex stage copied the divisor
             // into w; projective sampling divides here. Cube and
@@ -1497,7 +1554,7 @@ compile_ffp_ps(
 
   auto *fTy = Type::getFloatTy(context);
   auto *u32Ty = Type::getInt32Ty(context);
-  if (key->lighting_key & 4u) {
+  if ((key->lighting_key & 4u) && color1_arg_idx != ~0u) {
     // D3DRS_SPECULARENABLE adds the interpolated specular after the
     // combiner chain and before fog (the fixed-function output stage).
     auto *f4 = FixedVectorType::get(fTy, 4);
