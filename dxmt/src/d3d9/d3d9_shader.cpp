@@ -10,6 +10,7 @@
 #include "util_futex.hpp"
 #include <version.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -232,7 +233,12 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 16;
+static constexpr uint32_t kD9ShaderCacheEpoch = 17;
+
+uint32_t
+d9_shader_cache_epoch() {
+  return kD9ShaderCacheEpoch;
+}
 
 static bool
 hash_dxso_args(Sha1HashState &h, const DXSO_SHADER_COMPILATION_ARGUMENT_DATA *args) {
@@ -554,10 +560,24 @@ compile_ffp_to_function(
     cacheable = hash_dxso_args(hv, reinterpret_cast<DXSO_SHADER_COMPILATION_ARGUMENT_DATA *>(args));
     cache_key.second = hv.final();
   }
-  if (cacheable) {
-    function = d9_cache_lookup(device, cache_key);
-    if (function)
-      return function;
+  {
+    // Rate-limited hit/miss accounting: first of each plus every 256th,
+    // so a device log proves whether the disk cache served the FFP pair
+    // (stale-metallib suspect) without a line per variant.
+    static std::atomic<uint32_t> s_ffp_hits{0};
+    static std::atomic<uint32_t> s_ffp_misses{0};
+    if (cacheable) {
+      function = d9_cache_lookup(device, cache_key);
+      if (function) {
+        uint32_t n = s_ffp_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || (n % 256) == 0)
+          Logger::warn(std::string("[d9-cache] ffp hit kind=") + kind + " count=" + std::to_string(n));
+        return function;
+      }
+      uint32_t n = s_ffp_misses.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || (n % 256) == 0)
+        Logger::warn(std::string("[d9-cache] ffp miss kind=") + kind + " count=" + std::to_string(n));
+    }
   }
   dxso_bitcode_t bc = nullptr;
   try {
