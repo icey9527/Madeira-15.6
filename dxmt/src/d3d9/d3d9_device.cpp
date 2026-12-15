@@ -1,3 +1,4 @@
+#include <string>
 #include <cstdint>
 #include "d3d9_device.hpp"
 /* Madeira native D3D9 draw trace. Native iOS is the only target whose build
