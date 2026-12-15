@@ -784,6 +784,15 @@ struct DXSO_SHADER_FFP_KEY_DATA {
      enable keys the generated combiner; the mask word itself rides the tail,
      so an animated mask shares one variant. Inert on the vertex kind. */
   uint32_t emit_sample_mask;
+  /* Diagnostic varying layout for the PSO link-failure auto-bisect
+     (FFP+FFP pairs only; mixed bytecode pairs keep mode 0 so the full
+     legacy set still links). 0 = COLOR0..1, TEXCOORD0..7, FOG0 (the
+     historical order); 1 = TEXCOORD0..7 before COLOR0..1, FOG0
+     (mtld3d orders texcoord before color as a Metal shader-compiler
+     crash workaround); 2 = mode 1 reduced to COLOR0 + TEXCOORD0 only.
+     Append-only tail field; the host disk-cache digest hashes the
+     whole key payload, so each mode keys its own metallib. */
+  uint32_t diag_varying_mode;
 };
 
 /* The TexBem / TexBemL / Bem per-stage D3DTSS_BUMPENV* constants (2x2
