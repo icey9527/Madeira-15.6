@@ -702,7 +702,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/arm64ec-windows/ntdll.dll
-          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh') }}
+          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build the arm64ec PE ntdll (arm64x_check_call floor guard)
         if: steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
@@ -726,7 +726,7 @@ jobs:
           path: |
             build/wine-wow64/output
             app/Madeira/aarch64-windows/ntdll.dll
-          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
+          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
         if: steps.wow64-loader-cache.outputs.cache-hit != 'true'
@@ -1009,7 +1009,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          key: wine-i386-v2-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Prepare Wine submodule & host tools (for 32-bit build)
         if: steps.wow64-cache.outputs.cache-hit != 'true'

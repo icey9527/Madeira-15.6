@@ -887,9 +887,18 @@ MTLD3D9SwapChain::Present(
   // them through its front-buffer blit, DXVK through its present region).
   const uint32_t bb_w = m_params.BackBufferWidth;
   const uint32_t bb_h = m_params.BackBufferHeight;
+  if (m_presentationCount == 0) {
+    Logger::warn(str::format(
+        "d9 swap params: count=", m_backBuffers.size(),
+        " swapEffect=", (uint32_t)m_params.SwapEffect,
+        " msaaType=", (uint32_t)m_params.MultiSampleType,
+        " size=", bb_w, "x", bb_h
+    ));
+  }
   bool canvas_seed = false;
-  if (m_params.SwapEffect == D3DSWAPEFFECT_COPY && (pSourceRect || pDestRect) && m_frontCanvas == nullptr &&
-      m_resolveTarget == nullptr) {
+  if (m_params.SwapEffect == D3DSWAPEFFECT_COPY &&
+      (pSourceRect || pDestRect || m_backBuffers.size() == 1) &&
+      m_frontCanvas == nullptr && m_resolveTarget == nullptr) {
     WMTTextureInfo cinfo = {};
     D3DSURFACE_DESC cdesc;
     backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);
@@ -901,7 +910,7 @@ MTLD3D9SwapChain::Present(
   if (m_backBuffers.size() == 1 && m_params.SwapEffect != D3DSWAPEFFECT_COPY && m_frontCanvas == nullptr &&
       m_frontSnapshot == nullptr) {
     const char *snap_env = std::getenv("MADEIRA_D3D9_FRONT_SNAPSHOT");
-    if (m_frontSnapshotArmed || (snap_env && snap_env[0] == '1')) {
+    if (!snap_env || snap_env[0] != '0') {
       WMTTextureInfo cinfo = {};
       D3DSURFACE_DESC cdesc;
       backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);

@@ -873,9 +873,8 @@ compile_dxso(
               .type = air::msl_float4,
           }
       );
-      if (oPts_used)
+      if (oPts_used && vs_inject_point_size)
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
-    } else if (sm3_vs_outputs) {
       // SM3 VS: walk dcls, emit one OutputVertex per `dcl_<usage> o#`.
       // Position routes to the oPos slot (already defined above);
       // PointSize routes to the AIR [[point_size]] output via
@@ -908,8 +907,26 @@ compile_dxso(
         case DxsoUsage::Fog:
           base = "FOG";
           break;
+        case DxsoUsage::BlendWeight:
+          base = "BLENDWEIGHT";
+          break;
+        case DxsoUsage::BlendIndices:
+          base = "BLENDINDICES";
+          break;
+        case DxsoUsage::Normal:
+          base = "NORMAL";
+          break;
+        case DxsoUsage::Tangent:
+          base = "TANGENT";
+          break;
+        case DxsoUsage::Binormal:
+          base = "BINORMAL";
+          break;
+        case DxsoUsage::Depth:
+          base = "DEPTH";
+          break;
         default:
-          break; // Depth / etc; TODO
+          break;
         }
         if (!base)
           continue;
@@ -959,7 +976,7 @@ compile_dxso(
                 .type = air::msl_float4,
             }
         );
-      if (oPts_used)
+      if (oPts_used && vs_inject_point_size)
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
     }
   } else {
@@ -1117,7 +1134,7 @@ compile_dxso(
   // Bytecode-only oPts (a non-injecting point/other draw) keeps the 1.0
   // default seed.
   Value *oPts_slot = nullptr;
-  if (is_vertex && oPts_arg_idx >= 0) {
+  if (is_vertex && (oPts_arg_idx >= 0 || oPts_used)) {
     oPts_slot = builder.CreateAlloca(float4Ty, nullptr, "oPts");
     Value *seed_splat;
     if (vs_inject_point_size && point_size_arg_idx != ~0u) {

@@ -10,6 +10,11 @@ export CC="$(xcrun --sdk macosx -f clang) -target $MAC_TARGET -isysroot $SDKROOT
 export CXX="$(xcrun --sdk macosx -f clang++) -target $MAC_TARGET -isysroot $SDKROOT"
 B="$R/build/wine-wow64/output"
 SOURCE="$R/build/wine-wow64/source"
+python3 "$R/tools/ci/patch-wine-ntdll.py"
+if ! grep -q "futex-ios" "$R/wine/dlls/ntdll/sync.c"; then
+    echo "wine-wow64/build.sh: sync.c missing futex-ios patch" >&2
+    exit 1
+fi
 python3 "$R/build/wine-wow64/prepare.py" "$R/wine" "$SOURCE"
 mkdir -p "$B"
 if [ ! -f "$B/config.status" ]; then

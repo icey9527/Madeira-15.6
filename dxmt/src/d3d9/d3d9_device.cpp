@@ -380,14 +380,16 @@ class D3D9PsoCompileTask final : public D3D9AsyncTask {
 public:
   D3D9PsoCompileTask(
       WMT::Device device, Com<MTLD3D9VertexShader, false> vs, Com<MTLD3D9PixelShader, false> ps,
-      const WMTRenderPipelineInfo &info, D3D9CompiledFunction *vs_fn, D3D9CompiledFunction *ps_fn
+      const WMTRenderPipelineInfo &info, D3D9CompiledFunction *vs_fn, D3D9CompiledFunction *ps_fn,
+      std::string ffp_diag = {}
   ) :
       m_device(device),
       m_vs(std::move(vs)),
       m_ps(std::move(ps)),
       m_info(info),
       m_vs_fn(vs_fn),
-      m_ps_fn(ps_fn) {}
+      m_ps_fn(ps_fn),
+      m_ffpDiag(std::move(ffp_diag)) {}
 
   // Worker entry. Runs on a pool thread; the scheduler re-enters this whole
   // body after a park, so it is idempotent and checks its dependencies
@@ -438,7 +440,8 @@ public:
               " ds=", (uint32_t)m_info.depth_pixel_format,
               "/", (uint32_t)m_info.stencil_pixel_format,
               " samples=", (uint32_t)m_info.raster_sample_count,
-              " topo=", (uint32_t)m_info.input_primitive_topology
+              " topo=", (uint32_t)m_info.input_primitive_topology,
+              m_ffpDiag
           )
       );
     }
@@ -521,6 +524,7 @@ private:
   // m_vs / m_ps keep the owning module alive, so the pointers never dangle.
   D3D9CompiledFunction *m_vs_fn;
   D3D9CompiledFunction *m_ps_fn;
+  std::string m_ffpDiag;
   mutable std::atomic<bool> m_ready{false};
 };
 
@@ -5170,6 +5174,18 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
   chain->armFrontSnapshot();
   Rc<dxmt::Texture> front_snapshot = chain->frontSnapshot();
   Rc<dxmt::Texture> front_canvas = chain->frontCanvas();
+  static std::atomic<uint32_t> s_readback_log_n{0};
+  if (uint32_t n = s_readback_log_n.fetch_add(1, std::memory_order_relaxed); n < 8) {
+    const char *src_kind = front_snapshot != nullptr ? "snapshot"
+                           : msaa_resolve != nullptr ? "msaa_resolve"
+                           : front_canvas != nullptr ? "canvas"
+                                                     : "backbuffer";
+    Logger::warn(str::format(
+        "d9 front-readback #", n, " swapEffect=", (uint32_t)chain->presentParams().SwapEffect,
+        " bbCount=", chain->presentParams().BackBufferCount,
+        " msaa=", (uint32_t)sd.MultiSampleType, " src=", src_kind
+    ));
+  }
   // Same drain + ring-readback + wait shape as readbackSurfaceMirror:
   // when reading the last presented snapshot or COPY front canvas, avoid
   // flushing in-progress backbuffer draws that haven't been presented yet.
@@ -10254,8 +10270,33 @@ MTLD3D9Device::ResolveClusterState(
     resolve_cache.last_pso_key = pso_key;
     resolve_cache.last_pso_task = task;
   } else {
+    std::string ffp_diag;
+    if (ffp_vs || ffp_ps) {
+      std::string st_hex;
+      for (int s = 0; s < 8; ++s) {
+        if (ffp_stages[s].color_op == D3DTOP_DISABLE && s > 0 && !ffp_stages[s].enabled)
+          continue;
+        st_hex += str::format(
+            " s", s, "=", std::hex, ffp_stages[s].color_op, ":", ffp_stages[s].alpha_op, ":",
+            ffp_stages[s].tex_coord_index, ":", (int)ffp_stages[s].enabled, std::dec
+        );
+      }
+      ffp_diag = str::format(
+          " | ffp(vs=", ffp_vs ? 1 : 0, " ps=", ffp_ps ? 1 : 0,
+          " sampKind=0x", std::hex, ffp_sampler_kind_key,
+          " light=0x", ffp_lighting_key, std::dec,
+          " tex0=", (uint32_t)ffp_texcoord_mask,
+          " flat=", rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT ? 1 : 0,
+          " pSprite=", point_sprite ? 1 : 0,
+          " pSize=", ffp_point_size ? 1 : 0,
+          " alphaFunc=", alpha_test ? alpha_func : 8,
+          " fog=", fog_mode,
+          st_hex, ")"
+      );
+    }
     auto fresh = std::make_unique<D3D9PsoCompileTask>(
-        m_metalDevice, Com<MTLD3D9VertexShader, false>{vs}, Com<MTLD3D9PixelShader, false>{ps}, pso_info, vs_fn, ps_fn
+        m_metalDevice, Com<MTLD3D9VertexShader, false>{vs}, Com<MTLD3D9PixelShader, false>{ps}, pso_info, vs_fn, ps_fn,
+        std::move(ffp_diag)
     );
     task = fresh.get();
     // A true miss inserts; a verified 64-bit collision (the slot already
