@@ -12,6 +12,11 @@
 set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# Apply the wine ntdll patches here, unconditionally: the wine CI job runs on
+# its own runner and may skip build-all.sh's patch stage on a cache hit, so
+# this script cannot rely on the patches already being in the checkout.
+python3 "$R/tools/ci/patch-wine-ntdll.py"
+
 # MADEIRA: this DLL comes from a source that tools/ci/build-all.sh PATCHES, so a
 # missing patch is not a build error -- it just produces the stock ntdll, which
 # then ships and silently reverts the fix it was meant to carry.  That happened:
