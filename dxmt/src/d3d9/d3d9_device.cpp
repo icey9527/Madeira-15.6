@@ -385,7 +385,7 @@ public:
   D3D9PsoCompileTask(
       WMT::Device device, Com<MTLD3D9VertexShader, false> vs, Com<MTLD3D9PixelShader, false> ps,
       const WMTRenderPipelineInfo &info, D3D9CompiledFunction *vs_fn, D3D9CompiledFunction *ps_fn,
-      std::string ffp_diag = {}
+      std::string ffp_diag = {}, D9FfpBisectSnapshot bisect = {}
   ) :
       m_device(device),
       m_vs(std::move(vs)),
@@ -393,7 +393,8 @@ public:
       m_info(info),
       m_vs_fn(vs_fn),
       m_ps_fn(ps_fn),
-      m_ffpDiag(std::move(ffp_diag)) {}
+      m_ffpDiag(std::move(ffp_diag)),
+      m_bisect(std::move(bisect)) {}
 
   // Worker entry. Runs on a pool thread; the scheduler re-enters this whole
   // body after a park, so it is idempotent and checks its dependencies
@@ -461,8 +462,59 @@ public:
               m_ffpDiag
           )
       );
+      runFfpBisect(vs_function, ps_function);
     }
     return this; // signals "task complete" to the scheduler
+  }
+
+  // Auto-bisect a failed FFP pipeline link (AGX materializeAll class):
+  // retry with cumulatively reduced inputs so one device log names the
+  // culprit axis, and keep drawing with the first reduced pair that
+  // links instead of dropping every draw with this key. Step 0 is
+  // descriptor-only (blend off, full write mask, alpha-to-coverage
+  // off); steps 1-3 recompile the FFP side(s) reduced (epilogue, then
+  // texture stages, then lighting/texcoords) under the same reduced
+  // descriptor. A mixed draw reuses its bytecode function untouched.
+  // m_info stays the original key inputs; only a local copy mutates.
+  void
+  runFfpBisect(WMT::Function vs_function, WMT::Function ps_function) {
+    if (!m_bisect.present)
+      return;
+    for (int step = 0; step <= 3; ++step) {
+      WMTRenderPipelineInfo info = m_info;
+      for (auto &color : info.colors) {
+        color.blending_enabled = false;
+        color.write_mask = 15; // WMTColorWriteMaskAll
+      }
+      info.alpha_to_coverage_enabled = false;
+      WMT::Reference<WMT::Function> reduced_vs;
+      WMT::Reference<WMT::Function> reduced_ps;
+      if (step >= 1 && !d9_ffp_bisect_compile(m_bisect, step, reduced_vs, reduced_ps)) {
+        Logger::err(str::format("[ffp-bisect] step=", step, " result=fail (reduced compile failed)", m_ffpDiag));
+        continue;
+      }
+      info.vertex_function = reduced_vs ? reduced_vs.handle : vs_function.handle;
+      info.fragment_function = reduced_ps ? reduced_ps.handle : ps_function.handle;
+      WMT::Reference<WMT::Error> err;
+      auto state = m_device.newRenderPipelineState(info, err);
+      if (!state) {
+        Logger::err(str::format(
+            "[ffp-bisect] step=", step, " result=fail: ",
+            err ? err.description().getUTF8String() : "(no NSError)", m_ffpDiag
+        ));
+        continue;
+      }
+      Logger::err(str::format("[ffp-bisect] step=", step, " result=ok", m_ffpDiag));
+      Logger::err(str::format(
+          "[ffp-bisect] FALLBACK step=", step,
+          " active: drawing with reduced FFP state (degraded rendering) for this PSO key", m_ffpDiag
+      ));
+      m_bisectVs = std::move(reduced_vs);
+      m_bisectPs = std::move(reduced_ps);
+      m_state = std::move(state);
+      return;
+    }
+    Logger::err(str::format("[ffp-bisect] all steps failed; draw dropped for this PSO key", m_ffpDiag));
   }
 
   // task_trait hooks. atomic_bool.notify_all wakes Wait() callers.
@@ -542,6 +594,12 @@ private:
   D3D9CompiledFunction *m_vs_fn;
   D3D9CompiledFunction *m_ps_fn;
   std::string m_ffpDiag;
+  // FFP compile inputs for the link-failure auto-bisect, plus the
+  // reduced functions a successful fallback step linked against (kept
+  // alive for this task's whole life; the PSO references them).
+  D9FfpBisectSnapshot m_bisect;
+  WMT::Reference<WMT::Function> m_bisectVs;
+  WMT::Reference<WMT::Function> m_bisectPs;
   mutable std::atomic<bool> m_ready{false};
 };
 
@@ -10474,9 +10532,54 @@ MTLD3D9Device::ResolveClusterState(
           st_hex, ")"
       );
     }
+    // Capture every FFP compile input for the link-failure auto-bisect
+    // (D9FfpBisectSnapshot). Mirrors the ffpVertexFunction /
+    // ffpPixelFunction arguments above one-for-one; layout elements are
+    // deep-copied out of the per-resolve scratch.
+    D9FfpBisectSnapshot bisect;
+    if (ffp_vs || ffp_ps) {
+      bisect.present = true;
+      bisect.ffp_vs = ffp_vs;
+      bisect.ffp_ps = ffp_ps;
+      bisect.device = this;
+      bisect.layout_slot_mask = layout.slot_mask;
+      bisect.layout_index_buffer_format = static_cast<uint32_t>(layout.index_buffer_format);
+      bisect.layout_position_transformed = layout.position_transformed;
+      bisect.layout_vs_float_const_count = layout.vs_float_const_count;
+      bisect.elements.reserve(layout.num_elements);
+      for (uint32_t i = 0; i < layout.num_elements; ++i) {
+        const auto &e = layout.elements[i];
+        bisect.elements.push_back({e.reg, e.slot, e.aligned_byte_offset, e.format, e.step_function, e.step_rate});
+      }
+      bisect.has_diffuse = ffp_has_diffuse;
+      bisect.has_texcoord0 = ffp_has_texcoord0;
+      bisect.has_specular = ffp_has_specular;
+      bisect.decl_has_diffuse = ffp_decl_has_diffuse;
+      bisect.fog_vertex_mode = ffp_vs_fog_mode;
+      bisect.range_fog = ffp_vs_range_fog;
+      bisect.point_size = ffp_point_size;
+      bisect.point_scale = ffp_point_scale;
+      bisect.point_size_per_vertex = ffp_point_size_per_vertex;
+      bisect.lighting_key = ffp_lighting_key;
+      bisect.texcoord_mask = ffp_texcoord_mask;
+      bisect.texcoord_transform_key = ffp_tt_key;
+      bisect.vertex_blend = ffp_vertex_blend;
+      bisect.texgen_key = ffp_texgen_key;
+      bisect.texcoord_index_key = ffp_texcoord_index_key;
+      std::memcpy(bisect.stages, ffp_stages, sizeof(bisect.stages));
+      bisect.specular_enable = rs[D3DRS_SPECULARENABLE] != FALSE;
+      bisect.point_sprite = point_sprite;
+      bisect.fog_mode = fog_mode;
+      bisect.fog_coord_w = fog_coord_w;
+      bisect.alpha_func = alpha_test ? static_cast<uint32_t>(alpha_func) : 8u;
+      bisect.sampler_kind_key = ffp_sampler_kind_key;
+      bisect.flat_shading = rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT;
+      bisect.emit_sample_mask = emit_sample_mask;
+      bisect.unorm_snap_mask = unorm_snap_mask;
+    }
     auto fresh = std::make_unique<D3D9PsoCompileTask>(
         m_metalDevice, Com<MTLD3D9VertexShader, false>{vs}, Com<MTLD3D9PixelShader, false>{ps}, pso_info, vs_fn, ps_fn,
-        std::move(ffp_diag)
+        std::move(ffp_diag), std::move(bisect)
     );
     task = fresh.get();
     // A true miss inserts; a verified 64-bit collision (the slot already
