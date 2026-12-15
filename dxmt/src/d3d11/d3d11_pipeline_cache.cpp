@@ -6,11 +6,65 @@
 #include "dxmt_shader_cache.hpp"
 #include "dxmt_tasks.hpp"
 #include "log/log.hpp"
+#include "config/config.hpp"   /* ml1222: d3d11.keepShaderIR */
 #include "sha1/sha1_util.hpp"
 #include "../d3d10/d3d10_shader.hpp"
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+#include <cstring>
+
+/* madeira-bcd: short constant buffers -- read dcl_constantbuffer cbN[size]
+ * from the SHDR/SHEX chunk. SM4/5 only (2D cb operand, immediate indices). */
+static void
+madeira_parse_cb_sizes(const void *pBytecode, uint32_t BytecodeLength, uint16_t out[14]) {
+  for (unsigned i = 0; i < 14; i++)
+    out[i] = 0;
+  const uint8_t *b = (const uint8_t *)pBytecode;
+  if (!b || BytecodeLength < 32 || memcmp(b, "DXBC", 4))
+    return;
+  uint32_t count;
+  memcpy(&count, b + 28, 4);
+  if (count > 64 || 32 + 4ull * count > BytecodeLength)
+    return;
+  for (uint32_t c = 0; c < count; c++) {
+    uint32_t off;
+    memcpy(&off, b + 32 + 4 * c, 4);
+    if (off + 8ull > BytecodeLength)
+      continue;
+    if (memcmp(b + off, "SHDR", 4) && memcmp(b + off, "SHEX", 4))
+      continue;
+    uint32_t size;
+    memcpy(&size, b + off + 4, 4);
+    if (off + 8ull + size > BytecodeLength || size < 8)
+      return;
+    const uint32_t *t = (const uint32_t *)(b + off + 8);
+    uint32_t n = size / 4, len = t[1] < n ? t[1] : n;
+    for (uint32_t i = 2; i < len;) {
+      uint32_t tok = t[i], op = tok & 0x7ff;
+      uint32_t ilen = op == 0x35 /* customdata */ ? (i + 1 < len ? t[i + 1] : 0) : (tok >> 24) & 0x7f;
+      if (!ilen || i + ilen > len)
+        return;
+      if (op == 0x59 /* dcl_constantbuffer */ && ilen >= 4) {
+        uint32_t opnd = t[i + 1], k = i + 2;
+        if (opnd & 0x80000000u)
+          k++; /* extended operand */
+        uint32_t dim = (opnd >> 20) & 3, r0 = (opnd >> 22) & 7, r1 = (opnd >> 25) & 7;
+        if (dim == 2 && r0 == 0 && r1 == 0 && k + 1 < i + ilen) {
+          uint32_t slot = t[k], vec4 = t[k + 1];
+          if (slot < 14)
+            out[slot] = vec4 > 4096 ? 4096 : (uint16_t)vec4;
+        }
+      }
+      i += ilen;
+    }
+    return;
+  }
+}
+#endif
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
 #include <shared_mutex>
+#include <atomic>
+#include <vector>
 
 namespace dxmt {
 
@@ -73,11 +127,29 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     Sha1Digest sha1_;
     MTL_SHADER_REFLECTION reflection_;
     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+    uint16_t cb_vec4_[14] = {}; /* madeira-bcd: short constant buffers */
+#endif
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+    /* ml1222: the shader object SM50Initialize returns (SM50ShaderInternal)
+     * lives in the host heap and, like this object, for the device's
+     * lifetime: shaders_ never evicts. airconv no longer keeps its parsed
+     * program (see with_parsed_program), but the object still holds the
+     * resource maps, the argument buffer layout, the signatures and a copy of
+     * the bytecode. Ori and the Will of the Wisps creates thousands of shaders
+     * on its title screen and draws a few hundred. Unless
+     * d3d11.keepShaderIR=1, the object is destroyed once the reflection and
+     * the argument info are taken, and only the bytecode (PE heap, a few KB)
+     * is kept; the first variant compile creates the object again under
+     * parse_mutex_ and keeps it. SM50Compile parses the program again for
+     * every compile, so that first compile parses the bytecode twice. */
+    std::vector<uint8_t> bytecode_;
+    dxmt::mutex parse_mutex_;
 
   public:
     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transfered,
-                     const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
+                     const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection,
+                     const void *pBytecode, uint32_t BytecodeLength, bool keep_ir)
         : cache(cache), shader(shader_transfered), sha1_(hash),
           reflection_(reflection) {
       if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
@@ -90,25 +162,51 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       } else {
         arguments_info_buffer = nullptr;
       }
+      if (!keep_ir) {
+        bytecode_.assign((const uint8_t *)pBytecode, (const uint8_t *)pBytecode + BytecodeLength);
+        SM50Destroy(shader);
+        shader = nullptr;
+      }
     }
 
     ~CachedSM50Shader() {
       if (shader) {
         SM50Destroy(shader);
-        if (arguments_info_buffer)
-          free(arguments_info_buffer);
         shader = nullptr;
       }
+      if (arguments_info_buffer)
+        free(arguments_info_buffer);
     };
 
     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
 
-    virtual sm50_shader_t handle() { return shader; };
+    /* Only the variant compile tasks call this (d3d11_shader.cpp). */
+    virtual sm50_shader_t handle() {
+      std::lock_guard<dxmt::mutex> lock(parse_mutex_);
+      if (!shader && !bytecode_.empty()) {
+        sm50_error_t err = nullptr;
+        MTL_SHADER_REFLECTION reflection;
+        if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &reflection, &err)) {
+          ERR("ml1222: failed to parse shader ", sha1_.string(), " again: ", SM50GetErrorMessageString(err));
+          SM50FreeError(err);
+          shader = nullptr;
+        } else {
+          cache->NoteShaderReparsed(bytecode_.size());
+          bytecode_.clear();
+          bytecode_.shrink_to_fit();
+        }
+      }
+      return shader;
+    };
     virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
     virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
       return arguments_info_buffer;
     };
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+    virtual const uint16_t *cb_declared_vec4() { return cb_vec4_; }
+    void set_cb_declared(const void *code, uint32_t len) { madeira_parse_cb_sizes(code, len, cb_vec4_); }
+#endif
     virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
       return arguments_info_buffer + reflection_.NumConstantBuffers;
     };
@@ -205,6 +303,25 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   std::shared_mutex mutex_shares;
 
+  /* ml1222: d3d11.keepShaderIR=1 keeps every shader object as SM50Initialize
+   * returns it (what airconv alone does) */
+  bool keep_shader_ir_ = Config::getInstance().getOption<int>("d3d11.keepShaderIR", 0) != 0;
+  std::atomic<uint64_t> ir_shaders_{0}, ir_bytecode_bytes_{0}, ir_reparsed_{0}, ir_reparsed_bytes_{0};
+
+  void NoteShaderCached(size_t bytecode_length) {
+    uint64_t n = ++ir_shaders_;
+    uint64_t kept = (ir_bytecode_bytes_ += keep_shader_ir_ ? 0 : bytecode_length);
+    if (n == 1 || (n & 1023) == 0)
+      WARN("[shader-ir] ml1222 ", n, " unique shaders cached, shader objects ",
+           keep_shader_ir_ ? "kept (d3d11.keepShaderIR=1)" : "dropped", "; bytecode kept ",
+           kept >> 10, " KB; recreated for a compile: ", ir_reparsed_.load(), " (",
+           ir_reparsed_bytes_.load() >> 10, " KB of bytecode)");
+  }
+  void NoteShaderReparsed(size_t bytecode_length) {
+    ++ir_reparsed_;
+    ir_reparsed_bytes_ += bytecode_length;
+  }
+
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
   dxmt::mutex mutex_;
 
@@ -235,7 +352,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       SM50FreeError(err);
       return nullptr;
     }
-    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
+    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection,
+                                                     pBytecode, BytecodeLength, keep_shader_ir_);
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+    shader->set_cb_declared(pBytecode, BytecodeLength);
+#endif
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
@@ -247,6 +368,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       shader->bytecode_length = BytecodeLength;
       memcpy(shader->bytecode, pBytecode, BytecodeLength);
 #endif
+      NoteShaderCached(BytecodeLength);
       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
     }
   }

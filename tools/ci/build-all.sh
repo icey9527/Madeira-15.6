@@ -149,7 +149,10 @@ stage_deps() {
     echo "VCRUNTIME_STATUS=COMPILE_ONLY_PLACEHOLDER"
   elif [ ! -f app/Madeira/x86_64-vcruntime/vcruntime140.dll ]; then
     tic
-    curl -fL --retry 3 -o /tmp/VC_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    VCRUNTIME_URL="https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
+    VCRUNTIME_SHA256="cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+    curl -fL --retry 3 -o /tmp/VC_redist.x64.exe "$VCRUNTIME_URL"
+    echo "$VCRUNTIME_SHA256  /tmp/VC_redist.x64.exe" | shasum -a 256 -c -
     rm -rf /tmp/vcredist && mkdir -p /tmp/vcredist
     7zz x /tmp/VC_redist.x64.exe -o/tmp/vcredist >/dev/null
     # 新版安装器解出的是 u28/u17 这类无扩展名容器，逐个再展开一层

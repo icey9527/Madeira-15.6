@@ -4,7 +4,8 @@ ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DEST="$ROOT/app/Madeira/x86_64-vcruntime"
 CACHE="$ROOT/toolchains/downloads"
 EXE="${VC_REDIST_X64:-$CACHE/vc_redist.x64.exe}"
-URL="https://aka.ms/vc14/vc_redist.x64.exe"
+URL="https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
+SHA256="cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
 DLLS=(
   concrt140.dll
   msvcp140.dll
@@ -33,6 +34,9 @@ mkdir -p "$DEST" "$CACHE"
 if [[ ! -f "$EXE" ]]; then
   echo "Downloading the official Microsoft Visual C++ x64 Redistributable..."
   curl -fL "$URL" -o "$EXE"
+fi
+if [[ -z "${VC_REDIST_X64:-}" ]]; then
+  echo "$SHA256  $EXE" | shasum -a 256 -c -
 fi
 
 TMP="$(mktemp -d)"

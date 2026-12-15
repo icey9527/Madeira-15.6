@@ -38,7 +38,7 @@
 # needs no network. It is checked against build/ffmpeg/src/SHA256SUMS before
 # anything is extracted; a mismatch aborts. No patches are applied. The
 # checksum is the one pinned when the tarball was downloaded from
-# https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz.
+# https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz.
 #
 # Re-runnable: configure runs again only when the source checksum or configure arguments change
 # (they are stamped into the build tree) or when --reconfigure is passed.
@@ -51,7 +51,7 @@ OBJ_DIR="$BUILD_DIR/obj"
 PREFIX="$REPO_ROOT/toolchains/ffmpeg-ios"
 APP_DIR="$REPO_ROOT/app/Madeira"
 
-FFMPEG_VERSION=7.1.5
+FFMPEG_VERSION=7.1.6
 TARBALL="$SRC_DIR/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 BUILD="$OBJ_DIR/build-$FFMPEG_VERSION"
 
