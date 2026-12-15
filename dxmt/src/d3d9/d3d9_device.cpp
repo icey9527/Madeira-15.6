@@ -35,6 +35,7 @@
 #include "d3d9_render_state_translate.hpp"
 #include "d3d9_sampler_translate.hpp"
 #include "d3d9_shader.hpp"
+#include <version.h>
 #include "d3d9_state_defaults.hpp"
 #include "d3d9_texture_upload.hpp"
 #include "d3d9_update_mip.hpp"
@@ -614,6 +615,7 @@ MTLD3D9Device::MTLD3D9Device(
     m_anisotropyLimit = static_cast<uint32_t>(std::stoi(filtering));
   Logger::warn(str::format("[d9-batching] ml1250 enabled=", m_batchScenes,
                           " max-ops=256 anisotropy-limit=", m_anisotropyLimit));
+  Logger::warn(str::format("[d9-cache] epoch=", d9_shader_cache_epoch(), " version=", DXMT_VERSION));
   // Match Windows D3D9 float behaviour on the app's creating thread before any
   // device work; D3DCREATE_FPU_PRESERVE opts out (wined3d / DXVK gate the same).
   if (!(behaviorFlags & D3DCREATE_FPU_PRESERVE))
