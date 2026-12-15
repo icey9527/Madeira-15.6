@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 #define IOS_AR_DEFAULT_MS 1000
 #define IOS_AR_MAX_MS     60000
@@ -29,11 +31,16 @@ static inline int ios_ar_probe( const void *addr, unsigned long long *out )
 {
     uintptr_t a = (uintptr_t)addr;
     if (a <= 0x10000 || a >= 0x8000000000ULL) return 0;
-    if (msync( (void *)(a & ~(IOS_AR_PAGE - 1)), IOS_AR_PAGE, MS_ASYNC )) return 0;
-    if (!(a & 7))      *out = *(volatile unsigned long long *)a;
-    else if (!(a & 3)) *out = *(volatile unsigned int *)a;
-    else if (!(a & 1)) *out = *(volatile unsigned short *)a;
-    else               *out = *(volatile unsigned char *)a;
+    /* Fault-safe copy: msync success does not prove the page is readable
+     * (PROT_NONE / concurrent unmap would SIGSEGV on direct deref). */
+    mach_vm_size_t size = !(a & 7) ? 8 : !(a & 3) ? 4 : !(a & 1) ? 2 : 1;
+    mach_vm_size_t copied = 0;
+    unsigned long long v = 0;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)a, size,
+                                (mach_vm_address_t)&v, &copied ) != KERN_SUCCESS
+        || copied != size)
+        return 0;
+    *out = v;
     return 1;
 }
 
