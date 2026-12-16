@@ -10540,6 +10540,12 @@ MTLD3D9Device::ResolveClusterState(
           " zWrite=", rs[D3DRS_ZWRITEENABLE],
           " zFunc=", rs[D3DRS_ZFUNC],
           " fill=", rs[D3DRS_FILLMODE],
+          " vb=", ffp_vertex_blend,
+          " texgen=0x", std::hex, ffp_texgen_key, std::dec,
+          " tt=", ffp_tt_key,
+          " tci=", ffp_texcoord_index_key,
+          " hasDiff=", ffp_has_diffuse ? 1 : 0,
+          " declDiff=", ffp_decl_has_diffuse ? 1 : 0,
           st_hex, ")"
       );
     }
