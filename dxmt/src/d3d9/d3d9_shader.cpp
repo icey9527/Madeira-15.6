@@ -233,7 +233,7 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 17;
+static constexpr uint32_t kD9ShaderCacheEpoch = 18;
 
 uint32_t
 d9_shader_cache_epoch() {
@@ -623,21 +623,23 @@ d9_ffp_bisect_compile(
 ) {
   if (!snap.present || !snap.device || step < 1 || step > 5)
     return false;
-  // Cumulative reductions, ordered by the mtld3d evidence first:
-  // step 1 texcoord-before-color varying reorder, step 2 minimal
-  // varying set (COLOR0+TEXCOORD0), step 3 lighting/texcoord routing
-  // off, step 4 alpha/epilogue off, step 5 texture stages off.
-  // Steps 1-2 reshape the varying interface, so they are FFP+FFP-pair
-  // only: a mixed bytecode side claims the full legacy set and must
-  // keep it (caller logs the skip). Layout and the diffuse contract
-  // survive every step.
+  // Single-axis reductions (not cumulative): each step changes exactly
+  // one axis from the original pair, so the first ok step names the
+  // culprit. Step 1 texcoord-before-color varying reorder, step 2
+  // minimal varying set (COLOR0+TEXCOORD0), step 3 lighting off only
+  // (texcoord routing/transform/texgen/point state survive, unlike the
+  // old cumulative step 3 which also killed texcoord routing and left
+  // a black screen), step 4 alpha/epilogue off, step 5 texture stages
+  // off. Steps 1-2 reshape the varying interface, so they are
+  // FFP+FFP-pair only: a mixed bytecode side claims the full legacy
+  // set and must keep it (caller logs the skip).
   const bool pair = snap.ffp_vs && snap.ffp_ps;
   if (step <= 2 && !pair)
     return false;
-  const uint32_t diag_mode = !pair ? 0u : (step >= 2 ? 2u : 1u);
-  const bool no_light = step >= 3;
-  const bool no_epilogue = step >= 4;
-  const bool no_tex = step >= 5;
+  const uint32_t diag_mode = !pair ? 0u : (step == 2 ? 2u : (step == 1 ? 1u : 0u));
+  const bool no_light = step == 3;
+  const bool no_epilogue = step == 4;
+  const bool no_tex = step == 5;
   if (snap.ffp_vs) {
     std::vector<DXSO_IA_INPUT_ELEMENT> elements;
     elements.reserve(snap.elements.size());
@@ -660,13 +662,11 @@ d9_ffp_bisect_compile(
     layout.vs_float_const_count = snap.layout_vs_float_const_count;
     out_vs = compile_ffp_to_function(
         snap.device, 0, &layout, snap.has_diffuse, snap.has_texcoord0, snap.has_specular, 0, nullptr,
-        no_light ? 0u : snap.lighting_key, no_light ? 0u : snap.texcoord_mask,
-        no_light ? 0u : snap.texcoord_transform_key, no_epilogue ? 0u : snap.fog_vertex_mode,
-        no_epilogue ? false : snap.range_fog, no_light ? false : snap.point_size,
-        false /*point_sprite: PS axis*/, no_light ? false : snap.point_scale,
-        no_light ? 0u : snap.vertex_blend, no_light ? 0u : snap.texgen_key,
-        no_light ? 0u : snap.texcoord_index_key, 0 /*sampler_kind_key: PS axis*/, false /*flat_shading: PS axis*/,
-        no_light ? false : snap.point_size_per_vertex, snap.decl_has_diffuse, -1 /*ps_fog_mode*/, false, 8,
+        no_light ? 0u : snap.lighting_key, snap.texcoord_mask, snap.texcoord_transform_key,
+        no_epilogue ? 0u : snap.fog_vertex_mode, no_epilogue ? false : snap.range_fog, snap.point_size,
+        false /*point_sprite: PS axis*/, snap.point_scale, snap.vertex_blend, snap.texgen_key,
+        snap.texcoord_index_key, 0 /*sampler_kind_key: PS axis*/, false /*flat_shading: PS axis*/,
+        snap.point_size_per_vertex, snap.decl_has_diffuse, -1 /*ps_fog_mode*/, false, 8,
         false /*emit_sample_mask*/, 0 /*unorm_snap_mask*/, diag_mode, "vs-bisect"
     );
     if (!out_vs)
