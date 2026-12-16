@@ -483,6 +483,47 @@ public:
   runFfpBisect(WMT::Function vs_function, WMT::Function ps_function) {
     if (!m_bisect.present)
       return;
+    // Lighting gradient (ffp-light): full lighting (F, the original
+    // pair) just failed to link; descend G fast_pow control, E spot
+    // pow=1, D point no spot, C 8x directional, B 1x directional,
+    // A ambient+diffuse floor. First variant that links draws with
+    // the most complete visible lighting; each step is logged so one
+    // device run names the culprit construct. Only when lighting is
+    // actually on; otherwise fall through to the axis bisect.
+    if (m_bisect.ffp_vs && (m_bisect.lighting_key & 1u)) {
+      Logger::err(str::format("[ffp-light] variant=F result=fail (original full lighting)", m_ffpDiag));
+      struct LightVariant { uint32_t id; const char *name; };
+      for (auto v : {LightVariant{7, "G"}, {5, "E"}, {4, "D"}, {3, "C"}, {2, "B"}, {1, "A"}}) {
+        WMT::Reference<WMT::Function> lvs;
+        WMT::Reference<WMT::Function> lps;
+        if (!d9_ffp_bisect_compile(m_bisect, 6, lvs, lps, v.id)) {
+          Logger::err(str::format("[ffp-light] variant=", v.name, " result=fail (compile failed)", m_ffpDiag));
+          continue;
+        }
+        WMTRenderPipelineInfo info = m_info;
+        info.vertex_function = lvs ? lvs.handle : vs_function.handle;
+        info.fragment_function = lps ? lps.handle : ps_function.handle;
+        WMT::Reference<WMT::Error> err;
+        auto state = m_device.newRenderPipelineState(info, err);
+        if (!state) {
+          Logger::err(str::format(
+              "[ffp-light] variant=", v.name, " result=fail: ",
+              err ? err.description().getUTF8String() : "(no NSError)", m_ffpDiag
+          ));
+          continue;
+        }
+        Logger::err(str::format("[ffp-light] variant=", v.name, " result=ok", m_ffpDiag));
+        Logger::err(str::format(
+            "[ffp-light] FALLBACK variant=", v.name,
+            " active: drawing with reduced lighting for this PSO key", m_ffpDiag
+        ));
+        m_bisectVs = std::move(lvs);
+        m_bisectPs = std::move(lps);
+        m_state = std::move(state);
+        return;
+      }
+      Logger::err(str::format("[ffp-light] all variants failed; continuing axis bisect", m_ffpDiag));
+    }
     for (int step = 0; step <= 5; ++step) {
       if (step >= 1 && step <= 2 && !(m_bisect.ffp_vs && m_bisect.ffp_ps)) {
         Logger::err(str::format(
@@ -10525,6 +10566,17 @@ MTLD3D9Device::ResolveClusterState(
             ffp_stages[s][2], std::dec
         );
       }
+      std::string lights_diag;
+      {
+        uint32_t li = 0;
+        for (size_t i = 0; i < m_lights.size() && li < 8; ++i) {
+          if (i >= m_lightEnables.size() || !m_lightEnables[i])
+            continue;
+          lights_diag += str::format(li ? "," : "", (uint32_t)m_lights[i].Type);
+          ++li;
+        }
+        lights_diag = str::format(li, ":[", lights_diag, "]");
+      }
       ffp_diag = str::format(
           " | ffp(vs=", ffp_vs ? 1 : 0, " ps=", ffp_ps ? 1 : 0,
           " sampKind=0x", std::hex, ffp_sampler_kind_key,
@@ -10544,6 +10596,8 @@ MTLD3D9Device::ResolveClusterState(
           " texgen=0x", std::hex, ffp_texgen_key, std::dec,
           " tt=", ffp_tt_key,
           " tci=", ffp_texcoord_index_key,
+          " lights=", lights_diag,
+          " matDiff=", m_material.Diffuse.r, "/", m_material.Diffuse.g, "/", m_material.Diffuse.b,
           " hasDiff=", ffp_has_diffuse ? 1 : 0,
           " declDiff=", ffp_decl_has_diffuse ? 1 : 0,
           st_hex, ")"
