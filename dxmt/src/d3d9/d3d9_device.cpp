@@ -501,8 +501,9 @@ public:
       const char *best_name = nullptr;
       for (auto v : {LightVariant{7, "G"}, {14, "O"}, {21, "L3"}, {22, "L4"}, {11, "H"}, {23, "L5"},
                      {12, "I"}, {13, "J"}, {18, "K"}, {25, "U"}, {5, "E"}, {15, "D'"}, {4, "D"}, {10, "M4"},
-                     {9, "M2"}, {8, "M1"}, {16, "B2"}, {3, "C"}, {17, "C2"}, {2, "B"}, {20, "L2"},
-                     {19, "L1"}, {24, "L6"}, {1, "A"}}) {
+                     {9, "M2"}, {8, "M1"}, {16, "B2"}, {3, "C"}, {2, "B"},
+                     {26, "Bd"}, {27, "Bc"}, {28, "Bs"}, {29, "Bl"}, {30, "Bn"}, {31, "B0"}, {32, "Bh"},
+                     {20, "L2"}, {1, "A"}, {17, "C2"}, {19, "L1"}, {24, "L6"}}) {
         WMT::Reference<WMT::Function> lvs;
         WMT::Reference<WMT::Function> lps;
         if (!d9_ffp_bisect_compile(m_bisect, 6, lvs, lps, v.id)) {
@@ -10002,6 +10003,16 @@ MTLD3D9Device::ResolveClusterState(
     ffp_lighting_key |= (sd | (ss << 2) | (sa << 4) | (se << 6)) << 8;
     if (ffp_has_normal)
       ffp_lighting_key |= 2u;
+    // Zero enabled lights: bit 6 keys the ambient+diffuse floor variant
+    // (A) as the default VS; emitting 8-light math for zero lights both
+    // wastes and (PAL4, AGXMetal13_3) fails PSO creation outright.
+    {
+      bool any_light = false;
+      for (size_t i = 0; i < m_lights.size() && i < m_lightEnables.size(); ++i)
+        any_light = any_light || m_lightEnables[i];
+      if (!any_light)
+        ffp_lighting_key |= 64u;
+    }
   }
   // Per-stage texcoord transforms: the enable bit keys the generated
   // shader; the count, projection and attribute-width semantics fold
@@ -10615,6 +10626,10 @@ MTLD3D9Device::ResolveClusterState(
           " tci=", ffp_texcoord_index_key,
           " lights=", lights_diag,
           " matDiff=", m_material.Diffuse.r, "/", m_material.Diffuse.g, "/", m_material.Diffuse.b,
+          " matAmb=", m_material.Ambient.r, "/", m_material.Ambient.g, "/", m_material.Ambient.b,
+          " matEmi=", m_material.Emissive.r, "/", m_material.Emissive.g, "/", m_material.Emissive.b,
+          " rsAmb=0x", std::hex, rs[D3DRS_AMBIENT], std::dec,
+          " rsLight=", rs[D3DRS_LIGHTING] ? 1 : 0, " rsCV=", rs[D3DRS_COLORVERTEX] ? 1 : 0,
           " hasDiff=", ffp_has_diffuse ? 1 : 0,
           " declDiff=", ffp_decl_has_diffuse ? 1 : 0,
           st_hex, ")"
