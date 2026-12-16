@@ -952,8 +952,30 @@ MTLD3D9SwapChain::Present(
   // verdict the rotation advances/latches on), reusing the epoch21
   // GetRenderTargetData census shape.
   const auto diag_plan = m_device->diagPresentPlan(m_presentationCount);
-  if (diag_plan.active && diag22_traits(diag_plan.variant).fullscreen_red) {
+  if (diag_plan.active && (diag_plan.window_frame == 0 || diag_plan.window_end)) {
+    IDirect3DSurface9 *rt0 = m_device->diagBoundRt0();
+    IDirect3DSurface9 *bb0 = m_backBuffers.empty() ? nullptr : m_backBuffers[0].ptr();
+    D3DSURFACE_DESC rd{}, bd{};
+    if (rt0) rt0->GetDesc(&rd);
+    if (bb0) bb0->GetDesc(&bd);
+    Logger::warn(str::format(
+        "[diag23-id] present=", m_presentationCount, " variant=", diag_plan.variant,
+        " rt0=", (const void *)rt0, " ", rd.Width, "x", rd.Height, " fmt=", (uint32_t)rd.Format,
+        " bb0=", (const void *)bb0, " ", bd.Width, "x", bd.Height, " fmt=", (uint32_t)bd.Format,
+        " same=", rt0 == bb0 ? 1 : 0
+    ));
+  }
+  if (diag_plan.active && diag22_traits(diag_plan.variant).fullscreen_red && !m_backBuffers.empty()) {
+    // Epoch23: clear the PRESENTED backbuffer directly (temporarily bind
+    // it), not whatever RT0 the app left bound. Epoch22 cleared bound RT0
+    // while rt-stat/Present used bb0, so a separated RT0 made the probe
+    // blind. Restore the app binding afterwards.
+    IDirect3DSurface9 *saved = m_device->diagBoundRt0();
+    if (saved != m_backBuffers[0].ptr())
+      m_device->SetRenderTarget(0, m_backBuffers[0].ptr());
     m_device->diagFullscreenClear();
+    if (saved && saved != m_backBuffers[0].ptr())
+      m_device->SetRenderTarget(0, saved);
   }
   int32_t diag_permille_x10 = -1;
   if (diag_plan.active && diag_plan.do_rt_stat && !m_backBuffers.empty() && bb_w > 0 && bb_h > 0) {
