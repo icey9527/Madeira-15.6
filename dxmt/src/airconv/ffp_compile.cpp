@@ -422,7 +422,7 @@ compile_ffp_vs(
     return builder.CreateFAdd(builder.CreateFAdd(x, y), z);
   };
   auto vec3 = [&](Value *x, Value *y, Value *z) {
-    Value *v = UndefValue::get(float4Ty);
+    Value *v = key->lighting_variant == 25 ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
     v = builder.CreateInsertElement(v, x, builder.getInt32(0));
     v = builder.CreateInsertElement(v, y, builder.getInt32(1));
     v = builder.CreateInsertElement(v, z, builder.getInt32(2));
@@ -601,7 +601,8 @@ compile_ffp_vs(
     fog_factor = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, fog_factor);
   }
 
-  Value *retval = UndefValue::get(fn->getReturnType());
+  Value *retval = key->lighting_variant == 25 ? (Value *)Constant::getNullValue(fn->getReturnType())
+                                               : (Value *)UndefValue::get(fn->getReturnType());
   retval = builder.CreateInsertValue(retval, pos, {0});
   // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
   (void)clip_pos;
@@ -705,10 +706,18 @@ compile_ffp_vs(
       }
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
-      Value *to_light = builder.CreateFSub(l_pos, eye_pos);
-      Value *dist2 = dot3(to_light, to_light);
-      Value *dist = safe_sqrt(dist2);
-      Value *L_point = normalize3(to_light);
+      // Directional-only variants (B/C) skip point-light emission
+      // entirely, not just its select: unconditional point/spot math
+      // for directional lights is a prime materializeAll suspect.
+      Value *dist2 = ConstantFP::get(fTy, 0.0);
+      Value *dist = ConstantFP::get(fTy, 0.0);
+      Value *L_point = Constant::getNullValue(float4Ty);
+      if (!lv_dir_only) {
+        Value *to_light = builder.CreateFSub(l_pos, eye_pos);
+        dist2 = dot3(to_light, to_light);
+        dist = safe_sqrt(dist2);
+        L_point = normalize3(to_light);
+      }
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
       Value *L;
       if (lv == 23) {
@@ -735,7 +744,7 @@ compile_ffp_vs(
         att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
                           : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
       }
-      if (lv != 15) {
+      if (lv != 15 && !lv_dir_only) {
         // Spot cone: smooth falloff between the inner and outer cosines
         // (the host pre-halves and pre-cosines theta and phi).
         Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
@@ -801,7 +810,7 @@ compile_ffp_vs(
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
-      Value *out = lv == 18 ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
+      Value *out = (lv == 18 || lv == 25) ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
       for (unsigned i = 0; i < 4; i++) {
         Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
         Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
