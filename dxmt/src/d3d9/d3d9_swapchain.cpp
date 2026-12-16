@@ -951,6 +951,19 @@ MTLD3D9SwapChain::Present(
   // frame (clear + first draws under the new variant) and last frame (the
   // verdict the rotation advances/latches on), reusing the epoch21
   // GetRenderTargetData census shape.
+  // Epoch24: PAL4 binds its own 1024x768 RT0 and never copies to bb0;
+  // Present read bb0 (black). Copy bound RT0 into bb0 before present.
+  if (!m_backBuffers.empty()) {
+    IDirect3DSurface9 *bound_rt0 = m_device->diagBoundRt0();
+    if (bound_rt0 && bound_rt0 != m_backBuffers[0].ptr()) {
+      static unsigned rt_copy_logs;
+      HRESULT copy_hr = m_device->StretchRect(bound_rt0, nullptr, m_backBuffers[0].ptr(), nullptr, D3DTEXF_NONE);
+      if (rt_copy_logs++ < 4)
+        Logger::warn(str::format("[diag24-rtcopy] present=", m_presentationCount, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec));
+      m_device->FlushDrawBatch();
+      m_device->flushOpenWork();
+    }
+  }
   const auto diag_plan = m_device->diagPresentPlan(m_presentationCount);
   if (diag_plan.active && (diag_plan.window_frame == 0 || diag_plan.window_end)) {
     IDirect3DSurface9 *rt0 = m_device->diagBoundRt0();
