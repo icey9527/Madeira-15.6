@@ -483,17 +483,25 @@ public:
   runFfpBisect(WMT::Function vs_function, WMT::Function ps_function) {
     if (!m_bisect.present)
       return;
-    // Lighting gradient (ffp-light): full lighting (F, the original
-    // pair) just failed to link; descend G fast_pow control, E spot
-    // pow=1, D point no spot, C 8x directional, B 1x directional,
-    // A ambient+diffuse floor. First variant that links draws with
-    // the most complete visible lighting; each step is logged so one
-    // device run names the culprit construct. Only when lighting is
-    // actually on; otherwise fall through to the axis bisect.
+    // Lighting gradient (ffp-light): full lighting (F, original pair)
+    // just failed. Test EVERY single-axis variant, log each, then draw
+    // with the most complete ok variant (rank order below), not the
+    // first ok. G fast_pow, O compile_options, H non-fast rsqrt,
+    // I scalar-mask accumulate, J no zero-guard select, K saturate
+    // zero-init, E spot pow=1, D' spot emission skipped, D spot not
+    // applied, M4/M2/M1 full-type 4/2/1 lights, B2 light-color
+    // immediates, C 8x directional, C2 load-sum only, B 1x
+    // directional, A ambient+diffuse floor.
     if (m_bisect.ffp_vs && (m_bisect.lighting_key & 1u)) {
       Logger::err(str::format("[ffp-light] variant=F result=fail (original full lighting)", m_ffpDiag));
       struct LightVariant { uint32_t id; const char *name; };
-      for (auto v : {LightVariant{7, "G"}, {5, "E"}, {4, "D"}, {3, "C"}, {2, "B"}, {1, "A"}}) {
+      WMT::Reference<WMT::Function> best_vs;
+      WMT::Reference<WMT::Function> best_ps;
+      WMT::Reference<WMT::RenderPipelineState> best_state;
+      const char *best_name = nullptr;
+      for (auto v : {LightVariant{7, "G"}, {14, "O"}, {11, "H"}, {12, "I"}, {13, "J"}, {18, "K"},
+                     {5, "E"}, {15, "D'"}, {4, "D"}, {10, "M4"}, {9, "M2"}, {8, "M1"}, {16, "B2"},
+                     {3, "C"}, {17, "C2"}, {2, "B"}, {1, "A"}}) {
         WMT::Reference<WMT::Function> lvs;
         WMT::Reference<WMT::Function> lps;
         if (!d9_ffp_bisect_compile(m_bisect, 6, lvs, lps, v.id)) {
@@ -513,13 +521,21 @@ public:
           continue;
         }
         Logger::err(str::format("[ffp-light] variant=", v.name, " result=ok", m_ffpDiag));
+        if (!best_state) {
+          best_vs = std::move(lvs);
+          best_ps = std::move(lps);
+          best_state = std::move(state);
+          best_name = v.name;
+        }
+      }
+      if (best_state) {
         Logger::err(str::format(
-            "[ffp-light] FALLBACK variant=", v.name,
-            " active: drawing with reduced lighting for this PSO key", m_ffpDiag
+            "[ffp-light] FALLBACK variant=", best_name,
+            " active: most complete ok lighting variant for this PSO key", m_ffpDiag
         ));
-        m_bisectVs = std::move(lvs);
-        m_bisectPs = std::move(lps);
-        m_state = std::move(state);
+        m_bisectVs = std::move(best_vs);
+        m_bisectPs = std::move(best_ps);
+        m_state = std::move(best_state);
         return;
       }
       Logger::err(str::format("[ffp-light] all variants failed; continuing axis bisect", m_ffpDiag));
