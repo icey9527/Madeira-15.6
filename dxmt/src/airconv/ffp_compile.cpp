@@ -622,38 +622,27 @@ compile_ffp_vs(
     Value *src_emissive = pick_source((src_bits >> 6) & 3, mat_emissive);
     Value *acc_diffuse_init = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
     Value *acc_specular_init = Constant::getNullValue(float4Ty);
-    auto *i32Ty = Type::getInt32Ty(context);
-    auto *uPtr = fn->getArg(uniforms_arg_idx);
-    auto load_u_dyn = [&](Value *idx) -> Value * {
-      return builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, idx));
-    };
-    BasicBlock *light_pre = builder.GetInsertBlock();
-    BasicBlock *light_cond = BasicBlock::Create(context, "ffp.light.cond", fn);
-    BasicBlock *light_body = BasicBlock::Create(context, "ffp.light.body", fn);
-    BasicBlock *light_end = BasicBlock::Create(context, "ffp.light.end", fn);
-    builder.CreateBr(light_cond);
-
-    builder.SetInsertPoint(light_cond);
-    PHINode *li_phi = builder.CreatePHI(i32Ty, 2, "li");
-    PHINode *acc_diff_phi = builder.CreatePHI(float4Ty, 2, "acc_diff");
-    PHINode *acc_spec_phi = builder.CreatePHI(float4Ty, 2, "acc_spec");
-    li_phi->addIncoming(builder.getInt32(0), light_pre);
-    acc_diff_phi->addIncoming(acc_diffuse_init, light_pre);
-    acc_spec_phi->addIncoming(acc_specular_init, light_pre);
-    Value *li_lt8 = builder.CreateICmpULT(li_phi, builder.getInt32(8));
-    Value *li_lt_cnt = builder.CreateFCmpOLT(builder.CreateUIToFP(li_phi, fTy), light_count_f);
-    builder.CreateCondBr(builder.CreateAnd(li_lt8, li_lt_cnt), light_body, light_end);
-
-    builder.SetInsertPoint(light_body);
-    {
-      Value *base = builder.CreateAdd(builder.getInt32(16), builder.CreateMul(li_phi, builder.getInt32(7)));
-      Value *l_diffuse = load_u_dyn(base);
-      Value *l_specular = load_u_dyn(builder.CreateAdd(base, builder.getInt32(1)));
-      Value *l_ambient = load_u_dyn(builder.CreateAdd(base, builder.getInt32(2)));
-      Value *l_pos = load_u_dyn(builder.CreateAdd(base, builder.getInt32(3)));
-      Value *l_dir = load_u_dyn(builder.CreateAdd(base, builder.getInt32(4)));
-      Value *l_att = load_u_dyn(builder.CreateAdd(base, builder.getInt32(5)));
-      Value *l_spot = load_u_dyn(builder.CreateAdd(base, builder.getInt32(6)));
+    // Statically unroll the eight lights with constant uniform indices.
+    // The previous form was a runtime loop over a float light count with
+    // dynamically-indexed uniform loads and float4 phis; that shape is the
+    // prime suspect for AGXMetal13_3 (iPadOS 15.6) rejecting the whole
+    // FFP pipeline with "Failed to materializeAll" when lighting is on
+    // (bisect step 3, lighting off, links). Reference FFP translators
+    // (mtld3d, DXVK, WineD3D) all emit straight-line per-light code with
+    // constant indices. Disabled lights contribute zero via select, so
+    // semantics match the loop bound exactly.
+    Value *acc_diffuse_acc = acc_diffuse_init;
+    Value *acc_specular_acc = acc_specular_init;
+    for (int light_i = 0; light_i < 8; ++light_i) {
+      Value *light_enabled =
+          builder.CreateFCmpOLT(ConstantFP::get(fTy, (double)light_i), light_count_f);
+      Value *l_diffuse = load_u(16 + light_i * 7);
+      Value *l_specular = load_u(16 + light_i * 7 + 1);
+      Value *l_ambient = load_u(16 + light_i * 7 + 2);
+      Value *l_pos = load_u(16 + light_i * 7 + 3);
+      Value *l_dir = load_u(16 + light_i * 7 + 4);
+      Value *l_att = load_u(16 + light_i * 7 + 5);
+      Value *l_spot = load_u(16 + light_i * 7 + 6);
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
       Value *to_light = builder.CreateFSub(l_pos, eye_pos);
@@ -697,8 +686,8 @@ compile_ffp_vs(
           ),
           att4
       );
-      Value *next_diff = builder.CreateFAdd(acc_diff_phi, contrib);
-      Value *next_spec = acc_spec_phi;
+      Value *next_diff = builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
+      Value *next_spec = acc_specular_acc;
       if (key->lighting_key & 4u) {
         Value *view_dir = (key->lighting_key & 16u)
                               ? normalize3(builder.CreateFNeg(eye_pos))
@@ -715,19 +704,14 @@ compile_ffp_vs(
             builder.CreateFMul(builder.CreateFMul(src_specular, l_specular), builder.CreateVectorSplat(4, spec_pow)),
             att4
         );
-        next_spec = builder.CreateFAdd(acc_spec_phi, scontrib);
+        next_spec = builder.CreateFAdd(acc_specular_acc, scontrib);
       }
-      Value *li_next = builder.CreateAdd(li_phi, builder.getInt32(1));
-      BasicBlock *cur_bb = builder.GetInsertBlock();
-      li_phi->addIncoming(li_next, cur_bb);
-      acc_diff_phi->addIncoming(next_diff, cur_bb);
-      acc_spec_phi->addIncoming(next_spec, cur_bb);
-      builder.CreateBr(light_cond);
+      acc_diffuse_acc = next_diff;
+      acc_specular_acc =
+          builder.CreateSelect(light_enabled, next_spec, acc_specular_acc);
     }
-
-    builder.SetInsertPoint(light_end);
-    Value *acc_diffuse = acc_diff_phi;
-    Value *acc_specular = acc_spec_phi;
+    Value *acc_diffuse = acc_diffuse_acc;
+    Value *acc_specular = acc_specular_acc;
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
