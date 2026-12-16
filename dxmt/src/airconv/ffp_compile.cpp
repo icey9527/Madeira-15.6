@@ -624,6 +624,45 @@ compile_ffp_vs(
       ndl = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, ndl);
       diffuse = builder.CreateFMul(md, builder.CreateVectorSplat(4, builder.CreateFAdd(ConstantFP::get(fTy, 0.25), builder.CreateFMul(ndl, ConstantFP::get(fTy, 0.75)))));
       diffuse = builder.CreateInsertElement(diffuse, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
+    } else if (key->lighting_variant >= 26 && key->lighting_variant <= 32) {
+      // B sub-bisect (epoch19: B fail vs L2/C2 ok, lights=0): isolate
+      // which uniform read + math combo AGX rejects. All visible.
+      const uint32_t bv = key->lighting_variant;
+      Value *md = load_u(10);
+      Value *lconst = splat4(context, 0.577f, 0.577f, -0.577f, 0.f);
+      Value *dir = lconst;
+      Value *col = splat4(context, 1.f, 1.f, 1.f, 1.f);
+      Value *nrm = eye_normal;
+      if (bv == 26) { // Bd: uniform direction only, constant color
+        dir = normalize3(builder.CreateFNeg(load_u(20)));
+      } else if (bv == 27) { // Bc: constant direction, uniform color
+        col = load_u(16);
+      } else if (bv == 28) { // Bs: scalar per-component loads of dir+color
+        auto load_s = [&](uint32_t slot, uint32_t comp) {
+          return builder.CreateLoad(fTy, builder.CreateGEP(fTy, uEye, builder.getInt32((int)(slot * 4 + comp))));
+        };
+        dir = normalize3(builder.CreateFNeg(vec3(load_s(20, 0), load_s(20, 1), load_s(20, 2))));
+        col = vec3(load_s(16, 0), load_s(16, 1), load_s(16, 2));
+        col = builder.CreateInsertElement(col, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
+      } else if (bv == 29) { // Bl: low slots (3=color,4=dir) instead of 16/20
+        dir = normalize3(builder.CreateFNeg(load_u(4)));
+        col = load_u(3);
+      } else if (bv == 30) { // Bn: constant normal, uniform dir+color
+        nrm = lconst;
+        dir = normalize3(builder.CreateFNeg(load_u(20)));
+        col = load_u(16);
+      } else if (bv == 31) { // B0: uniform dir+color read, contribution x0, floor visible
+        dir = normalize3(builder.CreateFNeg(load_u(20)));
+        col = builder.CreateFMul(load_u(16), splat4(context, 0.f, 0.f, 0.f, 0.f));
+      } else if (bv == 32) { // Bh: half round-trip on uniform dir+color
+        auto *half4Ty = FixedVectorType::get(Type::getHalfTy(context), 4);
+        dir = normalize3(builder.CreateFNeg(builder.CreateFPExt(builder.CreateFPTrunc(load_u(20), half4Ty), float4Ty)));
+        col = builder.CreateFPExt(builder.CreateFPTrunc(load_u(16), half4Ty), float4Ty);
+      }
+      Value *ndl = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, dot3(nrm, dir));
+      Value *scale = builder.CreateVectorSplat(4, builder.CreateFAdd(ConstantFP::get(fTy, 0.25), builder.CreateFMul(ndl, ConstantFP::get(fTy, 0.75))));
+      diffuse = builder.CreateFMul(builder.CreateFMul(md, col), scale);
+      diffuse = builder.CreateInsertElement(diffuse, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
     } else {
     if (key->lighting_variant == 14) {
       // O: air.compile_options fast-math-disable contract probe.
@@ -666,7 +705,11 @@ compile_ffp_vs(
     Value *acc_diffuse_acc = acc_diffuse_init;
     Value *acc_specular_acc = acc_specular_init;
     // Lighting gradient variant (ffp-light): see airconv_public.h.
-    const uint32_t lv = key->lighting_variant;
+    // Zero enabled lights (lighting_key bit 6, host-set): no light math
+    // at all, ambient+diffuse floor (variant A) by default. PAL4 proved
+    // lights=0 yet full lighting PSO fails on AGXMetal13_3; A links.
+    const uint32_t lv = key->lighting_variant ? key->lighting_variant
+                                              : ((key->lighting_key & 64u) ? 1u : 0u);
     if (lv == 1) {
       // A ambient-only: emissive + ambient*global (acc init) plus a
       // diffuse floor; hasDiff=0 draws take color only from lighting,
