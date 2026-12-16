@@ -500,7 +500,7 @@ public:
       WMT::Reference<WMT::RenderPipelineState> best_state;
       const char *best_name = nullptr;
       for (auto v : {LightVariant{7, "G"}, {14, "O"}, {21, "L3"}, {22, "L4"}, {11, "H"}, {23, "L5"},
-                     {12, "I"}, {13, "J"}, {18, "K"}, {5, "E"}, {15, "D'"}, {4, "D"}, {10, "M4"},
+                     {12, "I"}, {13, "J"}, {18, "K"}, {25, "U"}, {5, "E"}, {15, "D'"}, {4, "D"}, {10, "M4"},
                      {9, "M2"}, {8, "M1"}, {16, "B2"}, {3, "C"}, {17, "C2"}, {2, "B"}, {20, "L2"},
                      {19, "L1"}, {24, "L6"}, {1, "A"}}) {
         WMT::Reference<WMT::Function> lvs;
