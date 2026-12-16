@@ -433,7 +433,15 @@ compile_ffp_vs(
     // Zero-length guard mirrors wined3d's ffp_normalize: a degenerate
     // normal, a light coincident with the vertex, or a cancelled half-vector
     // must stay zero, not turn NaN via rsqrt(0).
+    if (key->lighting_variant == 21)
+      return v; // L3: no normalization at all
     Value *len2 = dot3(v, v);
+    if (key->lighting_variant == 22) {
+      // L4: sqrt + division instead of rsqrt.
+      Value *len = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, len2, false);
+      Value *inv = builder.CreateFDiv(ConstantFP::get(fTy, 1.0), len);
+      return builder.CreateFMul(v, builder.CreateVectorSplat(4, inv));
+    }
     // H (11): non-fast rsqrt. J (13): no zero-guard select.
     Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2, key->lighting_variant != 11);
     Value *scaled = builder.CreateFMul(v, builder.CreateVectorSplat(4, inv));
@@ -604,6 +612,18 @@ compile_ffp_vs(
     // eye-space position and normal derived above, the material and light
     // array from the uniforms block (float4 10 on), accumulation over the
     // host-packed enabled lights.
+    if (key->lighting_variant == 19 || key->lighting_variant == 24) {
+      // L1/L6: lighting on, constant color, no lighting-uniform reads.
+      diffuse = splat4(context, 0.8f, 0.8f, 0.8f, 1.f);
+    } else if (key->lighting_variant == 20) {
+      // L2: one directional light, constant direction, material diffuse.
+      Value *md = load_u(10);
+      Value *lconst = splat4(context, 0.577f, 0.577f, -0.577f, 0.f);
+      Value *ndl = dot3(eye_normal, lconst);
+      ndl = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, ndl);
+      diffuse = builder.CreateFMul(md, builder.CreateVectorSplat(4, builder.CreateFAdd(ConstantFP::get(fTy, 0.25), builder.CreateFMul(ndl, ConstantFP::get(fTy, 0.75)))));
+      diffuse = builder.CreateInsertElement(diffuse, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
+    } else {
     if (key->lighting_variant == 14) {
       // O: air.compile_options fast-math-disable contract probe.
       module.getOrInsertNamedMetadata("air.compile_options")
@@ -690,7 +710,14 @@ compile_ffp_vs(
       Value *dist = safe_sqrt(dist2);
       Value *L_point = normalize3(to_light);
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
-      Value *L = lv_dir_only ? L_dirl : builder.CreateSelect(is_directional, L_dirl, L_point);
+      Value *L;
+      if (lv == 23) {
+        Value *dm = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
+        L = builder.CreateFAdd(builder.CreateFMul(L_dirl, builder.CreateVectorSplat(4, dm)),
+                               builder.CreateFMul(L_point, builder.CreateVectorSplat(4, builder.CreateFSub(ConstantFP::get(fTy, 1.0), dm))));
+      } else {
+        L = lv_dir_only ? L_dirl : builder.CreateSelect(is_directional, L_dirl, L_point);
+      }
       Value *a0 = builder.CreateExtractElement(l_att, builder.getInt32(0));
       Value *a1 = builder.CreateExtractElement(l_att, builder.getInt32(1));
       Value *a2 = builder.CreateExtractElement(l_att, builder.getInt32(2));
@@ -700,8 +727,14 @@ compile_ffp_vs(
       Value *range = builder.CreateExtractElement(l_pos, builder.getInt32(3));
       Value *in_range = builder.CreateFCmpOLE(dist, range);
       att_point = builder.CreateSelect(in_range, att_point, ConstantFP::get(fTy, 0.0));
-      Value *att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
-                               : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
+      Value *att;
+      if (lv == 23) {
+        Value *dm = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
+        att = builder.CreateFAdd(dm, builder.CreateFMul(builder.CreateFSub(ConstantFP::get(fTy, 1.0), dm), att_point));
+      } else {
+        att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
+                          : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
+      }
       if (lv != 15) {
         // Spot cone: smooth falloff between the inner and outer cosines
         // (the host pre-halves and pre-cosines theta and phi).
@@ -722,7 +755,8 @@ compile_ffp_vs(
         if (!lv_no_spot)
           att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
       }
-      Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
+      Value *ndotl = lv == 23 ? air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, dot3(eye_normal, L))
+                              : safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
       Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
           builder.CreateFAdd(
@@ -732,7 +766,7 @@ compile_ffp_vs(
           att4
       );
       Value *next_diff;
-      if (lv == 12) {
+      if (lv == 12 || lv == 23) {
         // I: scalar att-mask accumulate, no v4 select chain.
         Value *mask = builder.CreateSelect(light_enabled, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
         next_diff = builder.CreateFAdd(acc_diffuse_acc, builder.CreateFMul(contrib, builder.CreateVectorSplat(4, mask)));
@@ -787,6 +821,7 @@ compile_ffp_vs(
     // accumulation would black out any combiner stage reading D3DTA_SPECULAR.
     if (key->lighting_key & 4u)
       specular = saturate4v(acc_specular);
+    }
   }
   retval = builder.CreateInsertValue(retval, diffuse, {oD_arg_idx[0]});
   if (oD_arg_idx[1] != ~0u)
