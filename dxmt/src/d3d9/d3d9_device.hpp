@@ -411,6 +411,7 @@ public:
   DiagPresentPlan diagPresentPlan(uint64_t presentation_count);
   void diagPresentResult(const DiagPresentPlan &plan, int32_t nonblack_permille_x10);
   void diagFullscreenClear();
+  IDirect3DSurface9 *diagBoundRt0();
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
