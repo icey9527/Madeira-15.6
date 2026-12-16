@@ -714,8 +714,12 @@ compile_ffp_vs(
       // A ambient-only: emissive + ambient*global (acc init) plus a
       // diffuse floor; hasDiff=0 draws take color only from lighting,
       // so pure ambient can be black when global ambient is zero.
+      // Epoch21: add a constant 0.25 RGB floor on top of 0.5*src_diffuse
+      // so even a black material/vertex source cannot render pure black
+      // (PAL4 epoch20: A PSO built, draws present, still black).
       acc_diffuse_acc = builder.CreateFAdd(
           acc_diffuse_acc, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
+      acc_diffuse_acc = builder.CreateFAdd(acc_diffuse_acc, splat4(context, 0.25f, 0.25f, 0.25f, 0.f));
     }
     const int lv_max_lights = lv == 1 ? 0 : (lv == 2 || lv == 8 ? 1 : (lv == 9 ? 2 : (lv == 10 ? 4 : 8)));
     const bool lv_dir_only = lv == 2 || lv == 3;
@@ -865,6 +869,13 @@ compile_ffp_vs(
     // above one must not leak an alpha beyond one (wined3d and DXVK
     // both saturate it).
     Value *lit_alpha = builder.CreateExtractElement(saturate4v(src_diffuse), builder.getInt32(3));
+    if (lv == 1) {
+      // Epoch21 zero-light alpha floor: COLOR0.a came straight from
+      // src_diffuse.a, which is 0 when the material/vertex alpha is
+      // unset; an ALPHAFUNC=GREATER test then discards every fragment
+      // (black screen with a healthy PSO and present). Floor to 1.
+      lit_alpha = safe_fmax(lit_alpha, ConstantFP::get(fTy, 1.0));
+    }
     diffuse = saturate4v(acc_diffuse);
     diffuse = builder.CreateInsertElement(diffuse, lit_alpha, builder.getInt32(3));
     // Only replace the specular output with the computed accumulation when
