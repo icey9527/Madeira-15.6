@@ -10712,6 +10712,35 @@ MTLD3D9Device::ResolveClusterState(
     if (pso.handle == 0)
       return false;
     res.resolved_pso = pso.handle;
+    // Epoch21 success-path diag, once per process: the first draw whose
+    // zero-light (lighting_key bit 6) FFP PSO actually built. The failure
+    // ffp_diag never fires on this path, yet PAL4 presents black with a
+    // healthy A-variant PSO; log the live material/selector/stage0/alpha
+    // state that decides whether COLOR0 can be black or discarded.
+    if ((ffp_lighting_key & 65u) == 65u) {
+      static std::atomic<bool> ffp_ok_logged{false};
+      if (!ffp_ok_logged.exchange(true)) {
+        const uint32_t sel = (ffp_lighting_key >> 8) & 0xFFu;
+        Logger::warn(str::format(
+            "[ffp-ok] zero-light PSO built light=0x", std::hex, ffp_lighting_key, std::dec,
+            " matDiff=", m_material.Diffuse.r, "/", m_material.Diffuse.g, "/", m_material.Diffuse.b, "/",
+            m_material.Diffuse.a,
+            " matAmb=", m_material.Ambient.r, "/", m_material.Ambient.g, "/", m_material.Ambient.b, "/",
+            m_material.Ambient.a,
+            " matEmi=", m_material.Emissive.r, "/", m_material.Emissive.g, "/", m_material.Emissive.b, "/",
+            m_material.Emissive.a,
+            " rsAmb=0x", std::hex, rs[D3DRS_AMBIENT], std::dec,
+            " selector(diff/spec/amb/emi)=", sel & 3u, "/", (sel >> 2) & 3u, "/", (sel >> 4) & 3u, "/",
+            (sel >> 6) & 3u,
+            " rsCV=", rs[D3DRS_COLORVERTEX] ? 1 : 0,
+            " hasDiff=", ffp_has_diffuse ? 1 : 0, " declDiff=", ffp_decl_has_diffuse ? 1 : 0,
+            " stage0 colorOp=", pod.texture_stage_states->v[0][D3DTSS_COLOROP],
+            " alphaOp=", pod.texture_stage_states->v[0][D3DTSS_ALPHAOP],
+            " alphaTest=", alpha_test ? 1 : 0, " alphaFunc=", alpha_func,
+            " alphaRef=", rs[D3DRS_ALPHAREF]
+        ));
+      }
+    }
   } else {
     res.resolved_pso_task = task;
     res.resolved_pso_first_use = first_time;
