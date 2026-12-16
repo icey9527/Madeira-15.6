@@ -793,6 +793,13 @@ struct DXSO_SHADER_FFP_KEY_DATA {
      Append-only tail field; the host disk-cache digest hashes the
      whole key payload, so each mode keys its own metallib. */
   uint32_t diag_varying_mode;
+  /* VS lighting sub-variant for the PSO link-failure gradient
+     (ffp-light): 0/F = full lighting air.pow (default), 1/A = ambient
+     only (+ diffuse floor so hasDiff=0 draws stay visible), 2/B = one
+     directional diffuse, 3/C = eight directional diffuse, 4/D = point+
+     directional no spot, 5/E = + spot with pow=1, 7/G = full lighting
+     fast_pow control. Append-only tail; hashed with the whole key. */
+  uint32_t lighting_variant;
 };
 
 /* The TexBem / TexBemL / Bem per-stage D3DTSS_BUMPENV* constants (2x2
