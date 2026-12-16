@@ -801,7 +801,10 @@ struct DXSO_SHADER_FFP_KEY_DATA {
      1/2/4 lights, 11 H non-fast rsqrt, 12 I scalar-mask accumulate,
      13 J no zero-guard select, 14 O compile_options, 15 D' spot
      emission skipped, 16 B2 light-color immediates, 17 C2 load-sum
-     only, 18 K saturate zero-init. All single-axis, emission-time. Append-only tail; hashed with the whole key. */
+     only, 18 K saturate zero-init, 19 L1 constant color no lighting uniforms,
+     20 L2 one directional constant direction, 21 L3 no normalization,
+     22 L4 sqrt+div normalize, 23 L5 arithmetic masks not selects,
+     24 L6 no lighting uniforms. All single-axis, emission-time. Append-only tail; hashed with the whole key. */
   uint32_t lighting_variant;
 };
 
