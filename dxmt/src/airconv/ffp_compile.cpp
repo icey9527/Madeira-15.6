@@ -633,7 +633,21 @@ compile_ffp_vs(
     // semantics match the loop bound exactly.
     Value *acc_diffuse_acc = acc_diffuse_init;
     Value *acc_specular_acc = acc_specular_init;
-    for (int light_i = 0; light_i < 8; ++light_i) {
+    // Lighting gradient variant (ffp-light): see airconv_public.h.
+    const uint32_t lv = key->lighting_variant;
+    if (lv == 1) {
+      // A ambient-only: emissive + ambient*global (acc init) plus a
+      // diffuse floor; hasDiff=0 draws take color only from lighting,
+      // so pure ambient can be black when global ambient is zero.
+      acc_diffuse_acc = builder.CreateFAdd(
+          acc_diffuse_acc, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
+    }
+    const int lv_max_lights = lv == 1 ? 0 : (lv == 2 ? 1 : 8);
+    const bool lv_dir_only = lv == 2 || lv == 3;
+    const bool lv_no_spot = lv >= 2 && lv <= 4;
+    const bool lv_spot_pow1 = lv == 5;
+    const bool lv_fast_pow = lv == 7;
+    for (int light_i = 0; light_i < lv_max_lights; ++light_i) {
       Value *light_enabled =
           builder.CreateFCmpOLT(ConstantFP::get(fTy, (double)light_i), light_count_f);
       Value *l_diffuse = load_u(16 + light_i * 7);
@@ -650,7 +664,7 @@ compile_ffp_vs(
       Value *dist = safe_sqrt(dist2);
       Value *L_point = normalize3(to_light);
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
-      Value *L = builder.CreateSelect(is_directional, L_dirl, L_point);
+      Value *L = lv_dir_only ? L_dirl : builder.CreateSelect(is_directional, L_dirl, L_point);
       Value *a0 = builder.CreateExtractElement(l_att, builder.getInt32(0));
       Value *a1 = builder.CreateExtractElement(l_att, builder.getInt32(1));
       Value *a2 = builder.CreateExtractElement(l_att, builder.getInt32(2));
@@ -660,7 +674,8 @@ compile_ffp_vs(
       Value *range = builder.CreateExtractElement(l_pos, builder.getInt32(3));
       Value *in_range = builder.CreateFCmpOLE(dist, range);
       att_point = builder.CreateSelect(in_range, att_point, ConstantFP::get(fTy, 0.0));
-      Value *att = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
+      Value *att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
+                               : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
       // Spot cone: smooth falloff between the inner and outer cosines
       // (the host pre-halves and pre-cosines theta and phi).
       Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
@@ -671,12 +686,14 @@ compile_ffp_vs(
       Value *spot_t =
           builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
       spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
-      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, false /*air.pow, not fast_pow: fast_pow is a prime AGXMetal13_3 materializeAll suspect and was never cleanly excluded*/);
+      Value *spot_pow = lv_spot_pow1 ? spot_t
+                                     : air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, lv_fast_pow);
       Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
       Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
       Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
       spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
-      att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
+      if (!lv_no_spot)
+        att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
       Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
       Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
@@ -688,13 +705,13 @@ compile_ffp_vs(
       );
       Value *next_diff = builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
       Value *next_spec = acc_specular_acc;
-      if (key->lighting_key & 4u) {
+      if ((key->lighting_key & 4u) && !(lv >= 2 && lv <= 5)) {
         Value *view_dir = (key->lighting_key & 16u)
                               ? normalize3(builder.CreateFNeg(eye_pos))
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
         Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
-        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, false /*air.pow, see spot_pow*/);
+        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, lv_fast_pow);
         Value *lit = builder.CreateAnd(
             builder.CreateFCmpOGT(ndotl, ConstantFP::get(fTy, 0.0)),
             builder.CreateFCmpOGT(ndoth, ConstantFP::get(fTy, 0.0))
