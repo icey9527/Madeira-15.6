@@ -6701,6 +6701,11 @@ MTLD3D9Device::diagFullscreenClear() {
   flushOpenWork();
 }
 
+IDirect3DSurface9 *
+MTLD3D9Device::diagBoundRt0() {
+  return m_renderTargets[0].ptr();
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
