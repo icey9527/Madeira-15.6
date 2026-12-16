@@ -468,16 +468,17 @@ public:
   }
 
   // Auto-bisect a failed FFP pipeline link (AGX materializeAll class):
-  // retry with cumulatively reduced inputs so one device log names the
+  // retry with single-axis reductions so one device log names the
   // culprit axis, and keep drawing with the first reduced pair that
   // links instead of dropping every draw with this key. Step 0 is
   // descriptor-only (blend off, full write mask, alpha-to-coverage
-  // off); steps 1-5 recompile the FFP side(s) reduced under the same
-  // reduced descriptor. Steps 1-2 (varying reorder / minimal set) reshape the
-  // interface and run only for FFP+FFP pairs; step 3 lighting off,
-  // step 4 alpha/epilogue off, step 5 texture stages off. A mixed
-  // draw reuses its bytecode function untouched. m_info stays the
-  // original key inputs; only a local copy mutates.
+  // off); steps 1-5 recompile the FFP side(s) with exactly one axis
+  // changed under the ORIGINAL descriptor. Steps 1-2 (varying reorder
+  // / minimal set) reshape the interface and run only for FFP+FFP
+  // pairs; step 3 lighting off only, step 4 alpha/epilogue off,
+  // step 5 texture stages off. A mixed draw reuses its bytecode
+  // function untouched. m_info stays the original key inputs; only a
+  // local copy mutates.
   void
   runFfpBisect(WMT::Function vs_function, WMT::Function ps_function) {
     if (!m_bisect.present)
@@ -490,11 +491,13 @@ public:
         continue;
       }
       WMTRenderPipelineInfo info = m_info;
-      for (auto &color : info.colors) {
-        color.blending_enabled = false;
-        color.write_mask = 15; // WMTColorWriteMaskAll
+      if (step == 0) {
+        for (auto &color : info.colors) {
+          color.blending_enabled = false;
+          color.write_mask = 15; // WMTColorWriteMaskAll
+        }
+        info.alpha_to_coverage_enabled = false;
       }
-      info.alpha_to_coverage_enabled = false;
       WMT::Reference<WMT::Function> reduced_vs;
       WMT::Reference<WMT::Function> reduced_ps;
       if (step >= 1 && !d9_ffp_bisect_compile(m_bisect, step, reduced_vs, reduced_ps)) {
