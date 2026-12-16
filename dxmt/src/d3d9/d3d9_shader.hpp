@@ -141,7 +141,7 @@ struct D9FfpBisectSnapshot {
 // touches the encode-thread variant-cache maps.
 bool d9_ffp_bisect_compile(
     const D9FfpBisectSnapshot &snap, int step, WMT::Reference<WMT::Function> &out_vs,
-    WMT::Reference<WMT::Function> &out_ps
+    WMT::Reference<WMT::Function> &out_ps, uint32_t lighting_variant = 0
 );
 
 // Compiled-shader module: the shared, bytecode-derived artifact owning
