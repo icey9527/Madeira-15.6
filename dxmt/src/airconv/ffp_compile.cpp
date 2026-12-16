@@ -434,16 +434,22 @@ compile_ffp_vs(
     // normal, a light coincident with the vertex, or a cancelled half-vector
     // must stay zero, not turn NaN via rsqrt(0).
     Value *len2 = dot3(v, v);
+    // H (11): non-fast rsqrt. J (13): no zero-guard select.
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2, key->lighting_variant != 11);
+    Value *scaled = builder.CreateFMul(v, builder.CreateVectorSplat(4, inv));
+    if (key->lighting_variant == 13)
+      return scaled;
     Value *is0 = builder.CreateFCmpOEQ(len2, ConstantFP::get(fTy, 0.0));
-    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2);
-    return builder.CreateSelect(is0, v, builder.CreateFMul(v, builder.CreateVectorSplat(4, inv)));
+    return builder.CreateSelect(is0, v, scaled);
   };
   auto safe_sqrt = [&](Value *v) {
     // Avoid air.fast_sqrt.f32 (rejected by iOS 15.6 AGXMetal13_3); compute
     // sqrt(v) = v * rsqrt(v) with a non-positive guard, using rsqrt which is
     // proven safe in dxso_compile.cpp.
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v, key->lighting_variant != 11);
+    if (key->lighting_variant == 13)
+      return builder.CreateFMul(v, inv);
     Value *le0 = builder.CreateFCmpOLE(v, ConstantFP::get(fTy, 0.0));
-    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v);
     return builder.CreateSelect(le0, ConstantFP::get(fTy, 0.0), builder.CreateFMul(v, inv));
   };
   auto safe_fmax = [&](Value *a, Value *b) {
@@ -598,6 +604,11 @@ compile_ffp_vs(
     // eye-space position and normal derived above, the material and light
     // array from the uniforms block (float4 10 on), accumulation over the
     // host-packed enabled lights.
+    if (key->lighting_variant == 14) {
+      // O: air.compile_options fast-math-disable contract probe.
+      module.getOrInsertNamedMetadata("air.compile_options")
+          ->addOperand(MDTuple::get(context, {MDString::get(context, "air.compile.fast_math_disable")}));
+    }
     Value *mat_diffuse = load_u(10), *mat_ambient = load_u(11), *mat_specular = load_u(12), *mat_emissive = load_u(13);
     Value *mat_misc = load_u(14);
     Value *mat_power = builder.CreateExtractElement(mat_misc, builder.getInt32(0));
@@ -642,7 +653,7 @@ compile_ffp_vs(
       acc_diffuse_acc = builder.CreateFAdd(
           acc_diffuse_acc, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
     }
-    const int lv_max_lights = lv == 1 ? 0 : (lv == 2 ? 1 : 8);
+    const int lv_max_lights = lv == 1 ? 0 : (lv == 2 || lv == 8 ? 1 : (lv == 9 ? 2 : (lv == 10 ? 4 : 8)));
     const bool lv_dir_only = lv == 2 || lv == 3;
     const bool lv_no_spot = lv >= 2 && lv <= 4;
     const bool lv_spot_pow1 = lv == 5;
@@ -653,10 +664,25 @@ compile_ffp_vs(
       Value *l_diffuse = load_u(16 + light_i * 7);
       Value *l_specular = load_u(16 + light_i * 7 + 1);
       Value *l_ambient = load_u(16 + light_i * 7 + 2);
+      if (lv == 16) {
+        // B2: light color uniforms -> immediates (preload-volume probe).
+        l_diffuse = splat4(context, 1.f, 1.f, 1.f, 1.f);
+        l_specular = splat4(context, 0.f, 0.f, 0.f, 0.f);
+        l_ambient = splat4(context, 0.f, 0.f, 0.f, 0.f);
+      }
       Value *l_pos = load_u(16 + light_i * 7 + 3);
       Value *l_dir = load_u(16 + light_i * 7 + 4);
       Value *l_att = load_u(16 + light_i * 7 + 5);
       Value *l_spot = load_u(16 + light_i * 7 + 6);
+      if (lv == 17) {
+        // C2: load every light uniform and sum, no lighting math.
+        Value *sum = builder.CreateFAdd(
+            builder.CreateFAdd(l_diffuse, l_ambient),
+            builder.CreateFMul(src_diffuse, splat4(context, 0.0625f, 0.0625f, 0.0625f, 0.f)));
+        acc_diffuse_acc = builder.CreateSelect(
+            light_enabled, builder.CreateFAdd(acc_diffuse_acc, sum), acc_diffuse_acc);
+        continue;
+      }
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
       Value *to_light = builder.CreateFSub(l_pos, eye_pos);
@@ -676,24 +702,26 @@ compile_ffp_vs(
       att_point = builder.CreateSelect(in_range, att_point, ConstantFP::get(fTy, 0.0));
       Value *att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
                                : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
-      // Spot cone: smooth falloff between the inner and outer cosines
-      // (the host pre-halves and pre-cosines theta and phi).
-      Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
-      Value *cos_angle = dot3(builder.CreateFNeg(L), normalize3(l_dir));
-      Value *cos_theta = builder.CreateExtractElement(l_spot, builder.getInt32(0));
-      Value *cos_phi = builder.CreateExtractElement(l_spot, builder.getInt32(1));
-      Value *falloff = builder.CreateExtractElement(l_att, builder.getInt32(3));
-      Value *spot_t =
-          builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
-      spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
-      Value *spot_pow = lv_spot_pow1 ? spot_t
-                                     : air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, lv_fast_pow);
-      Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
-      Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
-      Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
-      spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
-      if (!lv_no_spot)
-        att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
+      if (lv != 15) {
+        // Spot cone: smooth falloff between the inner and outer cosines
+        // (the host pre-halves and pre-cosines theta and phi).
+        Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
+        Value *cos_angle = dot3(builder.CreateFNeg(L), normalize3(l_dir));
+        Value *cos_theta = builder.CreateExtractElement(l_spot, builder.getInt32(0));
+        Value *cos_phi = builder.CreateExtractElement(l_spot, builder.getInt32(1));
+        Value *falloff = builder.CreateExtractElement(l_att, builder.getInt32(3));
+        Value *spot_t =
+            builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
+        spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
+        Value *spot_pow = lv_spot_pow1 ? spot_t
+                                       : air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, lv_fast_pow);
+        Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
+        Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
+        Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
+        spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
+        if (!lv_no_spot)
+          att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
+      }
       Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
       Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
@@ -703,7 +731,14 @@ compile_ffp_vs(
           ),
           att4
       );
-      Value *next_diff = builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
+      Value *next_diff;
+      if (lv == 12) {
+        // I: scalar att-mask accumulate, no v4 select chain.
+        Value *mask = builder.CreateSelect(light_enabled, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
+        next_diff = builder.CreateFAdd(acc_diffuse_acc, builder.CreateFMul(contrib, builder.CreateVectorSplat(4, mask)));
+      } else {
+        next_diff = builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
+      }
       Value *next_spec = acc_specular_acc;
       if ((key->lighting_key & 4u) && !(lv >= 2 && lv <= 5)) {
         Value *view_dir = (key->lighting_key & 16u)
@@ -732,7 +767,7 @@ compile_ffp_vs(
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
-      Value *out = UndefValue::get(float4Ty);
+      Value *out = lv == 18 ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
       for (unsigned i = 0; i < 4; i++) {
         Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
         Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
