@@ -233,7 +233,7 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 18;
+static constexpr uint32_t kD9ShaderCacheEpoch = 19;
 
 uint32_t
 d9_shader_cache_epoch() {
@@ -481,7 +481,7 @@ compile_ffp_to_function(
     bool point_sprite, bool point_scale, uint32_t vertex_blend, uint32_t texgen_key, uint32_t texcoord_index_key,
     uint32_t sampler_kind_key, bool flat_shading, bool point_size_per_vertex, bool decl_has_diffuse, int ps_fog_mode,
     bool ps_fog_coord_w, uint32_t alpha_func, bool emit_sample_mask, uint32_t unorm_snap_mask,
-    uint32_t diag_varying_mode, const char *kind
+    uint32_t diag_varying_mode, const char *kind, uint32_t lighting_variant = 0
 ) {
   WMT::Reference<WMT::Function> function;
   DXSO_SHADER_FFP_KEY_DATA key{};
@@ -511,6 +511,7 @@ compile_ffp_to_function(
   key.emit_sample_mask = emit_sample_mask ? 1u : 0u;
   key.point_size_per_vertex = point_size_per_vertex ? 1u : 0u;
   key.diag_varying_mode = diag_varying_mode;
+  key.lighting_variant = lighting_variant;
   // The fog and alpha-test axes ride the same chain arguments the
   // bytecode variants use rather than growing the key struct.
   DXSO_SHADER_PS_FOG_DATA fog_arg{};
@@ -619,9 +620,9 @@ compile_ffp_to_function(
 bool
 d9_ffp_bisect_compile(
     const D9FfpBisectSnapshot &snap, int step, WMT::Reference<WMT::Function> &out_vs,
-    WMT::Reference<WMT::Function> &out_ps
+    WMT::Reference<WMT::Function> &out_ps, uint32_t lighting_variant
 ) {
-  if (!snap.present || !snap.device || step < 1 || step > 5)
+  if (!snap.present || !snap.device || step < 1 || step > 6)
     return false;
   // Single-axis reductions (not cumulative): each step changes exactly
   // one axis from the original pair, so the first ok step names the
@@ -667,7 +668,7 @@ d9_ffp_bisect_compile(
         false /*point_sprite: PS axis*/, snap.point_scale, snap.vertex_blend, snap.texgen_key,
         snap.texcoord_index_key, 0 /*sampler_kind_key: PS axis*/, false /*flat_shading: PS axis*/,
         snap.point_size_per_vertex, snap.decl_has_diffuse, -1 /*ps_fog_mode*/, false, 8,
-        false /*emit_sample_mask*/, 0 /*unorm_snap_mask*/, diag_mode, "vs-bisect"
+        false /*emit_sample_mask*/, 0 /*unorm_snap_mask*/, diag_mode, "vs-bisect", lighting_variant
     );
     if (!out_vs)
       return false;
