@@ -797,8 +797,11 @@ struct DXSO_SHADER_FFP_KEY_DATA {
      (ffp-light): 0/F = full lighting air.pow (default), 1/A = ambient
      only (+ diffuse floor so hasDiff=0 draws stay visible), 2/B = one
      directional diffuse, 3/C = eight directional diffuse, 4/D = point+
-     directional no spot, 5/E = + spot with pow=1, 7/G = full lighting
-     fast_pow control. Append-only tail; hashed with the whole key. */
+     directional no spot, 5/E = + spot with pow=1, 7/G = full lighting fast_pow control, 8/9/10 M1/M2/M4 full-type
+     1/2/4 lights, 11 H non-fast rsqrt, 12 I scalar-mask accumulate,
+     13 J no zero-guard select, 14 O compile_options, 15 D' spot
+     emission skipped, 16 B2 light-color immediates, 17 C2 load-sum
+     only, 18 K saturate zero-init. All single-axis, emission-time. Append-only tail; hashed with the whole key. */
   uint32_t lighting_variant;
 };
 
