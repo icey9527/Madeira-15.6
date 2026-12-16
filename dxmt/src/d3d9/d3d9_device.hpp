@@ -393,6 +393,24 @@ public:
   // implicit chain) and IDirect3DSwapChain9::GetFrontBufferData (each
   // additional chain reads its own backbuffer).
   HRESULT frontBufferReadback(class MTLD3D9SwapChain *chain, IDirect3DSurface9 *pDestSurface);
+  // Epoch22 black-frame variant rotation, driven by the swapchain Present.
+  // diagPresentPlan is called once per Present (before the present chunk):
+  // it starts the rotation at present 60, says whether this present owes an
+  // rt-stat readback (window first/last frame), and names the variant the
+  // frame just drawn ran under. diagPresentResult consumes the readback's
+  // non-black permille x10 (-1 = readback unavailable) at a window end and
+  // advances or latches. diagFullscreenClear injects the fullscreen-red
+  // probe's clear after the draws drained, before the rt-stat.
+  struct DiagPresentPlan {
+    uint32_t variant = 0;
+    uint32_t window_frame = 0;
+    bool active = false;
+    bool do_rt_stat = false;
+    bool window_end = false;
+  };
+  DiagPresentPlan diagPresentPlan(uint64_t presentation_count);
+  void diagPresentResult(const DiagPresentPlan &plan, int32_t nonblack_permille_x10);
+  void diagFullscreenClear();
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
@@ -934,6 +952,10 @@ public:
     obj_handle_t override_ib_buffer = 0;
     uint64_t override_ib_offset = 0;
     D3DFORMAT override_ib_format = D3DFMT_UNKNOWN;
+    // Epoch22 diag variant frozen at queue time (frame-level rotation is
+    // Present-driven; a draw queued before the Present that advances the
+    // window must keep the variant its frame was recorded under).
+    uint8_t diag_variant = 0;
     // Pending-clear does not ride on the BatchedDraw; it's emitted as
     // a standalone Clear chunk by flushOpenWork's drainPendingClear and
     // folded into the first surviving Render encoder by the dxmt_context
@@ -1059,6 +1081,7 @@ public:
     int stencil_ref = -1;
     int fill_mode = -1;
     int cull_mode = -1;
+    int winding = -1;
     int depth_clip_mode = -1;
     uint32_t depth_bias_bits = 0xFFFFFFFFu;
     uint32_t slope_scale_bits = 0xFFFFFFFFu;
@@ -1107,6 +1130,7 @@ private:
   // FlushDrawBatch + chunk->emitcc pattern; see PendingOpRef comment
   // above for the design alignment with d3d11 EmitOP / wined3d CS.
   void QueueBatchedDraw(BatchedDraw &&draw);
+  void diagFirstDrawCensus(BatchedDraw &draw);
   void QueueBlitOp(PendingBlitOp &&op);
   // Software-VP draw gate. Returns true when the currently bound vertex
   // shader references the extended constant file (c256..) while the device is
@@ -1225,6 +1249,10 @@ private:
     //     for a non-POSITIONT draw; a POSITIONT draw packs the raw plane, and
     //     the vertex declaration that decides this is not on the pod snapshot.
     uint32_t ffp_texcoord_width_key = 0;
+    // Epoch22: the diag variant rewrites packed constants (stage0 constant
+    // colour, stage0 texcoord matrix), so a same-pod hit across a variant
+    // boundary would reuse the previous variant's bytes.
+    uint32_t diag_variant = 0xFFFFFFFFu;
     bool ds_bound = false;
     bool pos_transformed = false;
     std::array<D9ResolvedDraw::ResolvedConstUpload, 10> uploads = {};
@@ -1249,6 +1277,9 @@ private:
     D3DFORMAT up_ib_format = D3DFMT_UNKNOWN;
     D3DPRIMITIVETYPE primitive_type = D3DPT_TRIANGLELIST;
     BatchedDraw::Type draw_type = BatchedDraw::kNonIndexed;
+    // Epoch22: cluster hits must not swallow a variant change (PSO, DSSO,
+    // sampler and view all fork on the variant).
+    uint32_t diag_variant = 0xFFFFFFFFu;
     // Cached resolved fields (cluster-stable subset of BatchedDraw).
     obj_handle_t resolved_pso = 0;
     D3D9PsoCompileTask *resolved_pso_task = nullptr;
@@ -1434,6 +1465,17 @@ private:
   // Level; CheckDeviceState carries their answer instead.
   enum class DeviceState : uint8_t { Ok, Lost, NotReset };
   std::atomic<DeviceState> m_deviceState{DeviceState::Ok};
+  // Epoch22 diag rotation state. m_diagVariant is read on the calling
+  // thread (QueueBatchedDraw freeze, Clear) and written by Present; the
+  // rest is Present-thread only. m_diagActive gates the one-shot first-draw
+  // census; m_diagFirstDrawLogged makes it once per device.
+  std::atomic<uint32_t> m_diagVariant{0};
+  std::atomic<bool> m_diagActive{false};
+  std::atomic<bool> m_diagFirstDrawLogged{false};
+  bool m_diagStarted = false;
+  bool m_diagDone = false;
+  uint32_t m_diagWindowFrame = 0;
+  int32_t m_diagPermille[kDiagCount] = {};
   // Live count of app-created D3DPOOL_DEFAULT resources. Bumped by
   // every public Create* that returns a DEFAULT-pool resource; the
   // resource's leaf dtor decrements (each leaf carries an m_isLosable

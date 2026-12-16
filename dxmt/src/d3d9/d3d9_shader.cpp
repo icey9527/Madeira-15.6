@@ -233,7 +233,7 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 21;
+static constexpr uint32_t kD9ShaderCacheEpoch = 22;
 
 uint32_t
 d9_shader_cache_epoch() {

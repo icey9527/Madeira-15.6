@@ -6604,6 +6604,103 @@ MTLD3D9Device::EndScene() {
   flushOpenWork();
   return D3D_OK;
 }
+
+// Epoch22 black-frame variant rotation (see d3d9_diag.hpp for the table).
+// Present-thread state machine: 30-present windows, rt-stat on window frame
+// 0 and 29, first non-black candidate latches. The variant itself is atomic
+// because QueueBatchedDraw/Clear read it on the calling thread.
+MTLD3D9Device::DiagPresentPlan
+MTLD3D9Device::diagPresentPlan(uint64_t presentation_count) {
+  DiagPresentPlan plan;
+  plan.variant = m_diagVariant.load(std::memory_order_relaxed);
+  static const bool enabled = env::getEnvVar("MADEIRA_DIAG22") != "0";
+  if (!enabled || m_diagDone)
+    return plan;
+  if (!m_diagStarted) {
+    if (presentation_count < 60)
+      return plan;
+    m_diagStarted = true;
+    m_diagWindowFrame = 0;
+    for (auto &v : m_diagPermille)
+      v = -1;
+    m_diagVariant.store(0, std::memory_order_relaxed);
+    m_diagActive.store(true, std::memory_order_relaxed);
+    std::string table;
+    for (uint32_t v = 0; v < kDiagCount; ++v)
+      table += str::format(v ? " " : "", v, ":", diag22_traits(v).name, diag22_traits(v).candidate ? "*" : "");
+    Logger::warn(str::format(
+        "[diag22] rotation start present=", presentation_count, " window=30 variants(*=candidate) ", table
+    ));
+    plan.variant = 0;
+  }
+  plan.active = true;
+  plan.window_frame = m_diagWindowFrame;
+  plan.do_rt_stat = m_diagWindowFrame == 0 || m_diagWindowFrame == 29;
+  plan.window_end = m_diagWindowFrame == 29;
+  return plan;
+}
+
+void
+MTLD3D9Device::diagPresentResult(const DiagPresentPlan &plan, int32_t nonblack_permille_x10) {
+  if (!plan.active || m_diagDone)
+    return;
+  if (!plan.window_end) {
+    ++m_diagWindowFrame;
+    return;
+  }
+  const Diag22Traits &tr = diag22_traits(plan.variant);
+  m_diagPermille[plan.variant] = nonblack_permille_x10;
+  // >0.05% non-black pixels: a black clear with dead geometry reads 0, any
+  // live scene geometry clears this bar by orders of magnitude.
+  const bool nonblack = nonblack_permille_x10 > 5;
+  Logger::warn(str::format(
+      "[diag22] window-end variant=", plan.variant, " ", tr.name, " nonblack-permille-x10=", nonblack_permille_x10,
+      " candidate=", tr.candidate ? 1 : 0, " verdict=", nonblack ? "NONBLACK" : "black"
+  ));
+  auto summary = [this]() {
+    std::string out;
+    for (uint32_t v = 0; v < kDiagCount; ++v) {
+      if (m_diagPermille[v] < 0)
+        continue;
+      out += str::format(v ? " " : "", v, ":", diag22_traits(v).name, "=", m_diagPermille[v]);
+    }
+    return out;
+  };
+  if (nonblack && tr.candidate) {
+    m_diagDone = true;
+    m_diagActive.store(false, std::memory_order_relaxed);
+    Logger::warn(str::format(
+        "[diag22] LATCH variant=", plan.variant, " ", tr.name, " for session; summary(permille-x10) ", summary()
+    ));
+    return;
+  }
+  if (plan.variant + 1 >= kDiagCount) {
+    m_diagDone = true;
+    m_diagActive.store(false, std::memory_order_relaxed);
+    m_diagVariant.store(0, std::memory_order_relaxed);
+    Logger::warn(str::format("[diag22] EXHAUSTED no candidate latched, back to baseline; summary ", summary()));
+    return;
+  }
+  m_diagVariant.store(plan.variant + 1, std::memory_order_relaxed);
+  m_diagWindowFrame = 0;
+  Logger::warn(str::format(
+      "[diag22] advance variant=", plan.variant + 1, " ", diag22_traits(plan.variant + 1).name
+  ));
+}
+
+void
+MTLD3D9Device::diagFullscreenClear() {
+  // Fullscreen-red probe: stage a red target clear on the currently bound
+  // RT0 and drain it now, after the frame's draws. If this readback is not
+  // red, the clear/present path itself drops the frame.
+  m_pendingClear.color_valid = true;
+  m_pendingClear.color[0] = 1.0;
+  m_pendingClear.color[1] = 0.0;
+  m_pendingClear.color[2] = 0.0;
+  m_pendingClear.color[3] = 1.0;
+  flushOpenWork();
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
@@ -6627,14 +6724,23 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   if (Count != 0 && pRects == nullptr)
     Count = 0;
 
+  // Epoch22 red-clear probe: force the target clear red, keep Z/stencil.
+  if (diag22_traits(m_diagVariant.load(std::memory_order_relaxed)).red_clear && (Flags & D3DCLEAR_TARGET))
+    Color = 0xFFFF0000u;
   { static unsigned madeira_clear_logged;
     if (madeira_clear_logged < 64)
     {
       MTLD3D9Surface *rt0_log = m_renderTargets[0].ptr();
+      MTLD3D9Surface *ds_log = m_depthStencilSurface.ptr();
       madeira_clear_logged++;
-      Logger::warn(str::format("[d9-clear] flags=", Flags, " color=", (uint32_t)Color,
+      Logger::warn(str::format("[d9-clear] flags=", Flags, " color=0x", std::hex, (uint32_t)Color, std::dec,
+          " z=", Z, " stencil=", Stencil,
           " rects=", Count, " rt0=", rt0_log ? rt0_log->desc().Width : 0, "x",
-          rt0_log ? rt0_log->desc().Height : 0, " vp=", m_viewport.Width, "x", m_viewport.Height));
+          rt0_log ? rt0_log->desc().Height : 0,
+          " ds=", ds_log ? ds_log->desc().Width : 0, "x", ds_log ? ds_log->desc().Height : 0,
+          " dsFmt=", ds_log ? (uint32_t)ds_log->desc().Format : 0,
+          " vp=", m_viewport.Width, "x", m_viewport.Height,
+          " diagVariant=", m_diagVariant.load(std::memory_order_relaxed)));
     }
   }
   MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
@@ -8096,8 +8202,168 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
 #endif
 }
 
+
+// Epoch22 one-shot census on the first draw queued after the rotation
+// starts: the suspects a variant table cannot separate on its own -- vertex
+// data actually zero, WVP degenerate, tex0 mirror black / alpha 0 (BC decode,
+// MANAGED upload, AUTOGENMIPMAP), and the live stage0/sampler/render state.
+void
+MTLD3D9Device::diagFirstDrawCensus(BatchedDraw &draw) {
+  const dxmt::D9EncodingState &pod = *draw.pod_snapshot;
+  const DWORD *rs = pod.render_states->v;
+  const DWORD *tss0 = pod.texture_stage_states->v[0];
+  const DWORD *samp0 = pod.sampler_states->v[0];
+  Logger::warn(str::format(
+      "[diag22-first] prim=", (uint32_t)draw.primitive_type, " count=", draw.vertex_or_index_count,
+      " start=", draw.start_vertex_or_index, " base=", draw.base_vertex,
+      " indexed=", draw.type == BatchedDraw::kIndexed ? 1 : 0,
+      " upVb=", draw.override_vb_buffer ? 1 : 0, " stride0=", m_streamStrides[0], " offset0=", m_streamOffsets[0],
+      " vp=", pod.viewport.Width, "x", pod.viewport.Height, " minZ=", pod.viewport.MinZ, " maxZ=", pod.viewport.MaxZ
+  ));
+  Logger::warn(str::format(
+      "[diag22-first] rs cull=", rs[D3DRS_CULLMODE], " zEnable=", rs[D3DRS_ZENABLE], " zWrite=", rs[D3DRS_ZWRITEENABLE],
+      " zFunc=", rs[D3DRS_ZFUNC], " alphaTest=", rs[D3DRS_ALPHATESTENABLE], " alphaFunc=", rs[D3DRS_ALPHAFUNC],
+      " alphaRef=", rs[D3DRS_ALPHAREF], " blend=", rs[D3DRS_ALPHABLENDENABLE], " srcBlend=", rs[D3DRS_SRCBLEND],
+      " dstBlend=", rs[D3DRS_DESTBLEND], " writeMask=0x", std::hex, rs[D3DRS_COLORWRITEENABLE], std::dec,
+      " lighting=", rs[D3DRS_LIGHTING], " colorVertex=", rs[D3DRS_COLORVERTEX], " fill=", rs[D3DRS_FILLMODE]
+  ));
+  Logger::warn(str::format(
+      "[diag22-first] tss0 colorOp=", tss0[D3DTSS_COLOROP], " colorArg1=", tss0[D3DTSS_COLORARG1],
+      " colorArg2=", tss0[D3DTSS_COLORARG2], " alphaOp=", tss0[D3DTSS_ALPHAOP],
+      " alphaArg1=", tss0[D3DTSS_ALPHAARG1], " alphaArg2=", tss0[D3DTSS_ALPHAARG2],
+      " ttFlags=", tss0[D3DTSS_TEXTURETRANSFORMFLAGS], " texcoordIndex=", tss0[D3DTSS_TEXCOORDINDEX],
+      " constant=0x", std::hex, tss0[D3DTSS_CONSTANT], std::dec,
+      " samp0 mag=", samp0[D3DSAMP_MAGFILTER], " min=", samp0[D3DSAMP_MINFILTER], " mip=", samp0[D3DSAMP_MIPFILTER],
+      " maxMipLevel=", samp0[D3DSAMP_MAXMIPLEVEL], " addrU=", samp0[D3DSAMP_ADDRESSU], " addrV=", samp0[D3DSAMP_ADDRESSV]
+  ));
+  if (pod.ffp) {
+    const float *w = pod.ffp->wvp;
+    Logger::warn(str::format(
+        "[diag22-first] wvp=[", w[0], ",", w[1], ",", w[2], ",", w[3], "][", w[4], ",", w[5], ",", w[6], ",", w[7],
+        "][", w[8], ",", w[9], ",", w[10], ",", w[11], "][", w[12], ",", w[13], ",", w[14], ",", w[15], "]"
+    ));
+    const float *tm = pod.ffp->tex_mats[0];
+    Logger::warn(str::format(
+        "[diag22-first] texMat0=[", tm[0], ",", tm[1], ",", tm[2], ",", tm[3], "][", tm[4], ",", tm[5], ",", tm[6],
+        ",", tm[7], "][", tm[8], ",", tm[9], ",", tm[10], ",", tm[11], "][", tm[12], ",", tm[13], ",", tm[14], ",",
+        tm[15], "]"
+    ));
+  }
+  // Declaration shape + first three vertices off the stream-0 host mirror.
+  int pos_off = -1, pos_type = -1, col_off = -1, uv_off = -1, uv_type = -1;
+  if (auto *decl = m_vertexDeclaration.ptr()) {
+    std::string elems;
+    for (UINT i = 0; i < decl->elementCount(); ++i) {
+      const D3DVERTEXELEMENT9 &e = decl->elements()[i];
+      if (e.Stream == 0xFF)
+        continue;
+      elems += str::format(
+          " [s", (uint32_t)e.Stream, " off", (uint32_t)e.Offset, " type", (uint32_t)e.Type, " usage",
+          (uint32_t)e.Usage, ".", (uint32_t)e.UsageIndex, "]"
+      );
+      if (e.Stream != 0)
+        continue;
+      if (e.Usage == D3DDECLUSAGE_POSITION && e.UsageIndex == 0) { pos_off = e.Offset; pos_type = e.Type; }
+      if (e.Usage == D3DDECLUSAGE_COLOR && e.UsageIndex == 0) col_off = e.Offset;
+      if (e.Usage == D3DDECLUSAGE_TEXCOORD && e.UsageIndex == 0) { uv_off = e.Offset; uv_type = e.Type; }
+    }
+    Logger::warn(str::format("[diag22-first] decl", elems));
+  }
+  if (auto *vb = m_vertexBuffers[0].ptr()) {
+    const uint8_t *base = static_cast<const uint8_t *>(vb->hostPointer());
+    const uint32_t stride = m_streamStrides[0];
+    Logger::warn(str::format(
+        "[diag22-first] vb0 size=", vb->size(), " host=", base ? 1 : 0, " stride=", stride
+    ));
+    if (base && stride > 0) {
+      for (uint32_t v = 0; v < 3; ++v) {
+        const size_t at = static_cast<size_t>(m_streamOffsets[0]) + static_cast<size_t>(v) * stride;
+        if (at + stride > vb->size())
+          break;
+        const uint8_t *vert = base + at;
+        float px = 0, py = 0, pz = 0, pw = 0, u = 0, vv = 0;
+        uint32_t diffuse = 0;
+        if (pos_off >= 0 && pos_type >= D3DDECLTYPE_FLOAT1 && pos_type <= D3DDECLTYPE_FLOAT4) {
+          const float *f = reinterpret_cast<const float *>(vert + pos_off);
+          px = f[0];
+          if (pos_type >= D3DDECLTYPE_FLOAT2) py = f[1];
+          if (pos_type >= D3DDECLTYPE_FLOAT3) pz = f[2];
+          if (pos_type >= D3DDECLTYPE_FLOAT4) pw = f[3];
+        }
+        if (col_off >= 0)
+          std::memcpy(&diffuse, vert + col_off, 4);
+        if (uv_off >= 0 && uv_type >= D3DDECLTYPE_FLOAT1 && uv_type <= D3DDECLTYPE_FLOAT4) {
+          const float *f = reinterpret_cast<const float *>(vert + uv_off);
+          u = f[0];
+          if (uv_type >= D3DDECLTYPE_FLOAT2) vv = f[1];
+        }
+        Logger::warn(str::format(
+            "[diag22-first] vert", v, " pos=(", px, ",", py, ",", pz, ",", pw, ") diffuse=0x", std::hex, diffuse,
+            std::dec, " uv=(", u, ",", vv, ")"
+        ));
+      }
+    }
+  }
+  // Tex0 identity + CPU-mirror census (MANAGED/SYSTEMMEM). A DEFAULT-pool
+  // texture has no mirror; the variant table covers that arm.
+  if (auto *tex = m_textures[0].ptr()) {
+    Logger::warn(str::format(
+        "[diag22-first] tex0 type=", (uint32_t)tex->commonTextureType(), " fmt=", (uint32_t)tex->d3dFormat(),
+        " lod=", tex->commonTextureLod(), " mipsDirty=", tex->mipsDirty() ? 1 : 0,
+        " pendingManaged=", tex->hasPendingManagedUpload() ? 1 : 0
+    ));
+    if (tex->commonTextureType() == D3DRTYPE_TEXTURE) {
+      auto *t2d = static_cast<MTLD3D9Texture *>(tex);
+      D3DSURFACE_DESC desc{};
+      t2d->GetLevelDesc(0, &desc);
+      Logger::warn(str::format(
+          "[diag22-first] tex0 desc ", desc.Width, "x", desc.Height, " levels=", t2d->levelCount(),
+          " pool=", (uint32_t)t2d->pool(), " usage=0x", std::hex, t2d->usage(), std::dec,
+          " mirror=", t2d->mirrorBase() ? 1 : 0
+      ));
+      if (const uint8_t *mirror = static_cast<const uint8_t *>(t2d->mirrorBase())) {
+        size_t bound = t2d->levelCount() > 1 ? t2d->mirrorOffset(1) : 0;
+        if (bound == 0)
+          bound = static_cast<size_t>(desc.Width) * desc.Height / 2;
+        const size_t samples = 65536;
+        const size_t step = bound > samples ? bound / samples : 1;
+        uint64_t nonzero = 0, sampled = 0;
+        for (size_t i = 0; i < bound; i += step) {
+          nonzero += mirror[i] != 0 ? 1 : 0;
+          ++sampled;
+        }
+        Logger::warn(str::format(
+            "[diag22-first] tex0 mirror bound=", bound, " sampled=", sampled, " nonzero=", nonzero,
+            " first16=0x", std::hex,
+            bound >= 8 ? *reinterpret_cast<const uint64_t *>(mirror) : 0ull, std::dec
+        ));
+        const bool fmt32 = desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8 ||
+                           desc.Format == D3DFMT_A8B8G8R8 || desc.Format == D3DFMT_X8B8G8R8;
+        if (fmt32 && bound >= 4) {
+          const size_t pixels = bound / 4;
+          const size_t pstep = pixels > 16384 ? pixels / 16384 : 1;
+          uint64_t a_nonzero = 0, rgb_nonzero = 0, psampled = 0;
+          for (size_t i = 0; i < pixels; i += pstep) {
+            const uint8_t *px = mirror + i * 4;
+            a_nonzero += px[3] != 0 ? 1 : 0;
+            rgb_nonzero += (px[0] | px[1] | px[2]) != 0 ? 1 : 0;
+            ++psampled;
+          }
+          Logger::warn(str::format(
+              "[diag22-first] tex0 mirror pixels sampled=", psampled, " alphaNonzero=", a_nonzero,
+              " rgbNonzero=", rgb_nonzero
+          ));
+        }
+      }
+    }
+  } else {
+    Logger::warn("[diag22-first] tex0 unbound");
+  }
+}
+
 void
 MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
+  draw.diag_variant = static_cast<uint8_t>(m_diagVariant.load(std::memory_order_relaxed));
   // Regenerate any bound AUTOGENMIPMAP texture's dirty mip chain before this
   // draw is pushed, so the mip-gen op precedes the draws that sample it in the
   // op stream (DXVK PrepareDraw shape). The hot path pays a single relaxed load
@@ -8383,6 +8649,9 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
     m_encShadowDirty = 0;
   }
   draw.pod_snapshot = m_encShadowLastSnap;
+  if (m_diagActive.load(std::memory_order_relaxed) &&
+      !m_diagFirstDrawLogged.exchange(true, std::memory_order_relaxed))
+    diagFirstDrawCensus(draw);
 #if MADEIRA_D9_DRAW_TRACE
   TraceBatchedDraw(draw);
 #endif
@@ -8778,6 +9047,13 @@ EmitCommonRenderSetup_d9(
   {
     auto fm = to_mtl_fill_mode(rs[D3DRS_FILLMODE]);
     auto cm = to_mtl_cull_mode(rs[D3DRS_CULLMODE]);
+    // Epoch22 probes: cull-none separates "winding/cull eats every triangle"
+    // from shading; flip-winding keeps the cull mode and only reverses the
+    // front-face sign, which localises a CW/CCW mapping inversion.
+    const Diag22Traits &diag_tr = diag22_traits(bd.diag_variant);
+    if (diag_tr.cull_none)
+      cm = WMTCullModeNone;
+    const WMTWinding winding = diag_tr.flip_winding ? WMTWindingCounterClockwise : WMTWindingClockwise;
     uint32_t db_bits = rs[D3DRS_DEPTHBIAS];
     uint32_t ss_bits = rs[D3DRS_SLOPESCALEDEPTHBIAS];
     // Only a pretransformed (RHW) draw with no live depth test escapes near/far
@@ -8798,6 +9074,7 @@ EmitCommonRenderSetup_d9(
     WMTDepthClipMode dcm =
         (res.resolved_position_transformed && !z_test_live) ? WMTDepthClipModeClamp : WMTDepthClipModeClip;
     if (s.fill_mode != static_cast<int>(fm) || s.cull_mode != static_cast<int>(cm) ||
+        s.winding != static_cast<int>(winding) ||
         s.depth_clip_mode != static_cast<int>(dcm) || s.depth_bias_bits != db_bits || s.slope_scale_bits != ss_bits) {
       float depth_bias;
       float slope_scale;
@@ -8814,12 +9091,13 @@ EmitCommonRenderSetup_d9(
       cmd.fill_mode = fm;
       cmd.cull_mode = cm;
       cmd.depth_clip_mode = dcm;
-      cmd.winding = WMTWindingClockwise;
+      cmd.winding = winding;
       cmd.depth_bias = depth_bias;
       cmd.scole_scale = slope_scale; // sic; typo in winemetal.h
       cmd.depth_bias_clamp = 0.0f;
       s.fill_mode = static_cast<int>(fm);
       s.cull_mode = static_cast<int>(cm);
+      s.winding = static_cast<int>(winding);
       s.depth_clip_mode = static_cast<int>(dcm);
       s.depth_bias_bits = db_bits;
       s.slope_scale_bits = ss_bits;
@@ -9626,6 +9904,14 @@ MTLD3D9Device::PackDrawConstants(
               row(r)[3] = row(r)[2];
         }
       }
+      // Epoch22 uv-center probe: collapse stage0 uv to the texture centre.
+      // Row-vector convention, so the constant term is row 3.
+      if (s == 0 && diag22_traits(bd.diag_variant).uv_center) {
+        std::memset(m, 0, sizeof(m));
+        m[12] = 0.5f;
+        m[13] = 0.5f;
+        m[15] = 1.0f;
+      }
       std::memcpy(ffp_base + 1152 + s * 64, m, sizeof(m));
     }
     // Vertex-blend companions (layout contract float4 104 + 4 per
@@ -9673,6 +9959,16 @@ MTLD3D9Device::PackDrawConstants(
     unpack(pod.render_states->v[D3DRS_TEXTUREFACTOR], &ps_consts[0]);
     for (uint32_t s = 0; s < 8; ++s)
       unpack(pod.texture_stage_states->v[s][D3DTSS_CONSTANT], &ps_consts[4 + s * 4]);
+    // Epoch22: stage0 CONSTANT becomes the probe colour -- magenta for the
+    // geometry probes, opaque white where only the alpha lane is forced.
+    {
+      const Diag22Traits &diag_tr = diag22_traits(bd.diag_variant);
+      if (diag_tr.color_mode == 3) {
+        ps_consts[4] = 1.0f; ps_consts[5] = 0.0f; ps_consts[6] = 1.0f; ps_consts[7] = 1.0f;
+      } else if (diag_tr.alpha_const1) {
+        ps_consts[4] = 1.0f; ps_consts[5] = 1.0f; ps_consts[6] = 1.0f; ps_consts[7] = 1.0f;
+      }
+    }
     // Bump-env constants (float4 9..16 the 2x2 matrices, 17..24 the
     // luminance scale and offset pairs); the stage states store raw
     // float bits in their DWORD slots.
@@ -9716,6 +10012,7 @@ MTLD3D9Device::PackDrawConstants(
   const_cache.vs_defs_key = vs_defs_key;
   const_cache.ps_defs_key = ps_defs_key;
   const_cache.ffp_texcoord_width_key = ffp_tcw_key;
+  const_cache.diag_variant = bd.diag_variant;
   const_cache.ds_bound = ds_bound;
   const_cache.pos_transformed = res.resolved_position_transformed;
   const_cache.uploads = res.resolved_const_uploads;
@@ -9736,6 +10033,7 @@ MTLD3D9Device::ResolveClusterState(
   const DWORD *rs = pod.render_states->v;
   const DWORD(*samp_states)[D3DSAMP_DMAPOFFSET + 1] = pod.sampler_states->v;
   const UINT *stream_freq = pod.stream_freq->v;
+  const Diag22Traits &diag_tr = diag22_traits(bd.diag_variant);
   const bool up_vb = bd.override_vb_buffer != 0;
   const bool up_ib = bd.override_ib_buffer != 0;
   const bool indexed = (bd.type == BatchedDraw::kIndexed);
@@ -10044,6 +10342,13 @@ MTLD3D9Device::ResolveClusterState(
     if (ffp_texgen_key != 0 && rs[D3DRS_NORMALIZENORMALS] != FALSE)
       ffp_texgen_key |= 1u << 24;
   }
+  // Epoch22: mip0-tt-off kills every texture transform; uv-center forces
+  // the stage0 transform on so the packed centre matrix applies even when
+  // the app left D3DTSS_TEXTURETRANSFORMFLAGS disabled.
+  if (diag_tr.mip0_tt_off)
+    ffp_tt_key = 0;
+  if (diag_tr.uv_center && ffp_vs && !res.resolved_position_transformed)
+    ffp_tt_key |= 1u;
   // Fixed-function point size: emit the [[point_size]] output for every
   // point-list draw. The size, clamp bounds and scale factors ride the
   // uniforms block (float4 8/9), so only the point-vs-nonpoint /
@@ -10206,6 +10511,8 @@ MTLD3D9Device::ResolveClusterState(
   if (alpha_func < D3DCMP_NEVER || alpha_func > D3DCMP_ALWAYS)
     alpha_func = D3DCMP_NEVER;
   bool alpha_test = rs[D3DRS_ALPHATESTENABLE] != FALSE && alpha_func != D3DCMP_ALWAYS;
+  if (diag_tr.alpha_test_off)
+    alpha_test = false;
   // POINTSPRITEENABLE only applies to point-list primitives; non-point
   // draws skip the variant so the cache doesn't explode on toggles.
   // D3DRS_POINTSPRITEENABLE default is FALSE so most apps never hit
@@ -10353,6 +10660,32 @@ MTLD3D9Device::ResolveClusterState(
       ffp_stages[s][0] = color_op | (alpha_op << 8) | (flags << 16);
       ffp_stages[s][1] = (carg1 & 0xFF) | ((carg2 & 0xFF) << 8) | ((carg0 & 0xFF) << 16);
       ffp_stages[s][2] = (aarg1 & 0xFF) | ((aarg2 & 0xFF) << 8) | ((aarg0 & 0xFF) << 16);
+    }
+  }
+  // Epoch22 stage0 combiner override. Single-stage isolation: stage1+ is
+  // disabled so a later MODULATE against a black texture cannot re-blacken
+  // the probe. tex-alpha1 keeps the original colour op/args and only forces
+  // the alpha lane, separating alpha discard/blend from black RGB.
+  if (ffp_ps && (diag_tr.color_mode != 0 || diag_tr.alpha_const1)) {
+    uint32_t color_op = ffp_stages[0][0] & 0xFFu;
+    uint32_t alpha_op = (ffp_stages[0][0] >> 8) & 0xFFu;
+    const uint32_t flags = (ffp_stages[0][0] >> 16) & 0xFFu;
+    if (diag_tr.color_mode != 0) {
+      color_op = D3DTOP_SELECTARG1;
+      const uint32_t carg = diag_tr.color_mode == 1 ? D3DTA_DIFFUSE
+                            : diag_tr.color_mode == 2 ? D3DTA_TEXTURE
+                                                      : D3DTA_CONSTANT;
+      ffp_stages[0][1] = carg | (D3DTA_CURRENT << 8) | (D3DTA_CURRENT << 16);
+    }
+    if (diag_tr.alpha_const1) {
+      alpha_op = D3DTOP_SELECTARG1;
+      ffp_stages[0][2] = D3DTA_CONSTANT | (D3DTA_CURRENT << 8) | (D3DTA_CURRENT << 16);
+    }
+    ffp_stages[0][0] = color_op | (alpha_op << 8) | (flags << 16);
+    for (uint32_t st = 1; st < 8; ++st) {
+      ffp_stages[st][0] = D3DTOP_DISABLE;
+      ffp_stages[st][1] = 0;
+      ffp_stages[st][2] = 0;
     }
   }
   // Table-fog coordinate: fog against eye-space w (1/position.w) when the
@@ -10520,6 +10853,10 @@ MTLD3D9Device::ResolveClusterState(
     pso_info.colors[i].pixel_format = fmt;
     const bool alpha_is_one = D3DFormatHasNoAlpha(rt->desc().Format);
     apply_blend_state_to_attachment(pso_info.colors[i], rs, rs[kColorWriteEnableRS[i]], dual_source, alpha_is_one);
+    if (diag_tr.blend_off)
+      pso_info.colors[i].blending_enabled = false;
+    if (bd.diag_variant == kDiagCombo)
+      pso_info.colors[i].write_mask = 15; // WMTColorWriteMaskAll
     // Disabled blending ignores all six operation/factor fields. Canonicalize
     // before both hashing and collision checks to share the same Metal PSO.
     static const bool canonical_blend = [] {
@@ -10796,6 +11133,10 @@ MTLD3D9Device::ResolveClusterState(
     // Shared with the VTF bind below (deriveSampleView) so a fixup-needing
     // format samples the same shape in a VS as in a PS.
     uint64_t view = deriveSampleView(rc, tex, samp_row);
+    // Epoch22 mip0 arm: pin the sampled view to level 0 (a black/empty
+    // AUTOGENMIPMAP chain or a SetLOD shift cannot hide level 0).
+    if (diag_tr.mip0_tt_off)
+      view = rc->checkViewUseMipRange(view, 0, 1);
     // Resolve the view's Metal handle now (encode thread; same
     // allocation as emit since both run inside this chunk). Kept for
     // the cluster cache + the per-encoder bind shadow; the fence-tracked
@@ -10817,6 +11158,11 @@ MTLD3D9Device::ResolveClusterState(
     WMTSamplerInfo sinfo = sampler_info_from_d3d9_state(
         samp_row, IsHardwarePCFDepthFormat(tex->d3dFormat()), IsMetalNonFilterableFormat(tex->d3dFormat())
     );
+    if (diag_tr.mip0_tt_off) {
+      sinfo.mip_filter = WMTSamplerMipFilterNotMipmapped;
+      sinfo.lod_min_clamp = 0.0f;
+      sinfo.lod_max_clamp = 0.0f;
+    }
     auto sampler = getOrCreateSampler(sinfo);
     if (sampler)
       res.resolved_frag_samplers[stage] = sampler->sampler_state.handle;
@@ -10825,6 +11171,13 @@ MTLD3D9Device::ResolveClusterState(
   // ---- DSSO + stencil ref ----
   if (ds) {
     WMTDepthStencilInfo ds_info = depth_stencil_info_from_d3d9_state(rs, /*dsAttached=*/true, ds_has_stencil);
+    if (diag_tr.depth_always) {
+      ds_info.depth_compare_function = WMTCompareFunctionAlways;
+      if (bd.diag_variant == kDiagCombo) {
+        ds_info.front_stencil.enabled = false;
+        ds_info.back_stencil.enabled = false;
+      }
+    }
     auto dsso = getOrCreateDSSO(ds_info);
     res.resolved_dsso = dsso.handle;
     res.resolved_stencil_ref = static_cast<uint8_t>(rs[D3DRS_STENCILREF] & 0xFF);
@@ -10917,6 +11270,7 @@ MTLD3D9Device::ResolveClusterState(
   resolve_cache.up_ib_format = bd.override_ib_format;
   resolve_cache.primitive_type = bd.primitive_type;
   resolve_cache.draw_type = bd.type;
+  resolve_cache.diag_variant = bd.diag_variant;
   resolve_cache.resolved_pso = res.resolved_pso;
   resolve_cache.resolved_pso_task = res.resolved_pso_task;
   resolve_cache.resolved_dsso = res.resolved_dsso;
@@ -11027,7 +11381,8 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
                      resolve_cache.ref_gen == m_encodeSideRefsGen && resolve_cache.ref_gen != 0 &&
                      resolve_cache.up_vb == up_vb && resolve_cache.up_ib == up_ib &&
                      resolve_cache.up_ib_format == bd.override_ib_format &&
-                     resolve_cache.primitive_type == bd.primitive_type && resolve_cache.draw_type == bd.type;
+                     resolve_cache.primitive_type == bd.primitive_type && resolve_cache.draw_type == bd.type &&
+                     resolve_cache.diag_variant == bd.diag_variant;
 
   if (cluster_hit) {
     // Cluster-stable resolved fields; copy from cache.
@@ -11362,7 +11717,8 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
   const bool ds_bound = res.resolved_ds_handle != 0;
   if (bd.pod_snapshot == const_cache.pod_ptr && const_cache.pod_ptr != nullptr &&
       const_cache.vs_defs_key == vs_defs_key && const_cache.ps_defs_key == ps_defs_key &&
-      const_cache.ffp_texcoord_width_key == ffp_tcw_key && const_cache.ds_bound == ds_bound &&
+      const_cache.ffp_texcoord_width_key == ffp_tcw_key && const_cache.diag_variant == bd.diag_variant &&
+      const_cache.ds_bound == ds_bound &&
       const_cache.pos_transformed == res.resolved_position_transformed) {
     res.resolved_const_uploads = const_cache.uploads;
   } else if (!PackDrawConstants(
