@@ -429,6 +429,20 @@ public:
   // Record rt as the frame surface if it is a backbuffer-sized
   // non-backbuffer surface; small RTs never replace the record.
   void noteFrameSurface(class MTLD3D9Surface *rt);
+  // PAL4 919c5e7: gameplay draws the whole scene into a 32x32 RT with a
+  // 1024x768 viewport; the full-size record goes stale and Present
+  // replays the loading frame. Track write stamps (diag present count)
+  // for the full record and for the last small RT drawn under a
+  // backbuffer-sized viewport, so Present can fall back to scaling the
+  // small RT (blurry but live) only while the full RT is stale.
+  IDirect3DSurface9 *lastSmallFrameRt0();
+  uint32_t fullFrameWriteStamp();
+  uint32_t smallFrameWriteStamp();
+  // Uncapped SetRenderTarget(0) size census for the pal4-diag window:
+  // the old [setrt] log capped at 256 during loading, hiding gameplay.
+  uint32_t setRtFullCount();
+  uint32_t setRtSmallCount();
+  uint32_t setRtFailCount();
   // PAL4 diagnostic: log + reset the per-frame draw census accumulated
   // in QueueBatchedDraw (FFP vs programmable, POSITIONT, RT0 identity).
   // Called by the swapchain Present at each mode boundary.
@@ -1781,6 +1795,9 @@ private:
   // alive even if the app unbinds and releases it before Present.
   // Cleared on Reset alongside the RT slots.
   Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
+  Com<class MTLD3D9Surface, false> m_lastSmallFrameRt0;
+  uint32_t m_fullFrameWriteStamp = 0, m_smallFrameWriteStamp = 0;
+  uint32_t m_setRtFull = 0, m_setRtSmall = 0, m_setRtFail = 0;
   // PAL4 diagnostic census (calling thread only, reset at Present).
   uint32_t m_diagDraws = 0, m_diagFfpVs = 0, m_diagProgVs = 0, m_diagFfpPs = 0, m_diagProgPs = 0;
   uint32_t m_diagPositionT = 0, m_diagPositionTOnRt = 0;
