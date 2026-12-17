@@ -784,31 +784,6 @@ struct DXSO_SHADER_FFP_KEY_DATA {
      enable keys the generated combiner; the mask word itself rides the tail,
      so an animated mask shares one variant. Inert on the vertex kind. */
   uint32_t emit_sample_mask;
-  /* Diagnostic varying layout for the PSO link-failure auto-bisect
-     (FFP+FFP pairs only; mixed bytecode pairs keep mode 0 so the full
-     legacy set still links). 0 = COLOR0..1, TEXCOORD0..7, FOG0 (the
-     historical order); 1 = TEXCOORD0..7 before COLOR0..1, FOG0
-     (mtld3d orders texcoord before color as a Metal shader-compiler
-     crash workaround); 2 = mode 1 reduced to COLOR0 + TEXCOORD0 only.
-     Append-only tail field; the host disk-cache digest hashes the
-     whole key payload, so each mode keys its own metallib. */
-  uint32_t diag_varying_mode;
-  /* VS lighting sub-variant for the PSO link-failure gradient
-     (ffp-light): 0/F = full lighting air.pow (default), 1/A = ambient
-     only (+ diffuse floor so hasDiff=0 draws stay visible), 2/B = one
-     directional diffuse, 3/C = eight directional diffuse, 4/D = point+
-     directional no spot, 5/E = + spot with pow=1, 7/G = full lighting fast_pow control, 8/9/10 M1/M2/M4 full-type
-     1/2/4 lights, 11 H non-fast rsqrt, 12 I scalar-mask accumulate,
-     13 J no zero-guard select, 14 O compile_options, 15 D' spot
-     emission skipped, 16 B2 light-color immediates, 17 C2 load-sum
-     only, 18 K saturate zero-init, 19 L1 constant color no lighting uniforms,
-     20 L2 one directional constant direction, 21 L3 no normalization,
-     22 L4 sqrt+div normalize, 23 L5 arithmetic masks not selects,
-     24 L6 no lighting uniforms, 25 U VS undef zero-init, 26 Bd uniform dir only,
-     27 Bc uniform color only, 28 Bs scalar loads, 29 Bl low slots,
-     30 Bn constant normal, 31 B0 uniform x0, 32 Bh half round-trip.
-     lighting_key bit 6 = zero enabled lights (default variant A). All single-axis, emission-time. Append-only tail; hashed with the whole key. */
-  uint32_t lighting_variant;
 };
 
 /* The TexBem / TexBemL / Bem per-stage D3DTSS_BUMPENV* constants (2x2

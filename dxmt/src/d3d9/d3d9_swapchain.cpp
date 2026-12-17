@@ -945,99 +945,19 @@ MTLD3D9SwapChain::Present(
   // consumed, so a frame that clears and presents still gets the wipe.
   m_device->FlushDrawBatch();
   m_device->flushOpenWork();
-  // Epoch22 black-frame variant rotation: Present drives the device-side
-  // state machine (30-present windows from present 60, first non-black
-  // candidate latches). The rt-stat readback runs on each window's first
-  // frame (clear + first draws under the new variant) and last frame (the
-  // verdict the rotation advances/latches on), reusing the epoch21
-  // GetRenderTargetData census shape.
-  // Epoch24: PAL4 binds its own 1024x768 RT0 and never copies to bb0;
-  // Present read bb0 (black). Copy bound RT0 into bb0 before present.
+  // PAL4 binds its own 1024x768 RT0 and never copies to bb0; Present
+  // reads bb0 (black). Copy bound RT0 into bb0 before present.
   if (!m_backBuffers.empty()) {
-    IDirect3DSurface9 *bound_rt0 = m_device->diagBoundRt0();
+    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
     if (bound_rt0 && bound_rt0 != m_backBuffers[0].ptr()) {
       static unsigned rt_copy_logs;
       HRESULT copy_hr = m_device->StretchRect(bound_rt0, nullptr, m_backBuffers[0].ptr(), nullptr, D3DTEXF_NONE);
       if (rt_copy_logs++ < 4)
-        Logger::warn(str::format("[diag24-rtcopy] present=", m_presentationCount, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec));
+        Logger::warn(str::format("[rt-copy] present=", m_presentationCount, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec));
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
     }
   }
-  const auto diag_plan = m_device->diagPresentPlan(m_presentationCount);
-  if (diag_plan.active && (diag_plan.window_frame == 0 || diag_plan.window_end)) {
-    IDirect3DSurface9 *rt0 = m_device->diagBoundRt0();
-    IDirect3DSurface9 *bb0 = m_backBuffers.empty() ? nullptr : m_backBuffers[0].ptr();
-    D3DSURFACE_DESC rd{}, bd{};
-    if (rt0) rt0->GetDesc(&rd);
-    if (bb0) bb0->GetDesc(&bd);
-    Logger::warn(str::format(
-        "[diag23-id] present=", m_presentationCount, " variant=", diag_plan.variant,
-        " rt0=", (const void *)rt0, " ", rd.Width, "x", rd.Height, " fmt=", (uint32_t)rd.Format,
-        " bb0=", (const void *)bb0, " ", bd.Width, "x", bd.Height, " fmt=", (uint32_t)bd.Format,
-        " same=", rt0 == bb0 ? 1 : 0
-    ));
-  }
-  if (diag_plan.active && diag22_traits(diag_plan.variant).fullscreen_red && !m_backBuffers.empty()) {
-    // Epoch23: clear the PRESENTED backbuffer directly (temporarily bind
-    // it), not whatever RT0 the app left bound. Epoch22 cleared bound RT0
-    // while rt-stat/Present used bb0, so a separated RT0 made the probe
-    // blind. Restore the app binding afterwards.
-    IDirect3DSurface9 *saved = m_device->diagBoundRt0();
-    if (saved != m_backBuffers[0].ptr())
-      m_device->SetRenderTarget(0, m_backBuffers[0].ptr());
-    m_device->diagFullscreenClear();
-    if (saved && saved != m_backBuffers[0].ptr())
-      m_device->SetRenderTarget(0, saved);
-  }
-  int32_t diag_permille_x10 = -1;
-  if (diag_plan.active && diag_plan.do_rt_stat && !m_backBuffers.empty() && bb_w > 0 && bb_h > 0) {
-    const D3DFORMAT fmt = m_params.BackBufferFormat;
-    const bool fmt32 = fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8B8G8R8 ||
-                       fmt == D3DFMT_X8B8G8R8;
-    IDirect3DSurface9 *dst = nullptr;
-    HRESULT hr = fmt32 ? m_device->CreateOffscreenPlainSurface(bb_w, bb_h, fmt, D3DPOOL_SYSTEMMEM, &dst, nullptr)
-                       : D3DERR_INVALIDCALL;
-    if (SUCCEEDED(hr) && dst)
-      hr = m_device->GetRenderTargetData(m_backBuffers[0].ptr(), dst);
-    D3DLOCKED_RECT lr{};
-    if (SUCCEEDED(hr) && dst)
-      hr = dst->LockRect(&lr, nullptr, D3DLOCK_READONLY);
-    if (SUCCEEDED(hr) && dst && lr.pBits && lr.Pitch >= (int)(bb_w * 4)) {
-      const uint8_t *base = static_cast<const uint8_t *>(lr.pBits);
-      auto px = [&](uint32_t x, uint32_t y) -> uint32_t {
-        uint32_t v;
-        std::memcpy(&v, base + (size_t)y * (size_t)lr.Pitch + (size_t)x * 4, 4);
-        return v;
-      };
-      uint64_t nonzero = 0;
-      for (uint32_t y = 0; y < bb_h; ++y)
-        for (uint32_t x = 0; x < bb_w; ++x)
-          nonzero += (px(x, y) & 0x00FFFFFFu) != 0 ? 1 : 0;
-      const uint64_t total = (uint64_t)bb_w * bb_h;
-      diag_permille_x10 = total ? (int32_t)(nonzero * 10000ull / total) : -1;
-      Logger::warn(str::format(
-          "[rt-stat] present=", m_presentationCount, " variant=", diag_plan.variant, " ",
-          diag22_traits(diag_plan.variant).name, " windowFrame=", diag_plan.window_frame,
-          " size=", bb_w, "x", bb_h, " fmt=", (uint32_t)fmt,
-          " nonblack=", nonzero, "/", total, " (", (double)nonzero * 100.0 / (double)total, "%)",
-          " center=0x", std::hex, px(bb_w / 2, bb_h / 2),
-          " tl=0x", px(0, 0), " tr=0x", px(bb_w - 1, 0),
-          " bl=0x", px(0, bb_h - 1), " br=0x", px(bb_w - 1, bb_h - 1), std::dec
-      ));
-      dst->UnlockRect();
-    } else {
-      Logger::warn(str::format(
-          "[rt-stat] readback failed present=", m_presentationCount, " variant=", diag_plan.variant,
-          " windowFrame=", diag_plan.window_frame, " size=", bb_w, "x", bb_h,
-          " fmt=", (uint32_t)fmt, " hr=0x", std::hex, (uint32_t)hr, std::dec
-      ));
-    }
-    if (dst)
-      dst->Release();
-  }
-  if (diag_plan.active)
-    m_device->diagPresentResult(diag_plan, diag_permille_x10);
   // Present hDestWindowOverride: retarget this frame to the override
   // window's presenter (created on first use), leaving the device
   // window's chain state untouched. wined3d hands the override window to

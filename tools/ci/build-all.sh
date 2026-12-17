@@ -938,7 +938,7 @@ stage_app() {
 
   # Force relink against freshly staged native archives: restored
   # DerivedData intermediates can satisfy Ld with a stale debug dylib
-  # (2026-12-16: PAL4 log had no [d9-cache]/[ffp-bisect] markers).
+  # (2026-12-16: PAL4 log had no [d9-cache] marker).
   touch app/Madeira/*.a 2>/dev/null || true
   DD="$R/ci-DD/Madeira-DD"
   # Debug for the test channel (symbols, assertions, readable crash logs),

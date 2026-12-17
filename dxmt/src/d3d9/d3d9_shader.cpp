@@ -480,8 +480,7 @@ compile_ffp_to_function(
     uint32_t texcoord_mask, uint32_t texcoord_transform_key, uint32_t fog_vertex_mode, bool range_fog, bool point_size,
     bool point_sprite, bool point_scale, uint32_t vertex_blend, uint32_t texgen_key, uint32_t texcoord_index_key,
     uint32_t sampler_kind_key, bool flat_shading, bool point_size_per_vertex, bool decl_has_diffuse, int ps_fog_mode,
-    bool ps_fog_coord_w, uint32_t alpha_func, bool emit_sample_mask, uint32_t unorm_snap_mask,
-    uint32_t diag_varying_mode, const char *kind, uint32_t lighting_variant = 0
+    bool ps_fog_coord_w, uint32_t alpha_func, bool emit_sample_mask, uint32_t unorm_snap_mask, const char *kind
 ) {
   WMT::Reference<WMT::Function> function;
   DXSO_SHADER_FFP_KEY_DATA key{};
@@ -510,8 +509,6 @@ compile_ffp_to_function(
   key.flat_shading = flat_shading ? 1u : 0u;
   key.emit_sample_mask = emit_sample_mask ? 1u : 0u;
   key.point_size_per_vertex = point_size_per_vertex ? 1u : 0u;
-  key.diag_varying_mode = diag_varying_mode;
-  key.lighting_variant = lighting_variant;
   // The fog and alpha-test axes ride the same chain arguments the
   // bytecode variants use rather than growing the key struct.
   DXSO_SHADER_PS_FOG_DATA fog_arg{};
@@ -566,7 +563,7 @@ compile_ffp_to_function(
   {
     // Rate-limited hit/miss accounting: first of each plus every 256th,
     // so a device log proves whether the disk cache served the FFP pair
-    // (stale-metallib suspect) without a line per variant.
+    // (stale-metallib suspect) without a line per compile.
     static std::atomic<uint32_t> s_ffp_hits{0};
     static std::atomic<uint32_t> s_ffp_misses{0};
     if (cacheable) {
@@ -615,87 +612,6 @@ compile_ffp_to_function(
   if (!function)
     Logger::err(std::string("FFP ") + kind + ": compile to AIR failed");
   return function;
-}
-
-bool
-d9_ffp_bisect_compile(
-    const D9FfpBisectSnapshot &snap, int step, WMT::Reference<WMT::Function> &out_vs,
-    WMT::Reference<WMT::Function> &out_ps, uint32_t lighting_variant
-) {
-  if (!snap.present || !snap.device || step < 1 || step > 6)
-    return false;
-  // Single-axis reductions (not cumulative): each step changes exactly
-  // one axis from the original pair, so the first ok step names the
-  // culprit. Step 1 texcoord-before-color varying reorder, step 2
-  // minimal varying set (COLOR0+TEXCOORD0), step 3 lighting off only
-  // (texcoord routing/transform/texgen/point state survive, unlike the
-  // old cumulative step 3 which also killed texcoord routing and left
-  // a black screen), step 4 alpha/epilogue off, step 5 texture stages
-  // off. Steps 1-2 reshape the varying interface, so they are
-  // FFP+FFP-pair only: a mixed bytecode side claims the full legacy
-  // set and must keep it (caller logs the skip).
-  const bool pair = snap.ffp_vs && snap.ffp_ps;
-  if (step <= 2 && !pair)
-    return false;
-  const uint32_t diag_mode = !pair ? 0u : (step == 2 ? 2u : (step == 1 ? 1u : 0u));
-  const bool no_light = step == 3;
-  const bool no_epilogue = step == 4;
-  const bool no_tex = step == 5;
-  if (snap.ffp_vs) {
-    std::vector<DXSO_IA_INPUT_ELEMENT> elements;
-    elements.reserve(snap.elements.size());
-    for (const auto &e : snap.elements) {
-      DXSO_IA_INPUT_ELEMENT elem{};
-      elem.reg = e.reg;
-      elem.slot = e.slot;
-      elem.aligned_byte_offset = e.aligned_byte_offset;
-      elem.format = e.format;
-      elem.step_function = e.step_function ? 1u : 0u;
-      elem.step_rate = e.step_rate;
-      elements.push_back(elem);
-    }
-    DXSO_SHADER_IA_INPUT_LAYOUT_DATA layout{};
-    layout.slot_mask = snap.layout_slot_mask;
-    layout.num_elements = static_cast<uint32_t>(elements.size());
-    layout.elements = elements.data();
-    layout.index_buffer_format = static_cast<DXSO_INDEX_BUFFER_FORMAT>(snap.layout_index_buffer_format);
-    layout.position_transformed = snap.layout_position_transformed;
-    layout.vs_float_const_count = snap.layout_vs_float_const_count;
-    out_vs = compile_ffp_to_function(
-        snap.device, 0, &layout, snap.has_diffuse, snap.has_texcoord0, snap.has_specular, 0, nullptr,
-        no_light ? 0u : snap.lighting_key, snap.texcoord_mask, snap.texcoord_transform_key,
-        no_epilogue ? 0u : snap.fog_vertex_mode, no_epilogue ? false : snap.range_fog, snap.point_size,
-        false /*point_sprite: PS axis*/, snap.point_scale, snap.vertex_blend, snap.texgen_key,
-        snap.texcoord_index_key, 0 /*sampler_kind_key: PS axis*/, false /*flat_shading: PS axis*/,
-        snap.point_size_per_vertex, snap.decl_has_diffuse, -1 /*ps_fog_mode*/, false, 8,
-        false /*emit_sample_mask*/, 0 /*unorm_snap_mask*/, diag_mode, "vs-bisect", lighting_variant
-    );
-    if (!out_vs)
-      return false;
-  }
-  if (snap.ffp_ps) {
-    uint32_t stages[8][3] = {};
-    std::memcpy(stages, snap.stages, sizeof(stages));
-    if (no_tex) {
-      std::memset(stages, 0, sizeof(stages));
-      stages[0][0] = 1; // D3DTOP_DISABLE: chain ends, diffuse passes through
-    }
-    // Minimal varyings drop FOG0, so fog is off from step 2 on a pair
-    // regardless of the epilogue step.
-    const bool no_fog = no_epilogue || diag_mode >= 2;
-    out_ps = compile_ffp_to_function(
-        snap.device, 1, nullptr, false, false, false, 2, stages,
-        no_tex ? 0u : (snap.specular_enable ? 4u : 0u), 0, 0, 0 /*fog_vertex_mode*/, false /*range_fog*/,
-        false /*point_size: VS axis*/, no_tex ? false : snap.point_sprite, false /*point_scale: VS axis*/, 0, 0, 0,
-        no_tex ? 0u : snap.sampler_kind_key, no_epilogue ? false : snap.flat_shading, false, false,
-        no_fog ? -1 : snap.fog_mode, no_fog ? false : snap.fog_coord_w,
-        no_epilogue ? 8u : snap.alpha_func, no_epilogue ? false : snap.emit_sample_mask,
-        no_epilogue ? 0u : snap.unorm_snap_mask, diag_mode, "ps-bisect"
-    );
-    if (!out_ps)
-      return false;
-  }
-  return true;
 }
 
 // Per-variant compile inputs, one struct per compile shape. Each is fully
@@ -917,8 +833,7 @@ D3D9FunctionCompileTask::compile(D3D9FfpVsVariant &v) {
       v.device, 0, &layout, v.has_diffuse, v.has_texcoord0, v.has_specular, 0, nullptr, v.lighting_key, v.texcoord_mask,
       v.texcoord_transform_key, v.fog_vertex_mode, v.range_fog, v.point_size, false, v.point_scale, v.vertex_blend,
       v.texgen_key, v.texcoord_index_key, 0, false, v.point_size_per_vertex, v.decl_has_diffuse, -1, false, 8,
-      false /*emit_sample_mask: VS never emits coverage*/, 0 /*unorm_snap_mask: VS writes no color*/,
-      0 /*diag_varying_mode*/, "vs"
+      false /*emit_sample_mask: VS never emits coverage*/, 0 /*unorm_snap_mask: VS writes no color*/, "vs"
   );
 }
 
@@ -927,7 +842,7 @@ D3D9FunctionCompileTask::compile(D3D9FfpPsVariant &v) {
   return compile_ffp_to_function(
       v.device, 1, nullptr, false, false, false, 2, v.stages, v.specular_enable ? 4u : 0u, 0, 0, 0 /*fog_vertex_mode*/,
       false /*range_fog*/, 0, v.point_sprite, false, 0, 0, 0, v.sampler_kind_key, v.flat_shading, false, false,
-      v.fog_mode, v.fog_coord_w, v.alpha_func, v.emit_sample_mask, v.unorm_snap_mask, 0 /*diag_varying_mode*/, "ps"
+      v.fog_mode, v.fog_coord_w, v.alpha_func, v.emit_sample_mask, v.unorm_snap_mask, "ps"
   );
 }
 

@@ -139,56 +139,30 @@ compile_ffp_vs(
   (void)clip_count_arg_idx;
   // The full legacy varying set, matching the bytecode-PS stub tail
   // (COLOR0..1, TEXCOORD0..7, FOG0) so any pixel shader links.
-  // diag_varying_mode (auto-bisect, FFP+FFP pairs only): 1 declares
-  // TEXCOORD0..7 before COLOR0..1 (mtld3d's texcoord-before-color
-  // Metal shader-compiler crash workaround); 2 additionally drops
-  // COLOR1 / TEXCOORD1..7 / FOG0, leaving COLOR0 + TEXCOORD0. The PS
-  // side mirrors the same mode; dropped outputs keep ~0u indices and
-  // their writes below are guarded on that.
-  const bool diag_tex_first = key->diag_varying_mode >= 1;
-  const bool diag_minimal = key->diag_varying_mode >= 2;
-  std::array<uint32_t, 2> oD_arg_idx{~0u, ~0u};
-  std::array<uint32_t, 8> oT_arg_idx;
-  oT_arg_idx.fill(~0u);
-  uint32_t oFog_arg_idx = ~0u;
-  auto define_color_outputs = [&]() {
-    for (int i = 0; i < 2; ++i) {
-      if (diag_minimal && i > 0)
-        continue;
-      oD_arg_idx[i] = sig.DefineOutput(
-          air::OutputVertex{
-              .user = "COLOR" + std::to_string(i),
-              .type = air::msl_float4,
-          }
-      );
-    }
-  };
-  auto define_texcoord_outputs = [&]() {
-    for (int i = 0; i < 8; ++i) {
-      if (diag_minimal && i > 0)
-        continue;
-      oT_arg_idx[i] = sig.DefineOutput(
-          air::OutputVertex{
-              .user = "TEXCOORD" + std::to_string(i),
-              .type = air::msl_float4,
-          }
-      );
-    }
-  };
-  if (diag_tex_first) {
-    define_texcoord_outputs();
-    define_color_outputs();
-  } else {
-    define_color_outputs();
-    define_texcoord_outputs();
-  }
-  if (!diag_minimal)
-    oFog_arg_idx = sig.DefineOutput(
+  std::array<uint32_t, 2> oD_arg_idx{};
+  std::array<uint32_t, 8> oT_arg_idx{};
+  for (int i = 0; i < 2; ++i) {
+    oD_arg_idx[i] = sig.DefineOutput(
         air::OutputVertex{
-            .user = "FOG0",
+            .user = "COLOR" + std::to_string(i),
             .type = air::msl_float4,
         }
     );
+  }
+  for (int i = 0; i < 8; ++i) {
+    oT_arg_idx[i] = sig.DefineOutput(
+        air::OutputVertex{
+            .user = "TEXCOORD" + std::to_string(i),
+            .type = air::msl_float4,
+        }
+    );
+  }
+  uint32_t oFog_arg_idx = sig.DefineOutput(
+      air::OutputVertex{
+          .user = "FOG0",
+          .type = air::msl_float4,
+      }
+  );
   // Note: Do NOT unconditionally emit BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
   // TANGENT0/BINORMAL0/DEPTH0 on POSITIONT FFP VS. Neither compile_ffp_ps nor
   // compile_dxso PS (after dropping unwritten stubs) claims them, and Metal
@@ -422,7 +396,7 @@ compile_ffp_vs(
     return builder.CreateFAdd(builder.CreateFAdd(x, y), z);
   };
   auto vec3 = [&](Value *x, Value *y, Value *z) {
-    Value *v = key->lighting_variant == 25 ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
+    Value *v = UndefValue::get(float4Ty);
     v = builder.CreateInsertElement(v, x, builder.getInt32(0));
     v = builder.CreateInsertElement(v, y, builder.getInt32(1));
     v = builder.CreateInsertElement(v, z, builder.getInt32(2));
@@ -433,31 +407,17 @@ compile_ffp_vs(
     // Zero-length guard mirrors wined3d's ffp_normalize: a degenerate
     // normal, a light coincident with the vertex, or a cancelled half-vector
     // must stay zero, not turn NaN via rsqrt(0).
-    if (key->lighting_variant == 21)
-      return v; // L3: no normalization at all
     Value *len2 = dot3(v, v);
-    if (key->lighting_variant == 22) {
-      // L4: sqrt + division instead of rsqrt.
-      Value *len = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, len2, false);
-      Value *inv = builder.CreateFDiv(ConstantFP::get(fTy, 1.0), len);
-      return builder.CreateFMul(v, builder.CreateVectorSplat(4, inv));
-    }
-    // H (11): non-fast rsqrt. J (13): no zero-guard select.
-    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2, key->lighting_variant != 11);
-    Value *scaled = builder.CreateFMul(v, builder.CreateVectorSplat(4, inv));
-    if (key->lighting_variant == 13)
-      return scaled;
     Value *is0 = builder.CreateFCmpOEQ(len2, ConstantFP::get(fTy, 0.0));
-    return builder.CreateSelect(is0, v, scaled);
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2);
+    return builder.CreateSelect(is0, v, builder.CreateFMul(v, builder.CreateVectorSplat(4, inv)));
   };
   auto safe_sqrt = [&](Value *v) {
     // Avoid air.fast_sqrt.f32 (rejected by iOS 15.6 AGXMetal13_3); compute
     // sqrt(v) = v * rsqrt(v) with a non-positive guard, using rsqrt which is
     // proven safe in dxso_compile.cpp.
-    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v, key->lighting_variant != 11);
-    if (key->lighting_variant == 13)
-      return builder.CreateFMul(v, inv);
     Value *le0 = builder.CreateFCmpOLE(v, ConstantFP::get(fTy, 0.0));
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v);
     return builder.CreateSelect(le0, ConstantFP::get(fTy, 0.0), builder.CreateFMul(v, inv));
   };
   auto safe_fmax = [&](Value *a, Value *b) {
@@ -601,8 +561,7 @@ compile_ffp_vs(
     fog_factor = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, fog_factor);
   }
 
-  Value *retval = key->lighting_variant == 25 ? (Value *)Constant::getNullValue(fn->getReturnType())
-                                               : (Value *)UndefValue::get(fn->getReturnType());
+  Value *retval = UndefValue::get(fn->getReturnType());
   retval = builder.CreateInsertValue(retval, pos, {0});
   // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
   (void)clip_pos;
@@ -613,62 +572,6 @@ compile_ffp_vs(
     // eye-space position and normal derived above, the material and light
     // array from the uniforms block (float4 10 on), accumulation over the
     // host-packed enabled lights.
-    if (key->lighting_variant == 19 || key->lighting_variant == 24) {
-      // L1/L6: lighting on, constant color, no lighting-uniform reads.
-      diffuse = splat4(context, 0.8f, 0.8f, 0.8f, 1.f);
-    } else if (key->lighting_variant == 20) {
-      // L2: one directional light, constant direction, material diffuse.
-      Value *md = load_u(10);
-      Value *lconst = splat4(context, 0.577f, 0.577f, -0.577f, 0.f);
-      Value *ndl = dot3(eye_normal, lconst);
-      ndl = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, ndl);
-      diffuse = builder.CreateFMul(md, builder.CreateVectorSplat(4, builder.CreateFAdd(ConstantFP::get(fTy, 0.25), builder.CreateFMul(ndl, ConstantFP::get(fTy, 0.75)))));
-      diffuse = builder.CreateInsertElement(diffuse, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
-    } else if (key->lighting_variant >= 26 && key->lighting_variant <= 32) {
-      // B sub-bisect (epoch19: B fail vs L2/C2 ok, lights=0): isolate
-      // which uniform read + math combo AGX rejects. All visible.
-      const uint32_t bv = key->lighting_variant;
-      Value *md = load_u(10);
-      Value *lconst = splat4(context, 0.577f, 0.577f, -0.577f, 0.f);
-      Value *dir = lconst;
-      Value *col = splat4(context, 1.f, 1.f, 1.f, 1.f);
-      Value *nrm = eye_normal;
-      if (bv == 26) { // Bd: uniform direction only, constant color
-        dir = normalize3(builder.CreateFNeg(load_u(20)));
-      } else if (bv == 27) { // Bc: constant direction, uniform color
-        col = load_u(16);
-      } else if (bv == 28) { // Bs: scalar per-component loads of dir+color
-        auto load_s = [&](uint32_t slot, uint32_t comp) {
-          return builder.CreateLoad(fTy, builder.CreateGEP(fTy, uEye, builder.getInt32((int)(slot * 4 + comp))));
-        };
-        dir = normalize3(builder.CreateFNeg(vec3(load_s(20, 0), load_s(20, 1), load_s(20, 2))));
-        col = vec3(load_s(16, 0), load_s(16, 1), load_s(16, 2));
-        col = builder.CreateInsertElement(col, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
-      } else if (bv == 29) { // Bl: low slots (3=color,4=dir) instead of 16/20
-        dir = normalize3(builder.CreateFNeg(load_u(4)));
-        col = load_u(3);
-      } else if (bv == 30) { // Bn: constant normal, uniform dir+color
-        nrm = lconst;
-        dir = normalize3(builder.CreateFNeg(load_u(20)));
-        col = load_u(16);
-      } else if (bv == 31) { // B0: uniform dir+color read, contribution x0, floor visible
-        dir = normalize3(builder.CreateFNeg(load_u(20)));
-        col = builder.CreateFMul(load_u(16), splat4(context, 0.f, 0.f, 0.f, 0.f));
-      } else if (bv == 32) { // Bh: half round-trip on uniform dir+color
-        auto *half4Ty = FixedVectorType::get(Type::getHalfTy(context), 4);
-        dir = normalize3(builder.CreateFNeg(builder.CreateFPExt(builder.CreateFPTrunc(load_u(20), half4Ty), float4Ty)));
-        col = builder.CreateFPExt(builder.CreateFPTrunc(load_u(16), half4Ty), float4Ty);
-      }
-      Value *ndl = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, dot3(nrm, dir));
-      Value *scale = builder.CreateVectorSplat(4, builder.CreateFAdd(ConstantFP::get(fTy, 0.25), builder.CreateFMul(ndl, ConstantFP::get(fTy, 0.75))));
-      diffuse = builder.CreateFMul(builder.CreateFMul(md, col), scale);
-      diffuse = builder.CreateInsertElement(diffuse, ConstantFP::get(fTy, 1.0), builder.getInt32(3));
-    } else {
-    if (key->lighting_variant == 14) {
-      // O: air.compile_options fast-math-disable contract probe.
-      module.getOrInsertNamedMetadata("air.compile_options")
-          ->addOperand(MDTuple::get(context, {MDString::get(context, "air.compile.fast_math_disable")}));
-    }
     Value *mat_diffuse = load_u(10), *mat_ambient = load_u(11), *mat_specular = load_u(12), *mat_emissive = load_u(13);
     Value *mat_misc = load_u(14);
     Value *mat_power = builder.CreateExtractElement(mat_misc, builder.getInt32(0));
@@ -697,83 +600,45 @@ compile_ffp_vs(
     // The previous form was a runtime loop over a float light count with
     // dynamically-indexed uniform loads and float4 phis; that shape is the
     // prime suspect for AGXMetal13_3 (iPadOS 15.6) rejecting the whole
-    // FFP pipeline with "Failed to materializeAll" when lighting is on
-    // (bisect step 3, lighting off, links). Reference FFP translators
-    // (mtld3d, DXVK, WineD3D) all emit straight-line per-light code with
-    // constant indices. Disabled lights contribute zero via select, so
-    // semantics match the loop bound exactly.
+    // FFP pipeline with "Failed to materializeAll" when lighting is on.
+    // Reference FFP translators (mtld3d, DXVK, WineD3D) all emit
+    // straight-line per-light code with constant indices. Disabled lights
+    // contribute zero via select, so semantics match the loop bound
+    // exactly. air.pow stays non-fast (explicit false below).
     Value *acc_diffuse_acc = acc_diffuse_init;
     Value *acc_specular_acc = acc_specular_init;
-    // Lighting gradient variant (ffp-light): see airconv_public.h.
     // Zero enabled lights (lighting_key bit 6, host-set): no light math
-    // at all, ambient+diffuse floor (variant A) by default. PAL4 proved
-    // lights=0 yet full lighting PSO fails on AGXMetal13_3; A links.
-    const uint32_t lv = key->lighting_variant ? key->lighting_variant
-                                              : ((key->lighting_key & 64u) ? 1u : 0u);
-    if (lv == 1) {
-      // A ambient-only: emissive + ambient*global (acc init) plus a
-      // diffuse floor; hasDiff=0 draws take color only from lighting,
-      // so pure ambient can be black when global ambient is zero.
-      // Epoch21: add a constant 0.25 RGB floor on top of 0.5*src_diffuse
-      // so even a black material/vertex source cannot render pure black
-      // (PAL4 epoch20: A PSO built, draws present, still black).
+    // at all, ambient+diffuse floor instead. PAL4 proved lights=0 yet
+    // full lighting PSO fails on AGXMetal13_3; the floor links.
+    const bool zero_lights = (key->lighting_key & 64u) != 0;
+    if (zero_lights) {
+      // Emissive + ambient*global (acc init) plus a diffuse floor;
+      // hasDiff=0 draws take color only from lighting, so pure ambient
+      // can be black when global ambient is zero. The constant 0.25 RGB
+      // floor on top of 0.5*src_diffuse means even a black
+      // material/vertex source cannot render pure black.
       acc_diffuse_acc = builder.CreateFAdd(
           acc_diffuse_acc, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
       acc_diffuse_acc = builder.CreateFAdd(acc_diffuse_acc, splat4(context, 0.25f, 0.25f, 0.25f, 0.f));
     }
-    const int lv_max_lights = lv == 1 ? 0 : (lv == 2 || lv == 8 ? 1 : (lv == 9 ? 2 : (lv == 10 ? 4 : 8)));
-    const bool lv_dir_only = lv == 2 || lv == 3;
-    const bool lv_no_spot = lv >= 2 && lv <= 4;
-    const bool lv_spot_pow1 = lv == 5;
-    const bool lv_fast_pow = lv == 7;
-    for (int light_i = 0; light_i < lv_max_lights; ++light_i) {
+    for (int light_i = 0; light_i < (zero_lights ? 0 : 8); ++light_i) {
       Value *light_enabled =
           builder.CreateFCmpOLT(ConstantFP::get(fTy, (double)light_i), light_count_f);
       Value *l_diffuse = load_u(16 + light_i * 7);
       Value *l_specular = load_u(16 + light_i * 7 + 1);
       Value *l_ambient = load_u(16 + light_i * 7 + 2);
-      if (lv == 16) {
-        // B2: light color uniforms -> immediates (preload-volume probe).
-        l_diffuse = splat4(context, 1.f, 1.f, 1.f, 1.f);
-        l_specular = splat4(context, 0.f, 0.f, 0.f, 0.f);
-        l_ambient = splat4(context, 0.f, 0.f, 0.f, 0.f);
-      }
       Value *l_pos = load_u(16 + light_i * 7 + 3);
       Value *l_dir = load_u(16 + light_i * 7 + 4);
       Value *l_att = load_u(16 + light_i * 7 + 5);
       Value *l_spot = load_u(16 + light_i * 7 + 6);
-      if (lv == 17) {
-        // C2: load every light uniform and sum, no lighting math.
-        Value *sum = builder.CreateFAdd(
-            builder.CreateFAdd(l_diffuse, l_ambient),
-            builder.CreateFMul(src_diffuse, splat4(context, 0.0625f, 0.0625f, 0.0625f, 0.f)));
-        acc_diffuse_acc = builder.CreateSelect(
-            light_enabled, builder.CreateFAdd(acc_diffuse_acc, sum), acc_diffuse_acc);
-        continue;
-      }
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
-      // Directional-only variants (B/C) skip point-light emission
-      // entirely, not just its select: unconditional point/spot math
-      // for directional lights is a prime materializeAll suspect.
-      Value *dist2 = ConstantFP::get(fTy, 0.0);
-      Value *dist = ConstantFP::get(fTy, 0.0);
-      Value *L_point = Constant::getNullValue(float4Ty);
-      if (!lv_dir_only) {
-        Value *to_light = builder.CreateFSub(l_pos, eye_pos);
-        dist2 = dot3(to_light, to_light);
-        dist = safe_sqrt(dist2);
-        L_point = normalize3(to_light);
-      }
+      Value *to_light = builder.CreateFSub(l_pos, eye_pos);
+      Value *dist2 = dot3(to_light, to_light);
+      Value *dist = safe_sqrt(dist2);
+      Value *L_point = normalize3(to_light);
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
-      Value *L;
-      if (lv == 23) {
-        Value *dm = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
-        L = builder.CreateFAdd(builder.CreateFMul(L_dirl, builder.CreateVectorSplat(4, dm)),
-                               builder.CreateFMul(L_point, builder.CreateVectorSplat(4, builder.CreateFSub(ConstantFP::get(fTy, 1.0), dm))));
-      } else {
-        L = lv_dir_only ? L_dirl : builder.CreateSelect(is_directional, L_dirl, L_point);
-      }
+      Value *L = builder.CreateSelect(is_directional, L_dirl, L_point);
       Value *a0 = builder.CreateExtractElement(l_att, builder.getInt32(0));
       Value *a1 = builder.CreateExtractElement(l_att, builder.getInt32(1));
       Value *a2 = builder.CreateExtractElement(l_att, builder.getInt32(2));
@@ -783,36 +648,24 @@ compile_ffp_vs(
       Value *range = builder.CreateExtractElement(l_pos, builder.getInt32(3));
       Value *in_range = builder.CreateFCmpOLE(dist, range);
       att_point = builder.CreateSelect(in_range, att_point, ConstantFP::get(fTy, 0.0));
-      Value *att;
-      if (lv == 23) {
-        Value *dm = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
-        att = builder.CreateFAdd(dm, builder.CreateFMul(builder.CreateFSub(ConstantFP::get(fTy, 1.0), dm), att_point));
-      } else {
-        att = lv_dir_only ? ConstantFP::get(fTy, 1.0)
-                          : builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
-      }
-      if (lv != 15 && !lv_dir_only) {
-        // Spot cone: smooth falloff between the inner and outer cosines
-        // (the host pre-halves and pre-cosines theta and phi).
-        Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
-        Value *cos_angle = dot3(builder.CreateFNeg(L), normalize3(l_dir));
-        Value *cos_theta = builder.CreateExtractElement(l_spot, builder.getInt32(0));
-        Value *cos_phi = builder.CreateExtractElement(l_spot, builder.getInt32(1));
-        Value *falloff = builder.CreateExtractElement(l_att, builder.getInt32(3));
-        Value *spot_t =
-            builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
-        spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
-        Value *spot_pow = lv_spot_pow1 ? spot_t
-                                       : air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, lv_fast_pow);
-        Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
-        Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
-        Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
-        spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
-        if (!lv_no_spot)
-          att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
-      }
-      Value *ndotl = lv == 23 ? air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, dot3(eye_normal, L))
-                              : safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
+      Value *att = builder.CreateSelect(is_directional, ConstantFP::get(fTy, 1.0), att_point);
+      // Spot cone: smooth falloff between the inner and outer cosines
+      // (the host pre-halves and pre-cosines theta and phi).
+      Value *is_spot = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 2.0));
+      Value *cos_angle = dot3(builder.CreateFNeg(L), normalize3(l_dir));
+      Value *cos_theta = builder.CreateExtractElement(l_spot, builder.getInt32(0));
+      Value *cos_phi = builder.CreateExtractElement(l_spot, builder.getInt32(1));
+      Value *falloff = builder.CreateExtractElement(l_att, builder.getInt32(3));
+      Value *spot_t =
+          builder.CreateFDiv(builder.CreateFSub(cos_angle, cos_phi), builder.CreateFSub(cos_theta, cos_phi));
+      spot_t = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, spot_t);
+      Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff, false);
+      Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
+      Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
+      Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
+      spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
+      att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
+      Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
       Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
           builder.CreateFAdd(
@@ -821,22 +674,16 @@ compile_ffp_vs(
           ),
           att4
       );
-      Value *next_diff;
-      if (lv == 12 || lv == 23) {
-        // I: scalar att-mask accumulate, no v4 select chain.
-        Value *mask = builder.CreateSelect(light_enabled, ConstantFP::get(fTy, 1.0), ConstantFP::get(fTy, 0.0));
-        next_diff = builder.CreateFAdd(acc_diffuse_acc, builder.CreateFMul(contrib, builder.CreateVectorSplat(4, mask)));
-      } else {
-        next_diff = builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
-      }
+      Value *next_diff =
+          builder.CreateSelect(light_enabled, builder.CreateFAdd(acc_diffuse_acc, contrib), acc_diffuse_acc);
       Value *next_spec = acc_specular_acc;
-      if ((key->lighting_key & 4u) && !(lv >= 2 && lv <= 5)) {
+      if (key->lighting_key & 4u) {
         Value *view_dir = (key->lighting_key & 16u)
                               ? normalize3(builder.CreateFNeg(eye_pos))
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
         Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
-        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, lv_fast_pow);
+        Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power, false);
         Value *lit = builder.CreateAnd(
             builder.CreateFCmpOGT(ndotl, ConstantFP::get(fTy, 0.0)),
             builder.CreateFCmpOGT(ndoth, ConstantFP::get(fTy, 0.0))
@@ -849,15 +696,14 @@ compile_ffp_vs(
         next_spec = builder.CreateFAdd(acc_specular_acc, scontrib);
       }
       acc_diffuse_acc = next_diff;
-      acc_specular_acc =
-          builder.CreateSelect(light_enabled, next_spec, acc_specular_acc);
+      acc_specular_acc = builder.CreateSelect(light_enabled, next_spec, acc_specular_acc);
     }
     Value *acc_diffuse = acc_diffuse_acc;
     Value *acc_specular = acc_specular_acc;
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
-      Value *out = (lv == 18 || lv == 25) ? (Value *)Constant::getNullValue(float4Ty) : (Value *)UndefValue::get(float4Ty);
+      Value *out = UndefValue::get(float4Ty);
       for (unsigned i = 0; i < 4; i++) {
         Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
         Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
@@ -869,8 +715,8 @@ compile_ffp_vs(
     // above one must not leak an alpha beyond one (wined3d and DXVK
     // both saturate it).
     Value *lit_alpha = builder.CreateExtractElement(saturate4v(src_diffuse), builder.getInt32(3));
-    if (lv == 1) {
-      // Epoch21 zero-light alpha floor: COLOR0.a came straight from
+    if (zero_lights) {
+      // Zero-light alpha floor: COLOR0.a came straight from
       // src_diffuse.a, which is 0 when the material/vertex alpha is
       // unset; an ALPHAFUNC=GREATER test then discards every fragment
       // (black screen with a healthy PSO and present). Floor to 1.
@@ -884,11 +730,9 @@ compile_ffp_vs(
     // accumulation would black out any combiner stage reading D3DTA_SPECULAR.
     if (key->lighting_key & 4u)
       specular = saturate4v(acc_specular);
-    }
   }
   retval = builder.CreateInsertValue(retval, diffuse, {oD_arg_idx[0]});
-  if (oD_arg_idx[1] != ~0u)
-    retval = builder.CreateInsertValue(retval, specular, {oD_arg_idx[1]});
+  retval = builder.CreateInsertValue(retval, specular, {oD_arg_idx[1]});
   // Fog mode 4: the fog factor is the vertex specular alpha, emitted on the
   // smooth oFog varying (written below) so it interpolates independently of the
   // flat-shaded specular color. The distance modes set fog_factor above.
@@ -996,8 +840,7 @@ compile_ffp_vs(
     }
     if (!v)
       v = splat4(context, 0.f, 0.f, 0.f, 1.f);
-    if (oT_arg_idx[i] != ~0u)
-      retval = builder.CreateInsertValue(retval, v, {oT_arg_idx[i]});
+    retval = builder.CreateInsertValue(retval, v, {oT_arg_idx[i]});
   }
   // FOG0 carries the vertex-fog value in x and the table (pixel) fog coordinate
   // in y. A pre-transformed draw with a fog decl attribute forwards that raw
@@ -1019,8 +862,7 @@ compile_ffp_vs(
     Value *fog_coord = builder.CreateExtractElement(clip_pos, builder.getInt32(2));
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
-  if (oFog_arg_idx != ~0u)
-    retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
+  retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
   (void)blendweight_element;
   (void)blendindices_element;
   (void)normal_element;
@@ -1112,72 +954,45 @@ compile_ffp_ps(
           .interpolation = air::Interpolation::center_no_perspective,
       }
   );
-  // diag_varying_mode mirrors the VS side exactly (auto-bisect,
-  // FFP+FFP pairs only): 1 claims TEXCOORD0..7 before COLOR0..1;
-  // 2 claims only TEXCOORD0 + COLOR0. Dropped claims keep ~0u indices;
-  // every use below substitutes a constant / TEXCOORD0 / no-fog.
-  const bool diag_tex_first = key->diag_varying_mode >= 1;
-  const bool diag_minimal = key->diag_varying_mode >= 2;
-  if (diag_minimal)
-    ps_fog_mode = -1; // FOG0 unclaimed: no fog blend can read it
-  uint32_t color0_arg_idx = ~0u;
-  uint32_t color1_arg_idx = ~0u;
-  uint32_t texcoord_arg_idx[8];
-  for (int i = 0; i < 8; ++i)
-    texcoord_arg_idx[i] = ~0u;
-  auto define_color_inputs = [&]() {
-    for (int i = 0; i < 2; ++i) {
-      if (diag_minimal && i > 0)
-        continue;
-      uint32_t idx = sig.DefineInput(
-          air::InputFragmentStageIn{
-              .user = "COLOR" + std::to_string(i),
-              .type = air::msl_float4,
-              // D3DSHADE_FLAT holds the colors at the first vertex's
-              // value; Metal's flat interpolation uses the same
-              // provoking vertex.
-              .interpolation = key->flat_shading != 0 ? air::Interpolation::flat : air::Interpolation::center_perspective,
-              .pull_mode = false,
-          }
-      );
-      if (i == 0)
-        color0_arg_idx = idx;
-      else
-        color1_arg_idx = idx;
-    }
-  };
-  auto define_texcoord_inputs = [&]() {
-    for (int i = 0; i < 8; ++i) {
-      if (diag_minimal && i > 0)
-        continue;
-      texcoord_arg_idx[i] = sig.DefineInput(
-          air::InputFragmentStageIn{
-              .user = "TEXCOORD" + std::to_string(i),
-              .type = air::msl_float4,
-              .interpolation = air::Interpolation::center_perspective,
-              .pull_mode = false,
-          }
-      );
-    }
-  };
-  if (diag_tex_first) {
-    define_texcoord_inputs();
-    define_color_inputs();
-  } else {
-    define_color_inputs();
-    define_texcoord_inputs();
-  }
-  uint32_t texcoord0_arg_idx = texcoord_arg_idx[0];
-  uint32_t fog0_arg_idx = ~0u;
-  if (!diag_minimal)
-    fog0_arg_idx = sig.DefineInput(
+  uint32_t color0_arg_idx = 0;
+  uint32_t color1_arg_idx = 0;
+  for (int i = 0; i < 2; ++i) {
+    uint32_t idx = sig.DefineInput(
         air::InputFragmentStageIn{
-            .user = "FOG0",
+            .user = "COLOR" + std::to_string(i),
+            .type = air::msl_float4,
+            // D3DSHADE_FLAT holds the colors at the first vertex's
+            // value; Metal's flat interpolation uses the same
+            // provoking vertex.
+            .interpolation = key->flat_shading != 0 ? air::Interpolation::flat : air::Interpolation::center_perspective,
+            .pull_mode = false,
+        }
+    );
+    if (i == 0)
+      color0_arg_idx = idx;
+    else
+      color1_arg_idx = idx;
+  }
+  uint32_t texcoord_arg_idx[8] = {};
+  for (int i = 0; i < 8; ++i) {
+    texcoord_arg_idx[i] = sig.DefineInput(
+        air::InputFragmentStageIn{
+            .user = "TEXCOORD" + std::to_string(i),
             .type = air::msl_float4,
             .interpolation = air::Interpolation::center_perspective,
             .pull_mode = false,
         }
     );
+  }
+  uint32_t texcoord0_arg_idx = texcoord_arg_idx[0];
+  uint32_t fog0_arg_idx = sig.DefineInput(
+      air::InputFragmentStageIn{
+          .user = "FOG0",
+          .type = air::msl_float4,
+          .interpolation = air::Interpolation::center_perspective,
+          .pull_mode = false,
+      }
+  );
   // Point sprites: [[point_coord]] replaces the texcoord sample
   // coordinate; the same unconditional substitution the bytecode PS
   // variant applies (D3D9 replaces all texcoord reads uniformly).
@@ -1322,8 +1137,7 @@ compile_ffp_ps(
     // D3DTOP_DISABLE (color op 1).
     auto *float4Ty2 = FixedVectorType::get(Type::getFloatTy(context), 4);
     Value *diffuse_in = fn->getArg(color0_arg_idx);
-    Value *specular_in = color1_arg_idx != ~0u ? static_cast<Value *>(fn->getArg(color1_arg_idx))
-                                               : static_cast<Value *>(Constant::getNullValue(float4Ty2));
+    Value *specular_in = fn->getArg(color1_arg_idx);
     Value *current = diffuse_in;
     Value *temp_reg = Constant::getNullValue(float4Ty2);
     auto *cPtr = fn->getArg(ps_consts_arg_idx);
@@ -1375,7 +1189,7 @@ compile_ffp_ps(
         if (point_coord_arg_idx != ~0u && !coord3) {
           coord = fn->getArg(point_coord_arg_idx);
         } else {
-          Value *coord4 = fn->getArg(texcoord_arg_idx[i] != ~0u ? texcoord_arg_idx[i] : texcoord0_arg_idx);
+          Value *coord4 = fn->getArg(texcoord_arg_idx[i]);
           if ((w0 & (1u << 18)) && !coord3) {
             // D3DTTFF_PROJECTED: the vertex stage copied the divisor
             // into w; projective sampling divides here. Cube and
@@ -1688,7 +1502,7 @@ compile_ffp_ps(
 
   auto *fTy = Type::getFloatTy(context);
   auto *u32Ty = Type::getInt32Ty(context);
-  if ((key->lighting_key & 4u) && color1_arg_idx != ~0u) {
+  if (key->lighting_key & 4u) {
     // D3DRS_SPECULARENABLE adds the interpolated specular after the
     // combiner chain and before fog (the fixed-function output stage).
     auto *f4 = FixedVectorType::get(fTy, 4);

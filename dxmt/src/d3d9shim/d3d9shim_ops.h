@@ -50,7 +50,7 @@
  * rather than pretending otherwise (WOW64_DESIGN.md 7.4 rule 4). */
 
 #define D3D9SHIM_API_VERSION 1u
-#define D3D9SHIM_API_HASH 0xf49329770a2bc97bull
+#define D3D9SHIM_API_HASH 0x248aa4edc35a114bull
 #define D3D9SHIM_OP_COUNT 324u
 
 enum d3d9shim_op {
@@ -4545,7 +4545,7 @@ _Static_assert(offsetof(struct d3d9_VertexDeclaration9_GetDevice_params, ret) ==
 /* IDirect3DVertexDeclaration9::GetDeclaration -- slot 4, sync, flushes */
 struct d3d9_VertexDeclaration9_GetDeclaration_params {
     uint64_t   self;                          /* receiving object's native handle */
-    uint32_t   arg;                           /* out_array:D3DVERTEXELEMENT9:*pNumElements */
+    uint32_t   arg;                           /* out_array:D3DVERTEXELEMENT9:64 */
     uint32_t   pNumElements;                  /* out_ptr:UINT */
     int32_t    ret;                           /* result */
     uint32_t   _pad0;
