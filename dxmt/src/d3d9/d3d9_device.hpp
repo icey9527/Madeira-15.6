@@ -415,6 +415,14 @@ public:
   // the full-size frame as the record.
   IDirect3DSurface9 *lastDrawnRt0();
   void clearLastDrawnRt0();
+  // Restore a record saved before Present's own replay copy: that copy
+  // goes through the public StretchRect with dst=bb0, whose
+  // noteFrameSurface(bb0) would otherwise clear the record as if the
+  // app itself had taken over the backbuffer -- PAL4 gameplay then
+  // presents src=none (only small RTs drawn) and freezes. Only the
+  // Present replay restores; a genuine app draw/clear/blit into bb0
+  // still drops the record.
+  void restoreLastDrawnRt0(IDirect3DSurface9 *rt);
   // True when rt matches the implicit backbuffer's extent exactly --
   // the only RT0 shape the Present rt-copy records/copies.
   bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
