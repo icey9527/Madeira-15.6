@@ -1003,7 +1003,15 @@ MTLD3D9SwapChain::Present(
     const uint32_t diag_mode = pal4_diag_mode();
     const bool do_copy = have_desc && src_rt0 != bb0;
     if (do_copy) {
+      // Save/restore the frame record around our own replay copy: the
+      // public StretchRect notes dst=bb0 as an app takeover and clears
+      // the record, so the next gameplay Present (only small RTs
+      // drawn, nothing re-records) found src=none and froze on the
+      // loading frame. Restoring keeps the record persistent; a
+      // genuine app draw/clear/blit into bb0 still drops it.
+      IDirect3DSurface9 *saved_drawn_rt0 = drawn_rt0;
       copy_hr = m_device->StretchRect(src_rt0, nullptr, bb0, nullptr, D3DTEXF_NONE);
+      m_device->restoreLastDrawnRt0(saved_drawn_rt0);
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
     }
