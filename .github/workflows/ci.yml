@@ -21,13 +21,14 @@ on:
     - cron: '23 6 * * 1'
   workflow_dispatch:
     inputs:
-      runner:
-        description: Build host for timing comparison
-        type: choice
+      arm_runner:
+        description: 'arm 组机器标签（wine / dxmt / wow64 / app；默认 macos-26，填错标签会一直排队到取消）'
+        type: string
         default: macos-26
-        options:
-          - macos-26-intel
-          - macos-26
+      intel_runner:
+        description: 'intel 组机器标签（deps / pairing / llvm / fex；默认 macos-26-intel，填错标签会一直排队到取消）'
+        type: string
+        default: macos-26-intel
       app_only:
         description: 只编译 App（跳过 FEX/Wine/LLVM，约 3 分钟，用来快速找 Swift 错误）
         type: boolean
@@ -61,7 +62,7 @@ jobs:
       github.event_name != 'push'
       || github.ref != 'refs/heads/dev'
       || contains(github.event.head_commit.message || '', '[build]')
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
       tag: ${{ steps.channel.outputs.tag }}
@@ -70,31 +71,15 @@ jobs:
       file: ${{ steps.channel.outputs.file }}
       configuration: ${{ steps.channel.outputs.configuration }}
       debug_dylib: ${{ steps.channel.outputs.debug_dylib }}
-      xcode: ${{ steps.envmeta.outputs.xcode }}
       fexsha: ${{ steps.envmeta.outputs.fexsha }}
       dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
       winesha: ${{ steps.envmeta.outputs.winesha }}
-      rust_version: ${{ steps.envmeta.outputs.rust_version }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
           submodules: false
           fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-          cd "$old" && pwd && git rev-parse --short HEAD
 
       - name: Guard — 只允许 port/ios15.6
         run: |
@@ -132,24 +117,21 @@ jobs:
       - name: Resolve environment & submodule metadata
         id: envmeta
         run: |
-          xcode="$(xcodebuild -version | tr '\n' '-')"
-          echo "xcode=$xcode" >> "$GITHUB_OUTPUT"
           echo "fexsha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "dxmtsha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "winesha=$(git ls-tree HEAD wine | awk '{print $3}')" >> "$GITHUB_OUTPUT"
-          echo "rust_version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Record runner hardware
         run: |
-          echo "Runner: ${{ inputs.runner || 'macos-26' }} ($RUNNER_ARCH)"
+          echo "Plan host: ubuntu-latest ($RUNNER_ARCH)"
           uname -m
-          sysctl hw.ncpu hw.memsize
+          nproc
 
   deps:
     name: Deps & Toolchains
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -353,7 +335,7 @@ jobs:
     name: Pairing (Rust)
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -375,6 +357,12 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
+      - name: Host toolchain version
+        id: host
+        run: |
+          echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+          echo "rust_version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Cache pairing dependencies
         id: pairing-cache
         uses: actions/cache/restore@v4
@@ -384,7 +372,7 @@ jobs:
             build/rppairing-ios/target
             app/Madeira/libmadeira_rppairing.a
             app/Madeira/legal/LICENSES-rppairing-crates.txt
-          key: pairing-v2-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.rust_version }}-${{ needs.plan.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
+          key: pairing-v2-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.rust_version }}-${{ steps.host.outputs.xcode }}-${{ hashFiles('build/rppairing-ios/**') }}
 
       - name: Pairing library（真实 iOS 静态库）
         id: pairing
@@ -419,7 +407,7 @@ jobs:
     name: LLVM for DXMT
     needs: plan
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     defaults:
       run:
@@ -441,6 +429,10 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Restore iOS LLVM
         id: llvm-cache
         uses: actions/cache/restore@v4
@@ -449,7 +441,7 @@ jobs:
             toolchains/llvm-project
             toolchains/llvm-host-build
             toolchains/llvm-ios-build
-          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ needs.plan.outputs.xcode }}
+          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ steps.host.outputs.xcode }}
           restore-keys: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}
 
       - name: LLVM for DXMT（host tablegen + iOS shader libraries）
@@ -474,7 +466,7 @@ jobs:
     name: FEXCore (iOS + WoW64 + ARM64EC)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -495,6 +487,10 @@ jobs:
             mkdir -p "$(dirname "$old")"
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
+
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore llvm-mingw
         uses: actions/cache/restore@v4
@@ -534,7 +530,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-ios
-          key: fex-build-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
+          key: fex-build-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
 
       - name: Restore FEX WoW64 module build
         id: fex-wow64-cache
@@ -608,11 +604,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Upload FEX iOS static libraries & generated headers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fex-ios
+          path: |
+            FEX/build-ios
+            !FEX/build-ios/**/*.o
+          if-no-files-found: error
+          retention-days: 1
+
   wine:
     name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -633,6 +639,10 @@ jobs:
             mkdir -p "$(dirname "$old")"
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
+
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Download toolchains
         uses: actions/download-artifact@v4
@@ -664,7 +674,7 @@ jobs:
             app/Madeira/libntdll_unix.a
             app/Madeira/libwineserver.a
             app/Madeira/libwin32u_unix.a
-          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+          key: wine-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: wine（configure + unix 侧静态库）
         id: wine
@@ -692,7 +702,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/arm64ec-windows/ntdll.dll
-          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh') }}
+          key: wine-pe-ntdll-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-ntdll.sh', 'tools/ci/build-all.sh', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build the arm64ec PE ntdll (arm64x_check_call floor guard)
         if: steps.wine-pe-ntdll-cache.outputs.cache-hit != 'true'
@@ -716,7 +726,7 @@ jobs:
           path: |
             build/wine-wow64/output
             app/Madeira/aarch64-windows/ntdll.dll
-          key: wow64-loader-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py') }}
+          key: wow64-loader-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-wow64/build.sh', 'build/wine-wow64/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Build native WoW64 loader (aarch64-windows/ntdll.dll)
         if: steps.wow64-loader-cache.outputs.cache-hit != 'true'
@@ -740,7 +750,7 @@ jobs:
           path: |
             app/Madeira/arm64ec-windows/dockhost.exe
             app/Madeira/arm64ec-windows/dock-notices.txt
-          key: dockhost-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ hashFiles('madeira-dock/**', 'build/madeira-dock/**') }}
+          key: dockhost-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ hashFiles('madeira-dock/**', 'build/madeira-dock/**') }}
 
       - name: Madeira Dock host（dockhost.exe）
         if: steps.dockhost-cache.outputs.cache-hit != 'true'
@@ -762,7 +772,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/arm64ec-windows/dxva2.dll
-          key: wine-dxva2-v1-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
+          key: wine-dxva2-v1-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
 
       - name: Wine builtins the farm needs（dxva2）
         if: steps.dxva2-cache.outputs.cache-hit != 'true'
@@ -808,7 +818,7 @@ jobs:
     name: DXMT & 32-bit WoW64 Runtime
     needs: [plan, deps, llvm]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -830,12 +840,16 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Restore completed DXMT
         id: dxmt-cache
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/libdxmt_combined.a
-          key: dxmt-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
+          key: dxmt-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.dxmtsha }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/dxmt-ios/**', 'build/llvm-ios/build.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/msc_canary.mm', 'madeira-d3d12/third_party/metal-shader-converter/**', 'app/Madeira/d3d12/libmetalirconverter.dylib') }}
 
       - name: Restore iOS LLVM (only when DXMT rebuilds)
         if: steps.dxmt-cache.outputs.cache-hit != 'true'
@@ -845,7 +859,7 @@ jobs:
             toolchains/llvm-project
             toolchains/llvm-host-build
             toolchains/llvm-ios-build
-          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ needs.plan.outputs.xcode }}
+          key: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}-${{ steps.host.outputs.xcode }}
           restore-keys: llvm15-macos26-${{ runner.arch }}-ios15.6-${{ hashFiles('build/llvm-ios/build.sh') }}
           fail-on-cache-miss: true
 
@@ -890,7 +904,7 @@ jobs:
           path: |
             app/Madeira/arm64ec-windows/d3d11.dll
             app/Madeira/arm64ec-windows/d3d9.dll
-          key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
+          key: dxmt-pe-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py', 'build/llvm-ios/build.sh', 'build/dxmt-ios/**') }}
 
       - name: Prepare Wine submodule & host tools (when DXMT PE rebuilds)
         if: steps.dxmt-pe-cache.outputs.cache-hit != 'true'
@@ -908,7 +922,7 @@ jobs:
           path: |
             wine/build-macos
             wine/build-arm64ec
-          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+          key: wine-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: DXMT PE（arm64ec d3d11.dll，内嵌库编成 iOS Metal）
         id: dxmt-pe
@@ -957,7 +971,7 @@ jobs:
     name: 32-bit WoW64 Runtime (Wine i386 + DXMT i386)
     needs: [plan, deps]
     if: ${{ !inputs.app_only }}
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 120
     defaults:
       run:
@@ -979,6 +993,10 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
 
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Restore llvm-mingw
         uses: actions/cache/restore@v4
         with:
@@ -991,7 +1009,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: app/Madeira/i386-windows
-          key: wine-i386-v2-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          key: wine-i386-v2-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ needs.plan.outputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
       - name: Prepare Wine submodule & host tools (for 32-bit build)
         if: steps.wow64-cache.outputs.cache-hit != 'true'
@@ -1009,7 +1027,7 @@ jobs:
           path: |
             wine/build-macos
             wine/build-arm64ec
-          key: wine-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+          key: wine-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
       - name: Restore incremental 32-bit build
         id: wow64-build-cache
@@ -1019,8 +1037,8 @@ jobs:
           path: |
             wine/build-i386
             dxmt/build-pe-i386
-          key: wine-i386-build-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
-          restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-
+          key: wine-i386-build-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+          restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.winesha }}-
 
       - name: Build 32-bit Windows runtime (Wine i386 + DXMT i386)
         id: wow64
@@ -1085,7 +1103,7 @@ jobs:
           && needs.wow64.result == 'success'
         )
       )
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
     timeout-minutes: 90
     defaults:
       run:
@@ -1107,6 +1125,10 @@ jobs:
             ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
           mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
+
+      - name: Host toolchain version
+        id: host
+        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Verify committed upstream compatibility layers
         run: python3 tools/ci/verify-upstream-compat.py app/Madeira
@@ -1138,13 +1160,12 @@ jobs:
         if: ${{ !inputs.app_only }}
         run: '[ -d FEX/FEXCore/include ] || git submodule update --init --depth 1 -- FEX'
 
-      - name: Restore FEX iOS static libraries & generated headers
+      - name: Download FEX iOS static libraries & generated headers
         if: ${{ !inputs.app_only }}
-        uses: actions/cache/restore@v4
+        uses: actions/download-artifact@v4
         with:
-          path: FEX/build-ios
-          key: fex-build-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
-          fail-on-cache-miss: true
+          name: ci-fex-ios
+          path: /Users/runner/work/Madeira/Madeira/FEX/build-ios
 
       - name: Download FEX
         if: ${{ !inputs.app_only }}
@@ -1197,8 +1218,8 @@ jobs:
             ci-DD/Madeira-DD/ModuleCache.noindex
             ci-DD/Madeira-DD/SDKStatCaches.noindex
             ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
-          key: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ needs.plan.outputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ needs.plan.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-
+          key: app-v3-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ needs.plan.outputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ steps.host.outputs.xcode }}-${{ needs.plan.outputs.configuration }}-${{ env.APP_ONLY }}-
 
       - name: app（xcodebuild 编译冒烟）
         id: app

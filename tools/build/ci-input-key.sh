@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if ! command -v xcodebuild >/dev/null 2>&1 || ! command -v xcrun >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  if [[ -n "${MADEIRA_PLANNED_SDK:-}" || -n "${MADEIRA_PLANNED_IPA:-}" ]]; then
+    echo "ERROR: non-macOS host cannot validate planned macOS SDK/IPA keys" >&2
+    exit 1
+  fi
+  printf 'key=\nrust=\ngraphics=\nipa=\n' >> "$GITHUB_OUTPUT"
+  exit 0
+fi
 xcode=$(xcodebuild -version)
 sdk=$(xcrun --sdk iphoneos --show-sdk-version)
 compiler=$(xcrun clang --version)
@@ -8,7 +16,13 @@ macos_sdk=$(xcrun --sdk macosx --show-sdk-version)
 macos_sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
 repo_root=$(git rev-parse --show-toplevel)
 rustc=$(cd "$repo_root/build/rppairing-ios" && rustc -vV)
-fingerprint() { shasum -a 256 | cut -c1-20; }
+fingerprint() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -c1-20
+  else
+    sha256sum | cut -c1-20
+  fi
+}
 flags() { env | LC_ALL=C sort | awk -F= -v pattern="$1" '$1 ~ pattern'; }
 key=$( { printf '%s\n' "$xcode" "$sdk" "$sdk_build" "$macos_sdk" "$macos_sdk_build" "$compiler"; uname -sm; flags '^(CC|CXX|AR|RANLIB|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|SDKROOT|MACOSX_DEPLOYMENT_TARGET|IPHONEOS_DEPLOYMENT_TARGET|ImageOS)$'; } | fingerprint)
 rust=$( { printf '%s\n' "$key" "$rustc"; flags '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTUP_TOOLCHAIN)$'; } | fingerprint)
