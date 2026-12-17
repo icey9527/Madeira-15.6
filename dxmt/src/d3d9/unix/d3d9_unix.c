@@ -6174,7 +6174,7 @@ static void d3d9_call_VertexDeclaration9_GetDeclaration(struct d3d9_VertexDeclar
     D3DVERTEXELEMENT9 *_arg = D3D9_HOST_PTR(_p->arg);
     UINT *_pNumElements = D3D9_HOST_PTR(_p->pNumElements);
 
-    if (_arg && !D3D9_IN_WINDOW(_arg, (size_t)(64) * sizeof(D3DVERTEXELEMENT9))) {
+    if (_arg && !D3D9_IN_WINDOW(_arg, (size_t)(65) * sizeof(D3DVERTEXELEMENT9))) {
         D3D9_LOG("IDirect3DVertexDeclaration9::GetDeclaration: arg is not a usable guest pointer");
         _p->ret = D3DERR_INVALIDCALL;
         return;
