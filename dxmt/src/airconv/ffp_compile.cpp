@@ -596,6 +596,18 @@ compile_ffp_vs(
     Value *src_emissive = pick_source((src_bits >> 6) & 3, mat_emissive);
     Value *acc_diffuse_init = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
     Value *acc_specular_init = Constant::getNullValue(float4Ty);
+    // Zero enabled lights (lighting_key bit 6, host-set): emit no light
+    // math at all, ambient+diffuse floor instead. PAL4 proved lights=0
+    // yet full lighting PSO fails on AGXMetal13_3; the floor links.
+    const bool zero_lights = (key->lighting_key & 64u) != 0;
+    if (zero_lights) {
+      acc_diffuse_init = builder.CreateFAdd(
+          acc_diffuse_init, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
+      acc_diffuse_init = builder.CreateFAdd(acc_diffuse_init, splat4(context, 0.25f, 0.25f, 0.25f, 0.f));
+    }
+    Value *acc_diffuse = acc_diffuse_init;
+    Value *acc_specular = acc_specular_init;
+    if (!zero_lights) {
     auto *i32Ty = Type::getInt32Ty(context);
     auto *uPtr = fn->getArg(uniforms_arg_idx);
     auto load_u_dyn = [&](Value *idx) -> Value * {
@@ -700,8 +712,9 @@ compile_ffp_vs(
     }
 
     builder.SetInsertPoint(light_end);
-    Value *acc_diffuse = acc_diff_phi;
-    Value *acc_specular = acc_spec_phi;
+    acc_diffuse = acc_diff_phi;
+    acc_specular = acc_spec_phi;
+    }
     auto saturate4v = [&](Value *v) {
       // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
       // scalarize via saturate -> air.fast_clamp.f32 per lane.
@@ -717,6 +730,8 @@ compile_ffp_vs(
     // above one must not leak an alpha beyond one (wined3d and DXVK
     // both saturate it).
     Value *lit_alpha = builder.CreateExtractElement(saturate4v(src_diffuse), builder.getInt32(3));
+    if (zero_lights)
+      lit_alpha = safe_fmax(lit_alpha, ConstantFP::get(fTy, 1.0));
     diffuse = saturate4v(acc_diffuse);
     diffuse = builder.CreateInsertElement(diffuse, lit_alpha, builder.getInt32(3));
     // Only replace the specular output with the computed accumulation when

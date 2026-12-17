@@ -945,6 +945,21 @@ MTLD3D9SwapChain::Present(
   // consumed, so a frame that clears and presents still gets the wipe.
   m_device->FlushDrawBatch();
   m_device->flushOpenWork();
+  // PAL4 binds its own 1024x768 RT0 and never copies to bb0; Present
+  // reads bb0 (black). Copy bound RT0 into bb0 before present.
+  if (!m_backBuffers.empty()) {
+    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
+    D3DSURFACE_DESC rt_desc = {};
+    if (bound_rt0 && bound_rt0 != m_backBuffers[0].ptr() && SUCCEEDED(bound_rt0->GetDesc(&rt_desc)) &&
+        rt_desc.Width == bb_w && rt_desc.Height == bb_h) {
+      static unsigned rt_copy_logs;
+      HRESULT copy_hr = m_device->StretchRect(bound_rt0, nullptr, m_backBuffers[0].ptr(), nullptr, D3DTEXF_NONE);
+      if (rt_copy_logs++ < 4)
+        Logger::warn(str::format("[rt-copy] present=", m_presentationCount, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec));
+      m_device->FlushDrawBatch();
+      m_device->flushOpenWork();
+    }
+  }
   // Present hDestWindowOverride: retarget this frame to the override
   // window's presenter (created on first use), leaving the device
   // window's chain state untouched. wined3d hands the override window to

@@ -207,6 +207,14 @@ if ! LC_ALL=C grep -aq 'initWithObjects:count:' "$CODE_IMAGE"; then
     exit 1
 fi
 echo "MTLCopyAllDevices 回退: 在 $(basename "$CODE_IMAGE") 里"
+# The D3D9 shader-cache epoch log must be in the shipped code image, not
+# only in PE dlls: a stale incremental link once shipped without it and
+# a device test was wasted (2026-12-16 PAL4, no [d9-cache] in log).
+if ! LC_ALL=C grep -aqF '[d9-cache] epoch=' "$CODE_IMAGE"; then
+    echo "$(basename "$CODE_IMAGE") 缺少 D3D9 诊断标记: [d9-cache] epoch=（增量链接发了旧产物）" >&2
+    exit 1
+fi
+echo "D3D9 诊断标记: [d9-cache] 在 $(basename "$CODE_IMAGE") 里"
 
 # ---- The staged DXMT archive must come from this working tree --------------
 # The archive is served from an actions/cache entry keyed by build/dxmt-ios/**.

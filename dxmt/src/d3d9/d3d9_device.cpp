@@ -35,6 +35,7 @@
 #include "d3d9_render_state_translate.hpp"
 #include "d3d9_sampler_translate.hpp"
 #include "d3d9_shader.hpp"
+#include <version.h>
 #include "d3d9_state_defaults.hpp"
 #include "d3d9_texture_upload.hpp"
 #include "d3d9_update_mip.hpp"
@@ -614,6 +615,7 @@ MTLD3D9Device::MTLD3D9Device(
     m_anisotropyLimit = static_cast<uint32_t>(std::stoi(filtering));
   Logger::warn(str::format("[d9-batching] ml1250 enabled=", m_batchScenes,
                           " max-ops=256 anisotropy-limit=", m_anisotropyLimit));
+  Logger::warn(str::format("[d9-cache] epoch=", d9_shader_cache_epoch(), " version=", DXMT_VERSION));
   // Match Windows D3D9 float behaviour on the app's creating thread before any
   // device work; D3DCREATE_FPU_PRESERVE opts out (wined3d / DXVK gate the same).
   if (!(behaviorFlags & D3DCREATE_FPU_PRESERVE))
@@ -6461,6 +6463,12 @@ MTLD3D9Device::EndScene() {
   flushOpenWork();
   return D3D_OK;
 }
+
+IDirect3DSurface9 *
+MTLD3D9Device::boundRt0() {
+  return m_renderTargets[0].ptr();
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
@@ -9860,6 +9868,16 @@ MTLD3D9Device::ResolveClusterState(
     ffp_lighting_key |= (sd | (ss << 2) | (sa << 4) | (se << 6)) << 8;
     if (ffp_has_normal)
       ffp_lighting_key |= 2u;
+    // Zero enabled lights: bit 6 keys the ambient+diffuse floor as the
+    // default VS; emitting 8-light math for zero lights both wastes and
+    // (PAL4, AGXMetal13_3) fails PSO creation outright.
+    {
+      bool any_light = false;
+      for (size_t i = 0; i < m_lights.size() && i < m_lightEnables.size(); ++i)
+        any_light = any_light || m_lightEnables[i];
+      if (!any_light)
+        ffp_lighting_key |= 64u;
+    }
   }
   // Per-stage texcoord transforms: the enable bit keys the generated
   // shader; the count, projection and attribute-width semantics fold

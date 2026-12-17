@@ -393,6 +393,9 @@ public:
   // implicit chain) and IDirect3DSwapChain9::GetFrontBufferData (each
   // additional chain reads its own backbuffer).
   HRESULT frontBufferReadback(class MTLD3D9SwapChain *chain, IDirect3DSurface9 *pDestSurface);
+  // Currently bound render target 0, for the swapchain Present copy of a
+  // bound RT0 that is not the backbuffer into bb0.
+  IDirect3DSurface9 *boundRt0();
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
