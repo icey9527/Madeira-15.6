@@ -6511,6 +6511,11 @@ MTLD3D9Device::clearLastDrawnRt0() {
   m_lastDrawnRt0 = nullptr;
 }
 
+void
+MTLD3D9Device::restoreLastDrawnRt0(IDirect3DSurface9 *rt) {
+  m_lastDrawnRt0 = static_cast<MTLD3D9Surface *>(rt);
+}
+
 bool
 MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
   if (!rt || !m_implicitSwapChain)
