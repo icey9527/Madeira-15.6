@@ -1064,9 +1064,9 @@ MTLD3D9SwapChain::Present(
       last_copy = do_copy;
       last_posT_rt = m_device->diagPosTRt();
     }
-    // Consume the record only now: it held the ref keeping src alive
-    // through GetDesc/StretchRect above.
-    m_device->clearLastDrawnRt0();
+    // The record persists across Presents (see lastDrawnRt0): PAL4
+    // gameplay presents with only small RTs drawn/bound between
+    // full-size frame updates, and consuming it froze the picture.
   }
   // PAL4 diagnostic census: at each 180-Present window boundary log
   // the frame census, then advance the counter the log quotas key
