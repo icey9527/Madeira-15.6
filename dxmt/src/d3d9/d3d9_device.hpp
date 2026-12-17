@@ -411,6 +411,14 @@ public:
   // in QueueBatchedDraw (FFP vs programmable, POSITIONT, RT0 identity).
   // Called by the swapchain Present at each mode boundary.
   void pal4DiagFrameSummary(uint32_t present_count, uint32_t mode);
+  // PAL4 2D-overlay diagnostic (read by Present's rt-copy log before
+  // the census reset): which RT this frame's POSITIONT (2D) draws went
+  // to, so the log can say whether the full-frame rt-copy overwrote
+  // them (posT RT == bb0), carried them (== copy source), or left
+  // them behind on an RT that is never copied (other).
+  const void *diagPosTRt() const { return m_diagPosTRt; }
+  uint32_t diagPosTDraws() const { return m_diagPosTDraws; }
+  uint32_t diagPosTOtherRtDraws() const { return m_diagPosTOtherRtDraws; }
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
@@ -1752,6 +1760,11 @@ private:
   // PAL4 diagnostic census (calling thread only, reset at Present).
   uint32_t m_diagDraws = 0, m_diagFfpVs = 0, m_diagProgVs = 0, m_diagFfpPs = 0, m_diagProgPs = 0;
   uint32_t m_diagPositionT = 0, m_diagPositionTOnRt = 0;
+  // Last RT0 a POSITIONT draw targeted this frame + its extent, and
+  // POSITIONT draw counts on that RT vs any other (2D overlay census).
+  const void *m_diagPosTRt = nullptr;
+  uint32_t m_diagPosTRtW = 0, m_diagPosTRtH = 0;
+  uint32_t m_diagPosTDraws = 0, m_diagPosTOtherRtDraws = 0;
   const void *m_diagLastRt0 = nullptr;
   uint32_t m_diagRt0Switches = 0;
   uint64_t m_diagLastStateHash = 0;

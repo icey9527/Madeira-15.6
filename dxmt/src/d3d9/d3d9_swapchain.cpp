@@ -1007,6 +1007,7 @@ MTLD3D9SwapChain::Present(
     // exactly which gate or surface it hit without flooding per frame.
     static const void *last_src;
     static const void *last_bound;
+    static const void *last_posT_rt;
     static uint32_t last_src_w, last_src_h, last_bb_w, last_bb_h;
     static HRESULT last_hr;
     static bool last_drawn, last_copy;
@@ -1026,7 +1027,8 @@ MTLD3D9SwapChain::Present(
     const bool changed = src_rt0 != last_src || bound_rt0 != last_bound ||
                          (have_desc && (rt_desc.Width != last_src_w || rt_desc.Height != last_src_h)) ||
                          bb_w != last_bb_w || bb_h != last_bb_h || copy_hr != last_hr ||
-                         (drawn_rt0 != nullptr) != last_drawn || do_copy != last_copy;
+                         (drawn_rt0 != nullptr) != last_drawn || do_copy != last_copy ||
+                         m_device->diagPosTRt() != last_posT_rt;
     if (changed || (m_presentationCount % 600) == 0) {
       if (rt_copy_logs++ < rt_copy_quota)
         Logger::warn(str::format(
@@ -1035,7 +1037,16 @@ MTLD3D9SwapChain::Present(
             do_copy ? 1 : 0, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec, " srcPtr=",
             static_cast<const void *>(src_rt0), " srcSize=", have_desc ? rt_desc.Width : 0, "x",
             have_desc ? rt_desc.Height : 0, " boundPtr=", static_cast<const void *>(bound_rt0), " bbPtr=",
-            static_cast<const void *>(bb0), " bbSize=", bb_w, "x", bb_h
+            static_cast<const void *>(bb0), " bbSize=", bb_w, "x", bb_h,
+            // 2D overlay fate: POSITIONT draws on bb0 are wiped by this
+            // full-frame copy, on the source RT they ride along, on any
+            // other RT they never reach the presented frame.
+            " posTRt=", m_device->diagPosTRt(), " posTWhere=",
+            m_device->diagPosTRt() == nullptr          ? "none"
+            : m_device->diagPosTRt() == (const void *)bb0    ? "bb0-overwritten"
+            : m_device->diagPosTRt() == (const void *)src_rt0 ? "src-copied"
+                                                              : "other-not-copied",
+            " posTDraws=", m_device->diagPosTDraws(), " posTOtherRt=", m_device->diagPosTOtherRtDraws()
         ));
       last_src = src_rt0;
       last_bound = bound_rt0;
@@ -1046,6 +1057,7 @@ MTLD3D9SwapChain::Present(
       last_hr = copy_hr;
       last_drawn = drawn_rt0 != nullptr;
       last_copy = do_copy;
+      last_posT_rt = m_device->diagPosTRt();
     }
     // Consume the record only now: it held the ref keeping src alive
     // through GetDesc/StretchRect above.

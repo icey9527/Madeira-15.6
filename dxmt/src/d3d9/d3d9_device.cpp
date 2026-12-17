@@ -7986,10 +7986,14 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       "[pal4-diag] present=", present_count, " mode=", mode, " ", pal4_diag_mode_name(mode),
       " frameDraws=", m_diagDraws, " ffpVs=", m_diagFfpVs, " progVs=", m_diagProgVs, " ffpPs=", m_diagFfpPs,
       " progPs=", m_diagProgPs, " positionT=", m_diagPositionT, " positionTOnRt=", m_diagPositionTOnRt,
-      " rt0Switches=", m_diagRt0Switches, " stateLogs=", m_diagStateLogs, " suppressed=", m_diagStateSuppressed
+      " rt0Switches=", m_diagRt0Switches, " stateLogs=", m_diagStateLogs, " suppressed=", m_diagStateSuppressed,
+      " posTRt=", m_diagPosTRt, " ", m_diagPosTRtW, "x", m_diagPosTRtH, " posTDraws=", m_diagPosTDraws,
+      " posTOtherRt=", m_diagPosTOtherRtDraws
   ));
   m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
   m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
+  m_diagPosTRt = nullptr;
+  m_diagPosTRtW = m_diagPosTRtH = m_diagPosTDraws = m_diagPosTOtherRtDraws = 0;
   m_diagLastRt0 = nullptr;
 }
 
@@ -8016,8 +8020,24 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
       ++m_diagFfpPs;
     if (pos_t) {
       ++m_diagPositionT;
-      if (m_renderTargets[0].ptr())
+      if (m_renderTargets[0].ptr()) {
         ++m_diagPositionTOnRt;
+        // 2D-overlay census: remember which RT the POSITIONT draws
+        // land on (last one wins for identity; counts split same/other
+        // so a second 2D RT still shows up in the summary).
+        const void *rt = m_renderTargets[0].ptr();
+        if (m_diagPosTRt == nullptr || rt == m_diagPosTRt) {
+          m_diagPosTRt = rt;
+          m_diagPosTRtW = m_renderTargets[0]->desc().Width;
+          m_diagPosTRtH = m_renderTargets[0]->desc().Height;
+          ++m_diagPosTDraws;
+        } else {
+          ++m_diagPosTOtherRtDraws;
+          m_diagPosTRt = rt;
+          m_diagPosTRtW = m_renderTargets[0]->desc().Width;
+          m_diagPosTRtH = m_renderTargets[0]->desc().Height;
+        }
+      }
     }
     if (m_diagLastRt0 != m_renderTargets[0].ptr()) {
       if (m_diagLastRt0 != nullptr)
