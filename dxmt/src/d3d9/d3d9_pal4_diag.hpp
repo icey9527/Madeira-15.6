@@ -24,6 +24,10 @@
  *   5 rtcopy-full-only  -- Present copies the drawn RT0 into bb0 only
  *                          when it already matches the backbuffer size
  *
+ * Log quotas (pal4-draw / rt-copy) reset every 180-Present window and
+ * reserve their bulk for present>=540: a flat cap was exhausted during
+ * loading, before the 3D scene that actually looks wrong ever drew.
+ *
  * There is deliberately no auto-latch: nothing on the host can tell a
  * "large block" frame from a correct one without a readback heuristic
  * that could latch onto a loading screen. The rotation + [pal4-diag]

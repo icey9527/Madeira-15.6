@@ -226,6 +226,16 @@ layerDrawableExtent(
     wsi::getWindowSize(hWindow, &win_w, &win_h);
   out_w = win_w > 0 ? (double)win_w * current.contents_scale : (double)params.BackBufferWidth;
   out_h = win_h > 0 ? (double)win_h * current.contents_scale : (double)params.BackBufferHeight;
+  // Never present-DOWNSCALE below the backbuffer (PAL4: 1024x768 frame
+  // into an 800x600 drawable, then the compositor upscales the result --
+  // detail is destroyed twice). Floor each axis at the backbuffer extent
+  // so the present is at worst 1:1 and Core Animation does the single
+  // final scale to the view. A window larger than the backbuffer still
+  // wins per axis, keeping windowed upscaling in the present pass.
+  if (out_w < (double)params.BackBufferWidth)
+    out_w = (double)params.BackBufferWidth;
+  if (out_h < (double)params.BackBufferHeight)
+    out_h = (double)params.BackBufferHeight;
   // Deduped to one line per distinct extent decision. This runs per Present, so
   // the dedupe is what makes it affordable, and it is also what makes it worth
   // reading: a stable configuration emits a line per mode change, while an
@@ -295,8 +305,21 @@ applyLayerExtent(
       layerColorSpace(params.BackBufferFormat), out_w, out_h, /*sample_count=*/1
   );
 
+  // changeLayerProperties applies setProps synchronously, so this
+  // readback is the layer's real extent, not the pre-request seed. If it
+  // still differs, ask once more before believing it: a one-shot stale
+  // readback must never be adopted and written back over the request
+  // (that adoption is what pinned PAL4 at the 800x600 seed). Only a
+  // size the layer keeps after the retry is a genuine host pin.
   WMTLayerProps realized{};
   layer.getProps(realized);
+  if ((double)realized.drawable_width != out_w || (double)realized.drawable_height != out_h) {
+    presenter->changeLayerProperties(
+        D3DFormatToMetal(params.BackBufferFormat, D3D9FormatUsage::RenderTarget),
+        layerColorSpace(params.BackBufferFormat), out_w, out_h, /*sample_count=*/1
+    );
+    layer.getProps(realized);
+  }
   const double got_w = (double)realized.drawable_width;
   const double got_h = (double)realized.drawable_height;
   if (got_w <= 0.0 || got_h <= 0.0)
@@ -988,13 +1011,24 @@ MTLD3D9SwapChain::Present(
     static HRESULT last_hr;
     static bool last_drawn, last_copy;
     static unsigned rt_copy_logs;
+    // Same quota shape as pal4-draw: the old flat 256 cap ran out at
+    // present~255 during loading, so the 3D scene had no rt-copy
+    // records. Reset every 180-Present window; small allowance before
+    // present 540, the bulk after it.
+    static uint32_t rt_copy_window = ~0u;
+    const uint32_t diag_frame_now = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    if (diag_frame_now / kPal4DiagFramesPerMode != rt_copy_window) {
+      rt_copy_window = diag_frame_now / kPal4DiagFramesPerMode;
+      rt_copy_logs = 0;
+    }
+    const unsigned rt_copy_quota = diag_frame_now >= 540 ? 64 : 16;
     IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
     const bool changed = src_rt0 != last_src || bound_rt0 != last_bound ||
                          (have_desc && (rt_desc.Width != last_src_w || rt_desc.Height != last_src_h)) ||
                          bb_w != last_bb_w || bb_h != last_bb_h || copy_hr != last_hr ||
                          (drawn_rt0 != nullptr) != last_drawn || do_copy != last_copy;
     if (changed || (m_presentationCount % 600) == 0) {
-      if (rt_copy_logs++ < 256)
+      if (rt_copy_logs++ < rt_copy_quota)
         Logger::warn(str::format(
             "[rt-copy] present=", m_presentationCount, " mode=", diag_mode, " ", pal4_diag_mode_name(diag_mode),
             " src=", drawn_rt0 ? "drawn" : "bound", " copy=",
@@ -1108,6 +1142,28 @@ MTLD3D9SwapChain::Present(
   // the lambda is destroyed (post-Metal-retire) rather than when this
   // function returns. d3d11_swapchain.cpp is the literal model.
   auto state = active_presenter->synchronizeLayerProperties();
+
+  // Final present geometry, once per 180-Present diag window (plus the
+  // first Present): the layer's REAL drawableSize after every extent
+  // decision above, and whether the presenter will 1:1 blit or scale
+  // (linear) the backbuffer into it. This is the line that proves or
+  // refutes a pinned 800x600 drawable under a 1024x768 backbuffer in
+  // the 3D scene, long after the extent-decision logs deduped away.
+  {
+    const uint32_t diag_frame = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    if (diag_frame <= 1 || diag_frame % kPal4DiagFramesPerMode == 0) {
+      WMTLayerProps final_props{};
+      active_layer.getProps(final_props);
+      const bool matched = (uint64_t)final_props.drawable_width == bb_w &&
+                           (uint64_t)final_props.drawable_height == bb_h;
+      Logger::warn(str::format(
+          "[present-extent] present=", m_presentationCount, " diagFrame=", diag_frame,
+          " backbuffer=", bb_w, "x", bb_h, " drawableSize=", (uint64_t)final_props.drawable_width, "x",
+          (uint64_t)final_props.drawable_height, " contents_scale=", final_props.contents_scale,
+          " present=", matched ? "blit" : "scale-linear"
+      ));
+    }
+  }
 
   // d3d11_swapchain.cpp is the literal model: chunk->emitcc with
   // ctx.present(backbuffer Rc<>, presenter, vsync_duration, metadata).

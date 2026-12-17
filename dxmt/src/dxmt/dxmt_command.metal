@@ -373,7 +373,11 @@ constant bool present_backbuffer_is_ms [[function_constant(kPresentFCIndex_Backb
 constant bool present_backbuffer_is_not_ms = !present_backbuffer_is_ms;
 constant bool present_gamma_enabled [[function_constant(kPresentFCIndex_GammaEnabled)]];
 
-constexpr sampler s(coord::normalized);
+// Scaled present must interpolate: the default filter is nearest, which
+// turns a 1024x768 backbuffer presented into an 800x600 drawable (PAL4)
+// into large nearest blocks, and the compositor then upscales those.
+// Clamp-to-edge keeps the quad border from wrapping.
+constexpr sampler present_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
 constexpr sampler gamma_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
 
 struct DXMTPresentMetadata {
@@ -403,7 +407,7 @@ float3 to_srgb(float3 linear) {
   } else {
     output = present_backbuffer_size_matched
       ? source.read(uint2(input.position.xy))
-      : source.sample(s, input.uv);
+      : source.sample(present_sampler, input.uv);
   }
   float3 output_rgb = output.xyz;
   if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {

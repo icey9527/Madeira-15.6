@@ -1756,6 +1756,10 @@ private:
   uint32_t m_diagRt0Switches = 0;
   uint64_t m_diagLastStateHash = 0;
   uint32_t m_diagStateLogs = 0, m_diagStateSuppressed = 0;
+  // Present-window (180 Presents) the pal4-draw quota above belongs to;
+  // ~0u = none yet. A new window resets the quota and the state hash so
+  // a later scene always gets records (see QueueBatchedDraw).
+  uint32_t m_diagQuotaWindow = ~0u;
   // Bound depth-stencil surface. NULL is allowed (depth-disabled
   // rendering). Same private-ref pinning shape as the RT array.
   Com<class MTLD3D9Surface, false> m_depthStencilSurface;

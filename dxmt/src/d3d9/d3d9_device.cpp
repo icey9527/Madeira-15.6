@@ -8024,6 +8024,22 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
         ++m_diagRt0Switches;
       m_diagLastRt0 = m_renderTargets[0].ptr();
     }
+    // Diagnostic quota: the old flat 1024-record cap was exhausted by
+    // loading/menu state churn before the 3D scene ever drew, leaving
+    // the scene that actually looks wrong with no records. Reserve the
+    // bulk for present>=540 (small per-window allowance before that for
+    // a baseline) and reset quota + state hash every 180-Present window
+    // (the pal4 mode rotation cadence), so each new scene/mode window
+    // logs its current state afresh instead of inheriting a spent cap.
+    const uint32_t diag_frame = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    const uint32_t diag_window = diag_frame / kPal4DiagFramesPerMode;
+    if (diag_window != m_diagQuotaWindow) {
+      m_diagQuotaWindow = diag_window;
+      m_diagStateLogs = 0;
+      m_diagStateSuppressed = 0;
+      m_diagLastStateHash = 0; // force one record of the new window's state
+    }
+    const uint32_t diag_quota = diag_frame >= 540 ? 256 : 64;
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     mix(reinterpret_cast<uintptr_t>(m_vertexShader.ptr()));
@@ -8043,7 +8059,7 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
     mix((uint64_t)draw.primitive_type << 8 | draw.type);
     if (h != m_diagLastStateHash) {
       m_diagLastStateHash = h;
-      if (m_diagStateLogs < 1024) {
+      if (m_diagStateLogs < diag_quota) {
         ++m_diagStateLogs;
         const D3DMATRIX wvp = mat4_multiply(mat4_multiply(m_transforms[10], m_transforms[0]), m_transforms[1]);
         const D3DMATRIX &tm = m_transforms[2];
@@ -8071,8 +8087,38 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
         }
         float lod_bias;
         std::memcpy(&lod_bias, &m_samplerStates[0][D3DSAMP_MIPMAPLODBIAS], sizeof(float));
+        // SetLOD floor + the Metal texture's physical mip count/bias:
+        // D3D levelCount alone cannot show a clamped-away top level
+        // (mipBias) or a SetLOD that pushes sampling into a tiny mip,
+        // either of which reads on screen as a magnified/blurry texture.
+        uint32_t tex0_setlod = 0, tex0_metal_mips = 0, tex0_mip_bias = 0;
+        uint32_t tex0_metal_w = 0, tex0_metal_h = 0;
+        if (m_textures[0].ptr()) {
+          tex0_setlod = m_textures[0]->commonTextureLod();
+          if (auto &rc = m_textures[0]->dxmtTexture()) {
+            tex0_metal_mips = rc->mipLevelCount();
+            tex0_mip_bias = rc->mipBias();
+            tex0_metal_w = rc->width();
+            tex0_metal_h = rc->height();
+          }
+        }
+        uint32_t tex1_w = 0, tex1_h = 0, tex1_levels = 0, tex1_setlod = 0, tex1_metal_mips = 0;
+        if (auto *tex = dynamic_cast<MTLD3D9Texture *>(m_textures[1].ptr())) {
+          D3DSURFACE_DESC desc{};
+          if (SUCCEEDED(tex->GetLevelDesc(0, &desc))) {
+            tex1_w = desc.Width;
+            tex1_h = desc.Height;
+          }
+          tex1_levels = tex->levelCount();
+        }
+        if (m_textures[1].ptr()) {
+          tex1_setlod = m_textures[1]->commonTextureLod();
+          if (auto &rc = m_textures[1]->dxmtTexture())
+            tex1_metal_mips = rc->mipLevelCount();
+        }
         Logger::warn(str::format(
-            "[pal4-draw] mode=", (uint32_t)draw.diag_mode, " prim=", (uint32_t)draw.primitive_type,
+            "[pal4-draw] present=", diag_frame, " mode=", (uint32_t)draw.diag_mode,
+            " prim=", (uint32_t)draw.primitive_type,
             " n=", draw.vertex_or_index_count, " idx=", draw.type == BatchedDraw::kIndexed ? 1 : 0,
             " vs=", has_vs ? (pos_t ? "ffp(posT)" : "prog") : "ffp", " vsPtr=",
             static_cast<const void *>(m_vertexShader.ptr()), " ps=", has_ps ? "prog" : "ffp", " psPtr=",
@@ -8090,6 +8136,11 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
             " filt=", m_samplerStates[0][D3DSAMP_MAGFILTER], "/", m_samplerStates[0][D3DSAMP_MINFILTER], "/",
             m_samplerStates[0][D3DSAMP_MIPFILTER], " maxMip=", m_samplerStates[0][D3DSAMP_MAXMIPLEVEL],
             " lodBias=", lod_bias, " aniso=", m_samplerStates[0][D3DSAMP_MAXANISOTROPY],
+            " setLOD=", tex0_setlod, " metalMips=", tex0_metal_mips, " mipBias=", tex0_mip_bias, " metalSize=",
+            tex0_metal_w, "x", tex0_metal_h, " tex1=", static_cast<const void *>(m_textures[1].ptr()), " ", tex1_w,
+            "x", tex1_h, " lv=", tex1_levels, " setLOD=", tex1_setlod, " metalMips=", tex1_metal_mips,
+            " samp1 filt=", m_samplerStates[1][D3DSAMP_MAGFILTER], "/", m_samplerStates[1][D3DSAMP_MINFILTER], "/",
+            m_samplerStates[1][D3DSAMP_MIPFILTER], " maxMip=", m_samplerStates[1][D3DSAMP_MAXMIPLEVEL],
             " tss0 tci=0x", std::hex, m_textureStageStates[0][D3DTSS_TEXCOORDINDEX], " ttf=0x",
             m_textureStageStates[0][D3DTSS_TEXTURETRANSFORMFLAGS], std::dec, " colorOp=",
             m_textureStageStates[0][D3DTSS_COLOROP], " wvpDiag=", wvp.m[0][0], ",", wvp.m[1][1], ",", wvp.m[2][2],
