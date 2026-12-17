@@ -6279,16 +6279,22 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   // implicit-DS auto-target path passes through, and the swapchain
   // back-buffer surfaces are created with the usage bit set, so this
   // gate has no effect on dxmt's own creates.
-  if (surface && !(surface->desc().Usage & D3DUSAGE_RENDERTARGET))
+  if (surface && !(surface->desc().Usage & D3DUSAGE_RENDERTARGET)) {
+    if (RenderTargetIndex == 0)
+      ++m_setRtFail;
     return D3DERR_INVALIDCALL;
+  }
   // The usage bit alone is not sufficient: a texture created with
   // stray RENDERTARGET usage on a sampler-only format (CreateTexture
   // accepts those, matching wined3d) carries the bit but has no
   // attachable Metal format. Fail the bind here, not in the encoder.
   // NULL-FOURCC targets stay bindable; the render pass drops the slot.
   if (surface && !IsNullFormat(surface->desc().Format) &&
-      D3DFormatToMetal(surface->desc().Format, D3D9FormatUsage::RenderTarget) == WMTPixelFormatInvalid)
+      D3DFormatToMetal(surface->desc().Format, D3D9FormatUsage::RenderTarget) == WMTPixelFormatInvalid) {
+    if (RenderTargetIndex == 0)
+      ++m_setRtFail;
     return D3DERR_INVALIDCALL;
+  }
 
   // No-op rebind on a non-zero slot. Slot 0 falls through because D3D9
   // spec resets viewport+scissor on every SetRenderTarget(0, ...) call,
@@ -6307,6 +6313,12 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   // remains RT-correct without a FlushDrawBatch here.
   // Queued draws resolve before the SetRef op below is applied, so
   // they still observe the pre-Set binding.
+  if (RenderTargetIndex == 0 && surface) {
+    if (isBackBufferSizedRt0(surface))
+      ++m_setRtFull;
+    else
+      ++m_setRtSmall;
+  }
   bool surface_changed = m_renderTargets[RenderTargetIndex].ptr() != surface;
   if (surface_changed) {
     drainPendingClear();
@@ -6531,16 +6543,58 @@ MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
 
 void
 MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
-  if (!rt || m_lastDrawnRt0.ptr() == rt)
+  if (!rt)
     return;
+  const uint32_t stamp = pal4_diag_frame_counter().load(std::memory_order_relaxed);
   if (m_implicitSwapChain && rt == m_implicitSwapChain->backBuffer()) {
     // The app drew/cleared/blitted bb0 itself: it owns the presented
     // frame now, so a persisted offscreen record must not overwrite it.
     m_lastDrawnRt0 = nullptr;
+    m_fullFrameWriteStamp = stamp;
     return;
   }
-  if (isBackBufferSizedRt0(rt))
+  if (isBackBufferSizedRt0(rt)) {
     m_lastDrawnRt0 = rt;
+    m_fullFrameWriteStamp = stamp;
+  } else if (m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
+             m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
+             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
+    // Scene-sized viewport into a small RT (PAL4 gameplay): remember it
+    // as the live-frame fallback; Present uses it only if the full
+    // record is stale, so normal small passes never hijack the frame.
+    m_lastSmallFrameRt0 = rt;
+    m_smallFrameWriteStamp = stamp;
+  }
+}
+
+IDirect3DSurface9 *
+MTLD3D9Device::lastSmallFrameRt0() {
+  return m_lastSmallFrameRt0.ptr();
+}
+
+uint32_t
+MTLD3D9Device::fullFrameWriteStamp() {
+  return m_fullFrameWriteStamp;
+}
+
+uint32_t
+MTLD3D9Device::smallFrameWriteStamp() {
+  return m_smallFrameWriteStamp;
+}
+
+uint32_t
+MTLD3D9Device::setRtFullCount() {
+  return m_setRtFull;
+}
+
+uint32_t
+MTLD3D9Device::setRtSmallCount() {
+  return m_setRtSmall;
+}
+
+uint32_t
+MTLD3D9Device::setRtFailCount() {
+  return m_setRtFail;
 }
 
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
@@ -8051,7 +8105,9 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " progPs=", m_diagProgPs, " positionT=", m_diagPositionT, " positionTOnRt=", m_diagPositionTOnRt,
       " rt0Switches=", m_diagRt0Switches, " stateLogs=", m_diagStateLogs, " suppressed=", m_diagStateSuppressed,
       " posTRt=", m_diagPosTRt, " ", m_diagPosTRtW, "x", m_diagPosTRtH, " posTDraws=", m_diagPosTDraws,
-      " posTOtherRt=", m_diagPosTOtherRtDraws
+      " posTOtherRt=", m_diagPosTOtherRtDraws,
+      " setRtFull=", m_setRtFull, " setRtSmall=", m_setRtSmall, " setRtFail=", m_setRtFail,
+      " fullStamp=", m_fullFrameWriteStamp, " smallStamp=", m_smallFrameWriteStamp
   ));
   m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
   m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
