@@ -2752,6 +2752,10 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *pPresentationParameters) {
   if (m_depthStencilSurface.ptr())
     QueueRefOp(PendingRefOp::DepthStencilSurface, nullptr);
   m_depthStencilSurface = nullptr;
+  // The recorded frame surface belongs to the pre-Reset frame; dropping
+  // it stops the first post-Reset Present copying a stale RT into the
+  // rebuilt backbuffer.
+  m_lastDrawnRt0 = nullptr;
 
   // 3. Tell the swapchain to drop + rebuild its backbuffer at the new
   //    dimensions/format. If that fails (OOM / bad format), the chain
@@ -6469,6 +6473,16 @@ MTLD3D9Device::boundRt0() {
   return m_renderTargets[0].ptr();
 }
 
+IDirect3DSurface9 *
+MTLD3D9Device::lastDrawnRt0() {
+  return m_lastDrawnRt0.ptr();
+}
+
+void
+MTLD3D9Device::clearLastDrawnRt0() {
+  m_lastDrawnRt0 = nullptr;
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
@@ -6529,6 +6543,11 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   // No-flags-set is a no-op.
   if (!(Flags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)))
     return D3D_OK;
+  // A colour clear writes RT0: record it as the frame's surface for the
+  // Present copy (see lastDrawnRt0). Depth/stencil-only clears do
+  // not touch colour, so they must not claim the frame.
+  if ((Flags & D3DCLEAR_TARGET) && m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr())
+    m_lastDrawnRt0 = m_renderTargets[0];
 
   // Drain any queued draws first so they land on the pre-Clear pass.
   // the chunk's startRenderPass sees loadAction=Load for the matching
@@ -7963,6 +7982,12 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
 
 void
 MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
+  // Every draw entry point (DP/DIP/DPUP/DIPUP) funnels through here, so
+  // this is the one place that knows which RT0 the frame was actually
+  // drawn into, whatever gets bound afterwards. Pointer compare first:
+  // the steady state is the same RT0 for a whole frame.
+  if (m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr())
+    m_lastDrawnRt0 = m_renderTargets[0];
   // Regenerate any bound AUTOGENMIPMAP texture's dirty mip chain before this
   // draw is pushed, so the mip-gen op precedes the draws that sample it in the
   // op stream (DXVK PrepareDraw shape). The hot path pays a single relaxed load

@@ -945,20 +945,69 @@ MTLD3D9SwapChain::Present(
   // consumed, so a frame that clears and presents still gets the wipe.
   m_device->FlushDrawBatch();
   m_device->flushOpenWork();
-  // PAL4 binds its own 1024x768 RT0 and never copies to bb0; Present
-  // reads bb0 (black). Copy bound RT0 into bb0 before present.
+  // PAL4 draws into its own RT0 and never copies to bb0; Present reads
+  // bb0. Copy the frame's RT0 into bb0 before present. The source is
+  // the last RT0 actually drawn to / colour-cleared this frame, NOT
+  // whatever is bound now: after entering gameplay PAL4's picture froze
+  // on the loading screen while presents kept running, consistent with
+  // bb0 being restored (or another surface bound, or the RT resized)
+  // between the draw and Present, which the old bound-and-same-size
+  // gate silently skipped. Only when nothing was drawn/cleared this
+  // frame do we fall back to the bound RT0 (the original behaviour,
+  // for frames composed purely by blits). Sizes need not match:
+  // StretchRect scales (linear filter when scaling, none at 1:1).
   if (!m_backBuffers.empty()) {
-    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
+    IDirect3DSurface9 *drawn_rt0 = m_device->lastDrawnRt0();
+    IDirect3DSurface9 *src_rt0 = drawn_rt0 ? drawn_rt0 : m_device->boundRt0();
+    IDirect3DSurface9 *bb0 = m_backBuffers[0].ptr();
     D3DSURFACE_DESC rt_desc = {};
-    if (bound_rt0 && bound_rt0 != m_backBuffers[0].ptr() && SUCCEEDED(bound_rt0->GetDesc(&rt_desc)) &&
-        rt_desc.Width == bb_w && rt_desc.Height == bb_h) {
-      static unsigned rt_copy_logs;
-      HRESULT copy_hr = m_device->StretchRect(bound_rt0, nullptr, m_backBuffers[0].ptr(), nullptr, D3DTEXF_NONE);
-      if (rt_copy_logs++ < 4)
-        Logger::warn(str::format("[rt-copy] present=", m_presentationCount, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec));
+    const bool have_desc = src_rt0 && SUCCEEDED(src_rt0->GetDesc(&rt_desc));
+    HRESULT copy_hr = D3D_OK;
+    const bool do_copy = have_desc && src_rt0 != bb0 && rt_desc.Width > 0 && rt_desc.Height > 0;
+    if (do_copy) {
+      const bool scaling = rt_desc.Width != bb_w || rt_desc.Height != bb_h;
+      copy_hr = m_device->StretchRect(
+          src_rt0, nullptr, bb0, nullptr, scaling ? D3DTEXF_LINEAR : D3DTEXF_NONE
+      );
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
     }
+    // Change-only log (plus a slow heartbeat): identity + extents of
+    // source/bound/bb0 and the copy outcome, so a frozen frame says
+    // exactly which gate or surface it hit without flooding per frame.
+    static const void *last_src;
+    static const void *last_bound;
+    static uint32_t last_src_w, last_src_h, last_bb_w, last_bb_h;
+    static HRESULT last_hr;
+    static bool last_drawn, last_copy;
+    static unsigned rt_copy_logs;
+    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
+    const bool changed = src_rt0 != last_src || bound_rt0 != last_bound ||
+                         (have_desc && (rt_desc.Width != last_src_w || rt_desc.Height != last_src_h)) ||
+                         bb_w != last_bb_w || bb_h != last_bb_h || copy_hr != last_hr ||
+                         (drawn_rt0 != nullptr) != last_drawn || do_copy != last_copy;
+    if (changed || (m_presentationCount % 600) == 0) {
+      if (rt_copy_logs++ < 256)
+        Logger::warn(str::format(
+            "[rt-copy] present=", m_presentationCount, " src=", drawn_rt0 ? "drawn" : "bound", " copy=",
+            do_copy ? 1 : 0, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec, " srcPtr=",
+            static_cast<const void *>(src_rt0), " srcSize=", have_desc ? rt_desc.Width : 0, "x",
+            have_desc ? rt_desc.Height : 0, " boundPtr=", static_cast<const void *>(bound_rt0), " bbPtr=",
+            static_cast<const void *>(bb0), " bbSize=", bb_w, "x", bb_h
+        ));
+      last_src = src_rt0;
+      last_bound = bound_rt0;
+      last_src_w = have_desc ? rt_desc.Width : 0;
+      last_src_h = have_desc ? rt_desc.Height : 0;
+      last_bb_w = bb_w;
+      last_bb_h = bb_h;
+      last_hr = copy_hr;
+      last_drawn = drawn_rt0 != nullptr;
+      last_copy = do_copy;
+    }
+    // Consume the record only now: it held the ref keeping src alive
+    // through GetDesc/StretchRect above.
+    m_device->clearLastDrawnRt0();
   }
   // Present hDestWindowOverride: retarget this frame to the override
   // window's presenter (created on first use), leaving the device

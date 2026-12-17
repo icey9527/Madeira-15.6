@@ -396,6 +396,16 @@ public:
   // Currently bound render target 0, for the swapchain Present copy of a
   // bound RT0 that is not the backbuffer into bb0.
   IDirect3DSurface9 *boundRt0();
+  // RT0 most recently drawn to / colour-cleared since the last Present
+  // consumed it (nullptr if none). Present copies THIS into bb0: an app
+  // may restore bb0 as RT0 (or bind something else) after drawing its
+  // frame into its own RT, so the binding at Present time is not proof
+  // of where the frame lives. The record itself holds the private ref
+  // keeping the surface alive, so Present must clearLastDrawnRt0()
+  // only after the copy is queued; clearing also stops a later
+  // draw-less Present re-copying a stale RT over bb0.
+  IDirect3DSurface9 *lastDrawnRt0();
+  void clearLastDrawnRt0();
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
@@ -1722,6 +1732,12 @@ private:
   // to the implicit backbuffer at ctor/Reset; SetRenderTarget(0, NULL)
   // is rejected per wined3d's contract.
   Com<class MTLD3D9Surface, false> m_renderTargets[D3D_MAX_SIMULTANEOUS_RENDERTARGETS];
+  // Last RT0 actually drawn to (QueueBatchedDraw) or colour-cleared
+  // (Clear with D3DCLEAR_TARGET) since the last Present consumed it via
+  // clearLastDrawnRt0. Private-ref pinning like m_renderTargets, so the
+  // surface stays alive even if the app unbinds and releases it before
+  // Present. Cleared on Reset alongside the RT slots.
+  Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
   // Bound depth-stencil surface. NULL is allowed (depth-disabled
   // rendering). Same private-ref pinning shape as the RT array.
   Com<class MTLD3D9Surface, false> m_depthStencilSurface;
