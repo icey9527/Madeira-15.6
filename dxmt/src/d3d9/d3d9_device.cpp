@@ -5492,7 +5492,27 @@ MTLD3D9Device::StretchRect(
     D3DTEXTUREFILTERTYPE Filter
 ) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_StretchRect);
-  return stretchRectImpl(pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter, /* from_readback */ false);
+  HRESULT hr =
+      stretchRectImpl(pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter, /* from_readback */ false);
+  if (SUCCEEDED(hr) && pDestSurface) {
+    // A frame composed by blits never passes QueueBatchedDraw/Clear,
+    // so record a full-size blit destination as the frame surface.
+    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface));
+    static const void *last_src, *last_dst;
+    static unsigned blit_logs;
+    if ((pSourceSurface != last_src || pDestSurface != last_dst) && blit_logs++ < 128) {
+      last_src = pSourceSurface;
+      last_dst = pDestSurface;
+      D3DSURFACE_DESC sd = {}, dd = {};
+      pSourceSurface->GetDesc(&sd);
+      pDestSurface->GetDesc(&dd);
+      Logger::warn(str::format(
+          "[stretchrect] src=", static_cast<const void *>(pSourceSurface), " ", sd.Width, "x", sd.Height,
+          " dst=", static_cast<const void *>(pDestSurface), " ", dd.Width, "x", dd.Height
+      ));
+    }
+  }
+  return hr;
 }
 
 // GetRenderTargetData's DEFAULT-pool forward copies a render target into a plain
@@ -6290,6 +6310,14 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   bool surface_changed = m_renderTargets[RenderTargetIndex].ptr() != surface;
   if (surface_changed) {
     drainPendingClear();
+    if (RenderTargetIndex == 0 && surface) {
+      static unsigned setrt_logs;
+      if (setrt_logs++ < 256)
+        Logger::warn(str::format(
+            "[setrt] rt0=", static_cast<const void *>(surface), " ", surface->desc().Width, "x",
+            surface->desc().Height
+        ));
+    }
   }
 
   // Com<,false> assignment drops the previously-bound surface's priv
@@ -6496,6 +6524,20 @@ MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
   return rt->desc().Width == bb->desc().Width && rt->desc().Height == bb->desc().Height;
 }
 
+void
+MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
+  if (!rt || m_lastDrawnRt0.ptr() == rt)
+    return;
+  if (m_implicitSwapChain && rt == m_implicitSwapChain->backBuffer()) {
+    // The app drew/cleared/blitted bb0 itself: it owns the presented
+    // frame now, so a persisted offscreen record must not overwrite it.
+    m_lastDrawnRt0 = nullptr;
+    return;
+  }
+  if (isBackBufferSizedRt0(rt))
+    m_lastDrawnRt0 = rt;
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
@@ -6562,9 +6604,8 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   // backbuffer-sized RT0 claims it: clearing a small RT later in the
   // frame must not replace the full-size frame record (Present would
   // scale the small surface up to the whole backbuffer -- blur).
-  if ((Flags & D3DCLEAR_TARGET) && m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr() &&
-      isBackBufferSizedRt0(m_renderTargets[0].ptr()))
-    m_lastDrawnRt0 = m_renderTargets[0];
+  if (Flags & D3DCLEAR_TARGET)
+    noteFrameSurface(m_renderTargets[0].ptr());
 
   // Drain any queued draws first so they land on the pre-Clear pass.
   // the chunk's startRenderPass sees loadAction=Load for the matching
@@ -8202,8 +8243,7 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
   // surface up to the full backbuffer (large-block blur), and merely
   // skipping the scaled copy froze the picture instead. Ignoring
   // small RTs here keeps the full-size frame as the copy source.
-  if (m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr() && isBackBufferSizedRt0(m_renderTargets[0].ptr()))
-    m_lastDrawnRt0 = m_renderTargets[0];
+  noteFrameSurface(m_renderTargets[0].ptr());
   // Regenerate any bound AUTOGENMIPMAP texture's dirty mip chain before this
   // draw is pushed, so the mip-gen op precedes the draws that sample it in the
   // op stream (DXVK PrepareDraw shape). The hot path pays a single relaxed load
