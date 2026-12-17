@@ -46,7 +46,7 @@ text = replace_once(
     '#include "../../../../build/madeira_cfg.h"',
     '#include "../../../../build/madeira_cfg.h"\n'
     '#include "ios_alert_rescue.h"\n'
-    'static volatile LONG64 ios_alert_rescues;\n'
+    'static volatile long long ios_alert_rescues;\n'
     'static inline int ios_alert_rescue_ms( void )\n'
     '{\n'
     '    static int cached = -1;\n'

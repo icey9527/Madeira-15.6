@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "d3d9_swapchain.hpp"
 #include "d3d9_guest_alloc.hpp"
 #include <version.h>

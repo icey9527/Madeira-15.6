@@ -875,6 +875,7 @@ compile_dxso(
       );
       if (oPts_used && vs_inject_point_size)
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
+    } else if (sm3_vs_outputs) {
       // SM3 VS: walk dcls, emit one OutputVertex per `dcl_<usage> o#`.
       // Position routes to the oPos slot (already defined above);
       // PointSize routes to the AIR [[point_size]] output via

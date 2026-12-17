@@ -1,0 +1,116 @@
+name: CI 32-bit WoW64 Runtime
+description: CI 32-bit WoW64 Runtime
+inputs:
+  mode:
+    description: split or single
+    required: true
+  xcode:
+    description: xcode
+    required: true
+  winesha:
+    description: winesha
+    required: true
+  dxmtsha:
+    description: dxmtsha
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore llvm-mingw
+      if: inputs.mode == 'split'
+      uses: actions/cache/restore@v4
+      with:
+        path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+        key: llvm-mingw-20260421-macos-universal
+        fail-on-cache-miss: true
+
+    - name: Restore 32-bit Windows runtime
+      id: wow64-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: app/Madeira/i386-windows
+        key: wine-i386-v2-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ inputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
+
+    - name: Prepare Wine submodule & host tools (for 32-bit build)
+      if: inputs.mode == 'split' && steps.wow64-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: git submodule update --init --depth 1 -- wine
+
+    - name: Resolve Wine build inputs (for 32-bit build)
+      id: wine-inputs
+      if: inputs.mode == 'split' && steps.wow64-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: echo "key=$(python3 tools/ci/wine-cache-key.py)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Wine host tools (for 32-bit build)
+      if: inputs.mode == 'split' && steps.wow64-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          wine/build-macos
+          wine/build-arm64ec
+        key: wine-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+
+    - name: Restore incremental 32-bit build
+      id: wow64-build-cache
+      if: steps.wow64-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          wine/build-i386
+          dxmt/build-pe-i386
+        key: wine-i386-build-v3-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+        restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-
+
+    - name: Build 32-bit Windows runtime (Wine i386 + DXMT i386)
+      id: wow64
+      if: steps.wow64-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        mkdir -p ci-logs
+        brew install meson ninja bison flex || true
+        export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
+        env -u IPHONEOS_DEPLOYMENT_TARGET bash build/wine-i386/build.sh > >(tee ci-logs/wine-i386.log) 2>&1
+        python3 tools/ci/verify-wow64.py app/Madeira
+
+    - name: Save incremental 32-bit build after failure
+      if: ${{ !cancelled() && steps.wow64.outcome == 'failure' }}
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          wine/build-i386
+          dxmt/build-pe-i386
+        key: ${{ steps.wow64-build-cache.outputs.cache-primary-key }}
+
+    - name: Save completed 32-bit Windows runtime
+      if: success() && steps.wow64-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: app/Madeira/i386-windows
+        key: ${{ steps.wow64-cache.outputs.cache-primary-key }}
+
+    - name: Verify 32-bit Windows runtime
+      if: success()
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: python3 tools/ci/verify-wow64.py app/Madeira
+
+    - name: Upload WoW64 artifacts
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-wow64
+        path: app/Madeira/i386-windows
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Upload WoW64 logs
+      if: always() && inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-logs-wow64
+        path: ci-logs/
+        if-no-files-found: ignore
