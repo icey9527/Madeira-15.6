@@ -911,7 +911,7 @@ MTLD3D9SwapChain::Present(
   if (m_backBuffers.size() == 1 && m_params.SwapEffect != D3DSWAPEFFECT_COPY && m_frontCanvas == nullptr &&
       m_frontSnapshot == nullptr) {
     const char *snap_env = std::getenv("MADEIRA_D3D9_FRONT_SNAPSHOT");
-    if (!snap_env || snap_env[0] != '0') {
+    if (m_frontSnapshotArmed || (snap_env && snap_env[0] == '1')) {
       WMTTextureInfo cinfo = {};
       D3DSURFACE_DESC cdesc;
       backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);

@@ -163,12 +163,11 @@ compile_ffp_vs(
           .type = air::msl_float4,
       }
   );
-  uint32_t oBlendWeight_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "BLENDWEIGHT0", .type = air::msl_float4});
-  uint32_t oBlendIndices_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "BLENDINDICES0", .type = air::msl_float4});
-  uint32_t oNormal_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "NORMAL0", .type = air::msl_float4});
-  uint32_t oTangent_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "TANGENT0", .type = air::msl_float4});
-  uint32_t oBinormal_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "BINORMAL0", .type = air::msl_float4});
-  uint32_t oDepth_arg_idx = sig.DefineOutput(air::OutputVertex{.user = "DEPTH0", .type = air::msl_float4});
+  // Note: Do NOT unconditionally emit BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
+  // TANGENT0/BINORMAL0/DEPTH0 on POSITIONT FFP VS. Neither compile_ffp_ps nor
+  // compile_dxso PS (after dropping unwritten stubs) claims them, and Metal
+  // on iPadOS 15.6 (AGXMetal13_3) rejects PSOs with unmatched varyings
+  // ("Failed to materializeAll.").
   uint32_t oPts_arg_idx = ~0u;
   if (key->point_size != 0)
     oPts_arg_idx = sig.DefineOutput(air::OutputPointSize{});
@@ -859,16 +858,12 @@ compile_ffp_vs(
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
   retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
-  auto emit_extra = [&](const DXSO_IA_INPUT_ELEMENT *el, float x, float y, float z, float w, uint32_t arg_idx) {
-    Value *v = el ? fetch_element(*el) : splat4(context, x, y, z, w);
-    retval = builder.CreateInsertValue(retval, v, {arg_idx});
-  };
-  emit_extra(blendweight_element, 0.f, 0.f, 0.f, 0.f, oBlendWeight_arg_idx);
-  emit_extra(blendindices_element, 0.f, 0.f, 0.f, 0.f, oBlendIndices_arg_idx);
-  emit_extra(normal_element, 0.f, 0.f, 1.f, 0.f, oNormal_arg_idx);
-  emit_extra(tangent_element, 0.f, 0.f, 0.f, 0.f, oTangent_arg_idx);
-  emit_extra(binormal_element, 0.f, 0.f, 0.f, 0.f, oBinormal_arg_idx);
-  emit_extra(depth_element, 0.f, 0.f, 0.f, 0.f, oDepth_arg_idx);
+  (void)blendweight_element;
+  (void)blendindices_element;
+  (void)normal_element;
+  (void)tangent_element;
+  (void)binormal_element;
+  (void)depth_element;
   if (oPts_arg_idx != ~0u) {
     Value *point_size;
     if (key->point_scale != 0 && pos_element) {
