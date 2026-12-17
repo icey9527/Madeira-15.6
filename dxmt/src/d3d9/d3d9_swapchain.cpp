@@ -963,7 +963,14 @@ MTLD3D9SwapChain::Present(
     D3DSURFACE_DESC rt_desc = {};
     const bool have_desc = src_rt0 && SUCCEEDED(src_rt0->GetDesc(&rt_desc));
     HRESULT copy_hr = D3D_OK;
-    const bool do_copy = have_desc && src_rt0 != bb0 && rt_desc.Width > 0 && rt_desc.Height > 0;
+    const uint32_t diag_mode = pal4_diag_mode();
+    // PAL4 mode 5: only a full-size (== backbuffer) drawn RT0 is copied;
+    // a scaled copy is skipped so its effect on the picture (and on any
+    // 2D already in bb0) is isolated from the other variants.
+    const bool diag_skip_scaled =
+        diag_mode == 5 && have_desc && (rt_desc.Width != bb_w || rt_desc.Height != bb_h);
+    const bool do_copy =
+        have_desc && src_rt0 != bb0 && rt_desc.Width > 0 && rt_desc.Height > 0 && !diag_skip_scaled;
     if (do_copy) {
       const bool scaling = rt_desc.Width != bb_w || rt_desc.Height != bb_h;
       copy_hr = m_device->StretchRect(
@@ -989,7 +996,8 @@ MTLD3D9SwapChain::Present(
     if (changed || (m_presentationCount % 600) == 0) {
       if (rt_copy_logs++ < 256)
         Logger::warn(str::format(
-            "[rt-copy] present=", m_presentationCount, " src=", drawn_rt0 ? "drawn" : "bound", " copy=",
+            "[rt-copy] present=", m_presentationCount, " mode=", diag_mode, " ", pal4_diag_mode_name(diag_mode),
+            " src=", drawn_rt0 ? "drawn" : "bound", " copy=",
             do_copy ? 1 : 0, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec, " srcPtr=",
             static_cast<const void *>(src_rt0), " srcSize=", have_desc ? rt_desc.Width : 0, "x",
             have_desc ? rt_desc.Height : 0, " boundPtr=", static_cast<const void *>(bound_rt0), " bbPtr=",
@@ -1008,6 +1016,15 @@ MTLD3D9SwapChain::Present(
     // Consume the record only now: it held the ref keeping src alive
     // through GetDesc/StretchRect above.
     m_device->clearLastDrawnRt0();
+  }
+  // PAL4 diagnostic rotation: at each mode boundary log the frame
+  // census under the mode that just ran, then advance. The first
+  // Present logs too, so the log always names the starting mode.
+  {
+    const uint32_t diag_frame = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    if (diag_frame == 0 || (diag_frame + 1) % kPal4DiagFramesPerMode == 0)
+      m_device->pal4DiagFrameSummary(m_presentationCount, pal4_diag_mode());
+    pal4_diag_advance_frame();
   }
   // Present hDestWindowOverride: retarget this frame to the override
   // window's presenter (created on first use), leaving the device

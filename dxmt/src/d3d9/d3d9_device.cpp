@@ -7981,7 +7981,129 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
 }
 
 void
+MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
+  Logger::warn(str::format(
+      "[pal4-diag] present=", present_count, " mode=", mode, " ", pal4_diag_mode_name(mode),
+      " frameDraws=", m_diagDraws, " ffpVs=", m_diagFfpVs, " progVs=", m_diagProgVs, " ffpPs=", m_diagFfpPs,
+      " progPs=", m_diagProgPs, " positionT=", m_diagPositionT, " positionTOnRt=", m_diagPositionTOnRt,
+      " rt0Switches=", m_diagRt0Switches, " stateLogs=", m_diagStateLogs, " suppressed=", m_diagStateSuppressed
+  ));
+  m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
+  m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
+  m_diagLastRt0 = nullptr;
+}
+
+void
 MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
+  // PAL4 diagnostic (d3d9_pal4_diag.hpp): stamp the rotating variant,
+  // census the frame, and log the full draw state whenever its
+  // structural hash changes (capped; WVP/texMat values ride the log
+  // but not the hash, or per-object matrices would exhaust the cap
+  // during loading). Calling-thread state only.
+  draw.diag_mode = static_cast<uint8_t>(pal4_diag_mode());
+  {
+    ++m_diagDraws;
+    const bool has_vs = m_vertexShader.ptr() != nullptr;
+    const bool has_ps = m_pixelShader.ptr() != nullptr;
+    const bool pos_t = m_vertexDeclaration.ptr() && m_vertexDeclaration->hasPositionT();
+    if (has_vs && !pos_t)
+      ++m_diagProgVs;
+    else
+      ++m_diagFfpVs;
+    if (has_ps)
+      ++m_diagProgPs;
+    else
+      ++m_diagFfpPs;
+    if (pos_t) {
+      ++m_diagPositionT;
+      if (m_renderTargets[0].ptr())
+        ++m_diagPositionTOnRt;
+    }
+    if (m_diagLastRt0 != m_renderTargets[0].ptr()) {
+      if (m_diagLastRt0 != nullptr)
+        ++m_diagRt0Switches;
+      m_diagLastRt0 = m_renderTargets[0].ptr();
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(reinterpret_cast<uintptr_t>(m_vertexShader.ptr()));
+    mix(reinterpret_cast<uintptr_t>(m_pixelShader.ptr()));
+    mix(reinterpret_cast<uintptr_t>(m_vertexDeclaration.ptr()));
+    mix(reinterpret_cast<uintptr_t>(m_renderTargets[0].ptr()));
+    mix(reinterpret_cast<uintptr_t>(m_textures[0].ptr()));
+    mix(reinterpret_cast<uintptr_t>(m_textures[1].ptr()));
+    mix((uint64_t)m_viewport.X << 48 | (uint64_t)m_viewport.Y << 32 | (uint64_t)m_viewport.Width << 16 |
+        m_viewport.Height);
+    mix((uint64_t)(uint32_t)m_scissorRect.left << 48 | (uint64_t)(uint32_t)m_scissorRect.top << 32 |
+        (uint64_t)(uint32_t)m_scissorRect.right << 16 | (uint32_t)m_scissorRect.bottom);
+    for (int i = 1; i <= D3DSAMP_DMAPOFFSET; ++i)
+      mix(m_samplerStates[0][i]);
+    for (int i = 0; i <= D3DTSS_CONSTANT; ++i)
+      mix(m_textureStageStates[0][i]);
+    mix((uint64_t)draw.primitive_type << 8 | draw.type);
+    if (h != m_diagLastStateHash) {
+      m_diagLastStateHash = h;
+      if (m_diagStateLogs < 1024) {
+        ++m_diagStateLogs;
+        const D3DMATRIX wvp = mat4_multiply(mat4_multiply(m_transforms[10], m_transforms[0]), m_transforms[1]);
+        const D3DMATRIX &tm = m_transforms[2];
+        char decl_buf[256] = {};
+        size_t decl_off = 0;
+        if (m_vertexDeclaration.ptr()) {
+          for (UINT i = 0; i < m_vertexDeclaration->elementCount() && decl_off < sizeof(decl_buf) - 24; ++i) {
+            const D3DVERTEXELEMENT9 &e = m_vertexDeclaration->elements()[i];
+            if (e.Stream == 0xFF)
+              break;
+            decl_off += (size_t)std::snprintf(
+                decl_buf + decl_off, sizeof(decl_buf) - decl_off, " s%u:o%u:t%u:u%u.%u", e.Stream, e.Offset,
+                e.Type, e.Usage, e.UsageIndex
+            );
+          }
+        }
+        uint32_t tex0_w = 0, tex0_h = 0, tex0_levels = 0;
+        if (auto *tex = dynamic_cast<MTLD3D9Texture *>(m_textures[0].ptr())) {
+          D3DSURFACE_DESC desc{};
+          if (SUCCEEDED(tex->GetLevelDesc(0, &desc))) {
+            tex0_w = desc.Width;
+            tex0_h = desc.Height;
+          }
+          tex0_levels = tex->levelCount();
+        }
+        float lod_bias;
+        std::memcpy(&lod_bias, &m_samplerStates[0][D3DSAMP_MIPMAPLODBIAS], sizeof(float));
+        Logger::warn(str::format(
+            "[pal4-draw] mode=", (uint32_t)draw.diag_mode, " prim=", (uint32_t)draw.primitive_type,
+            " n=", draw.vertex_or_index_count, " idx=", draw.type == BatchedDraw::kIndexed ? 1 : 0,
+            " vs=", has_vs ? (pos_t ? "ffp(posT)" : "prog") : "ffp", " vsPtr=",
+            static_cast<const void *>(m_vertexShader.ptr()), " ps=", has_ps ? "prog" : "ffp", " psPtr=",
+            static_cast<const void *>(m_pixelShader.ptr()), " decl=", static_cast<const void *>(m_vertexDeclaration.ptr()),
+            " fvf=", m_vertexDeclaration.ptr() ? m_vertexDeclaration->fvf() : 0, " elems=[", decl_buf, " ]",
+            " rt0=", static_cast<const void *>(m_renderTargets[0].ptr()), " ",
+            m_renderTargets[0].ptr() ? m_renderTargets[0]->desc().Width : 0, "x",
+            m_renderTargets[0].ptr() ? m_renderTargets[0]->desc().Height : 0, " fmt=",
+            m_renderTargets[0].ptr() ? (uint32_t)m_renderTargets[0]->desc().Format : 0, " vp=", m_viewport.X, ",",
+            m_viewport.Y, ",", m_viewport.Width, "x", m_viewport.Height, " z=", m_viewport.MinZ, "..", m_viewport.MaxZ,
+            " sc=", m_scissorRect.left, ",", m_scissorRect.top, ",", m_scissorRect.right, ",", m_scissorRect.bottom,
+            " tex0=", static_cast<const void *>(m_textures[0].ptr()), " ", tex0_w, "x", tex0_h, " lv=", tex0_levels,
+            " fmt=", m_textures[0].ptr() ? (uint32_t)m_textures[0]->d3dFormat() : 0,
+            " samp0 addr=", m_samplerStates[0][D3DSAMP_ADDRESSU], "/", m_samplerStates[0][D3DSAMP_ADDRESSV],
+            " filt=", m_samplerStates[0][D3DSAMP_MAGFILTER], "/", m_samplerStates[0][D3DSAMP_MINFILTER], "/",
+            m_samplerStates[0][D3DSAMP_MIPFILTER], " maxMip=", m_samplerStates[0][D3DSAMP_MAXMIPLEVEL],
+            " lodBias=", lod_bias, " aniso=", m_samplerStates[0][D3DSAMP_MAXANISOTROPY],
+            " tss0 tci=0x", std::hex, m_textureStageStates[0][D3DTSS_TEXCOORDINDEX], " ttf=0x",
+            m_textureStageStates[0][D3DTSS_TEXTURETRANSFORMFLAGS], std::dec, " colorOp=",
+            m_textureStageStates[0][D3DTSS_COLOROP], " wvpDiag=", wvp.m[0][0], ",", wvp.m[1][1], ",", wvp.m[2][2],
+            ",", wvp.m[3][3], " wvpRow3=", wvp.m[3][0], ",", wvp.m[3][1], ",", wvp.m[3][2],
+            " texMat0=", tm.m[0][0], ",", tm.m[0][1], ",", tm.m[1][0], ",", tm.m[1][1], ",", tm.m[3][0], ",",
+            tm.m[3][1], " vsC0=", m_vsConstantsF[0][0], ",", m_vsConstantsF[0][1], ",", m_vsConstantsF[0][2], ",",
+            m_vsConstantsF[0][3], " vsC1=", m_vsConstantsF[1][0], ",", m_vsConstantsF[1][1], ",", m_vsConstantsF[1][2],
+            ",", m_vsConstantsF[1][3]
+        ));
+      } else {
+        ++m_diagStateSuppressed;
+      }
+    }
+  }
   // Every draw entry point (DP/DIP/DPUP/DIPUP) funnels through here, so
   // this is the one place that knows which RT0 the frame was actually
   // drawn into, whatever gets bound afterwards. Pointer compare first:
@@ -9224,7 +9346,7 @@ MTLD3D9Device::PackDrawConstants(
       uint32_t raw = static_cast<uint32_t>(pod.sampler_states->v[i][D3DSAMP_MIPMAPLODBIAS]);
       float b;
       std::memcpy(&b, &raw, sizeof(b));
-      biases[i] = std::isfinite(b) ? std::clamp(b, -15.0f, 15.0f) : 0.0f;
+      biases[i] = bd.diag_mode == 1 ? 0.0f : (std::isfinite(b) ? std::clamp(b, -15.0f, 15.0f) : 0.0f);
     }
   }
   {
@@ -9248,7 +9370,7 @@ MTLD3D9Device::PackDrawConstants(
     // compile that path, so the mask is inert for them. DXVK derives the
     // same per-sampler projected spec constant from this flag.
     uint32_t projected = 0;
-    for (uint32_t s = 0; s < dxmt::D9ES_MAX_TEXTURE_STAGES; ++s) {
+    for (uint32_t s = 0; s < dxmt::D9ES_MAX_TEXTURE_STAGES && bd.diag_mode != 1 && bd.diag_mode != 2; ++s) {
       if (pod.texture_stage_states->v[s][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED)
         projected |= 1u << s;
     }
@@ -9335,10 +9457,11 @@ MTLD3D9Device::PackDrawConstants(
   // it (the emit gates on resolved_position_transformed).
   float vp_remap[8] = {};
   {
-    const float vpW = static_cast<float>(pod.viewport.Width ? pod.viewport.Width : 1u);
-    const float vpH = static_cast<float>(pod.viewport.Height ? pod.viewport.Height : 1u);
-    const float vpX = static_cast<float>(pod.viewport.X);
-    const float vpY = static_cast<float>(pod.viewport.Y);
+    const bool diag_full_vp = bd.diag_mode == 3 && res.resolved_rt_width != 0 && res.resolved_rt_height != 0;
+    const float vpW = static_cast<float>(diag_full_vp ? res.resolved_rt_width : (pod.viewport.Width ? pod.viewport.Width : 1u));
+    const float vpH = static_cast<float>(diag_full_vp ? res.resolved_rt_height : (pod.viewport.Height ? pod.viewport.Height : 1u));
+    const float vpX = diag_full_vp ? 0.0f : static_cast<float>(pod.viewport.X);
+    const float vpY = diag_full_vp ? 0.0f : static_cast<float>(pod.viewport.Y);
     // Z passes through to clip space when the depth test is actually live (a
     // DS is bound AND D3DRS_ZENABLE), matching DXVK IsZTestEnabled and dxmt's
     // own depth_stencil_info gate, OR when table (pixel) fog is active: table
@@ -9350,7 +9473,9 @@ MTLD3D9Device::PackDrawConstants(
     // The same predicate the fog-mode resolve above uses to select table fog.
     const bool table_fog =
         rs[D3DRS_FOGENABLE] != FALSE && (ffp_ps || ps->metadata().major < 3) && rs[D3DRS_FOGTABLEMODE] != D3DFOG_NONE;
-    const float zt = ((res.resolved_ds_handle != 0 && rs[D3DRS_ZENABLE] != D3DZB_FALSE) || table_fog) ? 1.0f : 0.0f;
+    const float zt = bd.diag_mode == 4
+                         ? 0.0f
+                         : (((res.resolved_ds_handle != 0 && rs[D3DRS_ZENABLE] != D3DZB_FALSE) || table_fog) ? 1.0f : 0.0f);
     vp_remap[0] = 2.0f / vpW; // invExtent
     vp_remap[1] = -2.0f / vpH;
     vp_remap[2] = zt;
@@ -9477,6 +9602,13 @@ MTLD3D9Device::PackDrawConstants(
       float m[16];
       std::memcpy(m, pod.ffp->tex_mats[s], sizeof(m));
       DWORD ttf = pod.texture_stage_states->v[s][D3DTSS_TEXTURETRANSFORMFLAGS];
+      if (bd.diag_mode == 1) {
+        std::memset(m, 0, sizeof(m));
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        ttf = D3DTTFF_DISABLE;
+      } else if (bd.diag_mode == 2) {
+        ttf = D3DTTFF_DISABLE;
+      }
       // Count is the flags with only the PROJECTED bit removed (wined3d
       // compute_texture_matrix), so any high-bit garbage falls to the
       // identity arm rather than aliasing a 2..4 count.
@@ -9606,6 +9738,7 @@ MTLD3D9Device::PackDrawConstants(
   const_cache.vs_defs_key = vs_defs_key;
   const_cache.ps_defs_key = ps_defs_key;
   const_cache.ffp_texcoord_width_key = ffp_tcw_key;
+  const_cache.diag_mode = bd.diag_mode;
   const_cache.ds_bound = ds_bound;
   const_cache.pos_transformed = res.resolved_position_transformed;
   const_cache.uploads = res.resolved_const_uploads;
@@ -9633,6 +9766,15 @@ MTLD3D9Device::ResolveClusterState(
   // re-run the helpers.
   res.resolved_viewport = wmt_viewport_from_d3d9(pod.viewport);
   res.resolved_scissor = wmt_scissor_from_d3d9(pod.scissor_rect, pod.viewport, rs[D3DRS_SCISSORTESTENABLE] != 0);
+  if (bd.diag_mode == 3 && rt0) {
+    D3DVIEWPORT9 full = pod.viewport;
+    full.X = 0;
+    full.Y = 0;
+    full.Width = rt0->desc().Width;
+    full.Height = rt0->desc().Height;
+    res.resolved_viewport = wmt_viewport_from_d3d9(full);
+    res.resolved_scissor = wmt_scissor_from_d3d9(pod.scissor_rect, full, false);
+  }
 
   // ---- IA layout ----
   // D3D9 caps vertex declarations at MAX_FVF_DECL_SIZE = 64 elements
@@ -9664,6 +9806,10 @@ MTLD3D9Device::ResolveClusterState(
     // do); the draw drops the element. should_skip_ia_element encodes the same
     // past-cap rule, but the guard here also protects the reads that precede it.
     if (e.Stream >= D3D9_MAX_VERTEX_STREAMS)
+      continue;
+    // PAL4 mode 4: a decl carrying both POSITION and POSITIONT feeds
+    // reg 0 twice; let the pre-transformed element win outright.
+    if (bd.diag_mode == 4 && e.Usage == D3DDECLUSAGE_POSITION && decl->hasPositionT())
       continue;
     // Declaration presence, independent of stream liveness: the material
     // source validation below keys on whether the declaration carries the
@@ -9777,6 +9923,12 @@ MTLD3D9Device::ResolveClusterState(
   // declaration whose only elements sit on unbound streams (filtered
   // above) fetches nothing and every dcl'd input zero-fills.
   res.resolved_slot_mask = slot_mask;
+  if (bd.diag_mode == 4 && decl_position_transformed && rt0) {
+    res.resolved_scissor.x = 0;
+    res.resolved_scissor.y = 0;
+    res.resolved_scissor.width = rt0->desc().Width;
+    res.resolved_scissor.height = rt0->desc().Height;
+  }
 
   DXSO_INDEX_BUFFER_FORMAT ib_fmt = DXSO_INDEX_BUFFER_FORMAT_NONE;
   if (indexed) {
@@ -9920,16 +10072,21 @@ MTLD3D9Device::ResolveClusterState(
       // wined3d gates the shader multiply on !transformed (glsl_shader.c)
       // and DXVK on !VertexHasPositionT, so those texcoords reach the
       // sampler raw. Leave the enable bit clear rather than warp them.
-      if (ttf != D3DTTFF_DISABLE && !res.resolved_position_transformed)
+      if (ttf != D3DTTFF_DISABLE && !res.resolved_position_transformed && bd.diag_mode != 1 && bd.diag_mode != 2)
         ffp_tt_key |= 1u << (s * 4);
       // D3DTSS_TCI_* texture generation, keyed by stage: wined3d
       // utils.c copies the raw TEXCOORDINDEX per stage and a
       // generated stage ignores the low coordinate index, writing
       // the stage's own varying.
       uint32_t tci_mode = (pod.texture_stage_states->v[s][D3DTSS_TEXCOORDINDEX] >> 16) & 0xFFFFu;
-      if (tci_mode >= 1 && tci_mode <= 4)
-        ffp_texgen_key |= tci_mode << (s * 3);
-      ffp_texcoord_index_key |= (pod.texture_stage_states->v[s][D3DTSS_TEXCOORDINDEX] & 7u) << (s * 3);
+      if (bd.diag_mode == 1) {
+        // Raw passthrough: stage s reads texcoord set s, no generation.
+        ffp_texcoord_index_key |= (s & 7u) << (s * 3);
+      } else {
+        if (tci_mode >= 1 && tci_mode <= 4)
+          ffp_texgen_key |= tci_mode << (s * 3);
+        ffp_texcoord_index_key |= (pod.texture_stage_states->v[s][D3DTSS_TEXCOORDINDEX] & 7u) << (s * 3);
+      }
     }
     if (ffp_texgen_key != 0 && rs[D3DRS_NORMALIZENORMALS] != FALSE)
       ffp_texgen_key |= 1u << 24;
@@ -10239,7 +10396,10 @@ MTLD3D9Device::ResolveClusterState(
         aarg0 = carg0;
       }
       uint32_t flags = (has_tex ? 1u : 0u) | ((tss[D3DTSS_RESULTARG] & D3DTA_SELECTMASK) == D3DTA_TEMP ? 2u : 0u) |
-                       ((tss[D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED) ? 4u : 0u);
+                       ((bd.diag_mode != 1 && bd.diag_mode != 2 &&
+                         (tss[D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED))
+                            ? 4u
+                            : 0u);
       ffp_stages[s][0] = color_op | (alpha_op << 8) | (flags << 16);
       ffp_stages[s][1] = (carg1 & 0xFF) | ((carg2 & 0xFF) << 8) | ((carg0 & 0xFF) << 16);
       ffp_stages[s][2] = (aarg1 & 0xFF) | ((aarg2 & 0xFF) << 8) | ((aarg0 & 0xFF) << 16);
@@ -10605,6 +10765,13 @@ MTLD3D9Device::ResolveClusterState(
     WMTSamplerInfo sinfo = sampler_info_from_d3d9_state(
         samp_row, IsHardwarePCFDepthFormat(tex->d3dFormat()), IsMetalNonFilterableFormat(tex->d3dFormat())
     );
+    if (bd.diag_mode == 1 && !IsHardwarePCFDepthFormat(tex->d3dFormat()) &&
+        !IsMetalNonFilterableFormat(tex->d3dFormat())) {
+      sinfo.mag_filter = WMTSamplerMinMagFilterLinear;
+      sinfo.min_filter = WMTSamplerMinMagFilterLinear;
+      sinfo.mip_filter = WMTSamplerMipFilterLinear;
+      sinfo.lod_min_clamp = 0.0f;
+    }
     auto sampler = getOrCreateSampler(sinfo);
     if (sampler)
       res.resolved_frag_samplers[stage] = sampler->sampler_state.handle;
@@ -10705,6 +10872,7 @@ MTLD3D9Device::ResolveClusterState(
   resolve_cache.up_ib_format = bd.override_ib_format;
   resolve_cache.primitive_type = bd.primitive_type;
   resolve_cache.draw_type = bd.type;
+  resolve_cache.diag_mode = bd.diag_mode;
   resolve_cache.resolved_pso = res.resolved_pso;
   resolve_cache.resolved_pso_task = res.resolved_pso_task;
   resolve_cache.resolved_dsso = res.resolved_dsso;
@@ -10815,7 +10983,8 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
                      resolve_cache.ref_gen == m_encodeSideRefsGen && resolve_cache.ref_gen != 0 &&
                      resolve_cache.up_vb == up_vb && resolve_cache.up_ib == up_ib &&
                      resolve_cache.up_ib_format == bd.override_ib_format &&
-                     resolve_cache.primitive_type == bd.primitive_type && resolve_cache.draw_type == bd.type;
+                     resolve_cache.primitive_type == bd.primitive_type && resolve_cache.draw_type == bd.type &&
+                     resolve_cache.diag_mode == bd.diag_mode;
 
   if (cluster_hit) {
     // Cluster-stable resolved fields; copy from cache.
@@ -11151,6 +11320,7 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
   if (bd.pod_snapshot == const_cache.pod_ptr && const_cache.pod_ptr != nullptr &&
       const_cache.vs_defs_key == vs_defs_key && const_cache.ps_defs_key == ps_defs_key &&
       const_cache.ffp_texcoord_width_key == ffp_tcw_key && const_cache.ds_bound == ds_bound &&
+      const_cache.diag_mode == bd.diag_mode &&
       const_cache.pos_transformed == res.resolved_position_transformed) {
     res.resolved_const_uploads = const_cache.uploads;
   } else if (!PackDrawConstants(

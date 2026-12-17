@@ -12,6 +12,7 @@
 #include "d3d9_enc_state.hpp"
 #include "d3d9_mem.hpp"
 #include "d3d9_multithread.hpp"
+#include "d3d9_pal4_diag.hpp"
 #include "d3d9_state_block_changes.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_command.hpp"
@@ -406,6 +407,10 @@ public:
   // draw-less Present re-copying a stale RT over bb0.
   IDirect3DSurface9 *lastDrawnRt0();
   void clearLastDrawnRt0();
+  // PAL4 diagnostic: log + reset the per-frame draw census accumulated
+  // in QueueBatchedDraw (FFP vs programmable, POSITIONT, RT0 identity).
+  // Called by the swapchain Present at each mode boundary.
+  void pal4DiagFrameSummary(uint32_t present_count, uint32_t mode);
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
@@ -934,6 +939,10 @@ public:
     // The 40-Com<>-slot AddRefPrivate / heap-alloc cost the COW model
     // paid per cluster boundary is gone; wined3d CS / d3d11 EmitOP shape.
     enum Type : uint8_t { kNonIndexed, kIndexed } type;
+    // PAL4 diagnostic variant stamped at queue time (d3d9_pal4_diag.hpp).
+    // Resolve/Pack and both caches key on it: a mode change must not reuse
+    // the previous mode's PSO/viewport/constants for an unchanged pod.
+    uint8_t diag_mode = 0;
     UINT vertex_or_index_count = 0;
     UINT start_vertex_or_index = 0;
     INT base_vertex = 0;
@@ -1238,6 +1247,7 @@ private:
     //     for a non-POSITIONT draw; a POSITIONT draw packs the raw plane, and
     //     the vertex declaration that decides this is not on the pod snapshot.
     uint32_t ffp_texcoord_width_key = 0;
+    uint8_t diag_mode = 0xff;
     bool ds_bound = false;
     bool pos_transformed = false;
     std::array<D9ResolvedDraw::ResolvedConstUpload, 10> uploads = {};
@@ -1262,6 +1272,7 @@ private:
     D3DFORMAT up_ib_format = D3DFMT_UNKNOWN;
     D3DPRIMITIVETYPE primitive_type = D3DPT_TRIANGLELIST;
     BatchedDraw::Type draw_type = BatchedDraw::kNonIndexed;
+    uint8_t diag_mode = 0xff;
     // Cached resolved fields (cluster-stable subset of BatchedDraw).
     obj_handle_t resolved_pso = 0;
     D3D9PsoCompileTask *resolved_pso_task = nullptr;
@@ -1738,6 +1749,13 @@ private:
   // surface stays alive even if the app unbinds and releases it before
   // Present. Cleared on Reset alongside the RT slots.
   Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
+  // PAL4 diagnostic census (calling thread only, reset at Present).
+  uint32_t m_diagDraws = 0, m_diagFfpVs = 0, m_diagProgVs = 0, m_diagFfpPs = 0, m_diagProgPs = 0;
+  uint32_t m_diagPositionT = 0, m_diagPositionTOnRt = 0;
+  const void *m_diagLastRt0 = nullptr;
+  uint32_t m_diagRt0Switches = 0;
+  uint64_t m_diagLastStateHash = 0;
+  uint32_t m_diagStateLogs = 0, m_diagStateSuppressed = 0;
   // Bound depth-stencil surface. NULL is allowed (depth-disabled
   // rendering). Same private-ref pinning shape as the RT array.
   Com<class MTLD3D9Surface, false> m_depthStencilSurface;
