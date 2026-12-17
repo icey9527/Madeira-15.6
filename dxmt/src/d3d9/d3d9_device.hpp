@@ -397,14 +397,16 @@ public:
   // Currently bound render target 0, for the swapchain Present copy of a
   // bound RT0 that is not the backbuffer into bb0.
   IDirect3DSurface9 *boundRt0();
-  // RT0 most recently drawn to / colour-cleared since the last Present
-  // consumed it (nullptr if none). Present copies THIS into bb0: an app
-  // may restore bb0 as RT0 (or bind something else) after drawing its
-  // frame into its own RT, so the binding at Present time is not proof
-  // of where the frame lives. The record itself holds the private ref
-  // keeping the surface alive, so Present must clearLastDrawnRt0()
-  // only after the copy is queued; clearing also stops a later
-  // draw-less Present re-copying a stale RT over bb0.
+  // RT0 most recently drawn to / colour-cleared / blitted into
+  // (nullptr if none). Present copies THIS into bb0: an app may
+  // restore bb0 as RT0 (or bind something else) after drawing its
+  // frame into its own RT, so the binding at Present time is not
+  // proof of where the frame lives. The record PERSISTS across
+  // Presents: PAL4 gameplay frames draw only into small RTs
+  // (32x32/64x64) between full-size frame updates, and consuming the
+  // record at Present left src=none with a small RT bound, freezing
+  // the loading frame. It is dropped only when the app draws/clears
+  // bb0 itself (it took over the backbuffer) or on Reset.
   // Only a backbuffer-sized RT0 is ever recorded (see
   // isBackBufferSizedRt0): PAL4 draws its frame into a full-size RT
   // and then touches small RTs (32x32/64x64) later in the same frame,
@@ -416,6 +418,9 @@ public:
   // True when rt matches the implicit backbuffer's extent exactly --
   // the only RT0 shape the Present rt-copy records/copies.
   bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
+  // Record rt as the frame surface if it is a backbuffer-sized
+  // non-backbuffer surface; small RTs never replace the record.
+  void noteFrameSurface(class MTLD3D9Surface *rt);
   // PAL4 diagnostic: log + reset the per-frame draw census accumulated
   // in QueueBatchedDraw (FFP vs programmable, POSITIONT, RT0 identity).
   // Called by the swapchain Present at each mode boundary.
@@ -1760,9 +1765,10 @@ private:
   // to the implicit backbuffer at ctor/Reset; SetRenderTarget(0, NULL)
   // is rejected per wined3d's contract.
   Com<class MTLD3D9Surface, false> m_renderTargets[D3D_MAX_SIMULTANEOUS_RENDERTARGETS];
-  // Last backbuffer-sized RT0 actually drawn to (QueueBatchedDraw) or
-  // colour-cleared (Clear with D3DCLEAR_TARGET) since the last Present
-  // consumed it via clearLastDrawnRt0; smaller RTs never replace it.
+  // Last backbuffer-sized RT0 actually drawn to (QueueBatchedDraw),
+  // colour-cleared (Clear with D3DCLEAR_TARGET) or blitted into
+  // (StretchRect dst); smaller RTs never replace it and Present does
+  // not consume it. Dropped when bb0 itself is drawn/cleared.
   // Private-ref pinning like m_renderTargets, so the surface stays
   // alive even if the app unbinds and releases it before Present.
   // Cleared on Reset alongside the RT slots.
