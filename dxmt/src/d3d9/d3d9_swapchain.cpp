@@ -996,8 +996,22 @@ MTLD3D9SwapChain::Present(
     const bool drawn_full = full_size_desc(drawn_rt0, drawn_desc);
     const bool bound_full = full_size_desc(bound_rt0, bound_desc);
     IDirect3DSurface9 *src_rt0 = drawn_full ? drawn_rt0 : (bound_full ? bound_rt0 : nullptr);
+    // PAL4 gameplay: scene drawn into a small RT under a full viewport,
+    // full record stale (loading frame). Scale the live small RT up
+    // (linear) instead of replaying the stale full frame; as soon as
+    // the full RT is written again it takes over.
+    IDirect3DSurface9 *small_rt0 = m_device->lastSmallFrameRt0();
+    const uint32_t diag_now = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    const bool full_stale = diag_now > m_device->fullFrameWriteStamp() + 2;
+    const bool small_live = small_rt0 && small_rt0 != bb0 &&
+                            diag_now <= m_device->smallFrameWriteStamp() + 2;
+    const bool use_small = full_stale && small_live;
+    if (use_small)
+      src_rt0 = small_rt0;
     const bool src_is_drawn = src_rt0 != nullptr && src_rt0 == drawn_rt0;
     D3DSURFACE_DESC rt_desc = src_is_drawn ? drawn_desc : bound_desc;
+    if (use_small)
+      src_rt0->GetDesc(&rt_desc);
     const bool have_desc = src_rt0 != nullptr;
     HRESULT copy_hr = D3D_OK;
     const uint32_t diag_mode = pal4_diag_mode();
@@ -1010,7 +1024,8 @@ MTLD3D9SwapChain::Present(
       // loading frame. Restoring keeps the record persistent; a
       // genuine app draw/clear/blit into bb0 still drops it.
       IDirect3DSurface9 *saved_drawn_rt0 = drawn_rt0;
-      copy_hr = m_device->StretchRect(src_rt0, nullptr, bb0, nullptr, D3DTEXF_NONE);
+      copy_hr = m_device->StretchRect(src_rt0, nullptr, bb0, nullptr,
+                                      use_small ? D3DTEXF_LINEAR : D3DTEXF_NONE);
       m_device->restoreLastDrawnRt0(saved_drawn_rt0);
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
