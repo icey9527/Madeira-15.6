@@ -6483,6 +6483,19 @@ MTLD3D9Device::clearLastDrawnRt0() {
   m_lastDrawnRt0 = nullptr;
 }
 
+bool
+MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
+  if (!rt || !m_implicitSwapChain)
+    return false;
+  MTLD3D9Surface *bb = m_implicitSwapChain->backBuffer();
+  if (!bb)
+    return false;
+  // Compare against the backbuffer surface itself, not
+  // m_presentParams: a windowed Reset can leave the params' extent
+  // at 0 while the rebuilt backbuffer carries the real size.
+  return rt->desc().Width == bb->desc().Width && rt->desc().Height == bb->desc().Height;
+}
+
 // Clear: validation per DXVK d3d9_device.cpp and wined3d
 // device.c. The clear region is the viewport, narrowed by the scissor
 // rect when SCISSORTESTENABLE, then intersected with each pRect
@@ -6545,8 +6558,12 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     return D3D_OK;
   // A colour clear writes RT0: record it as the frame's surface for the
   // Present copy (see lastDrawnRt0). Depth/stencil-only clears do
-  // not touch colour, so they must not claim the frame.
-  if ((Flags & D3DCLEAR_TARGET) && m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr())
+  // not touch colour, so they must not claim the frame. Only a
+  // backbuffer-sized RT0 claims it: clearing a small RT later in the
+  // frame must not replace the full-size frame record (Present would
+  // scale the small surface up to the whole backbuffer -- blur).
+  if ((Flags & D3DCLEAR_TARGET) && m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr() &&
+      isBackBufferSizedRt0(m_renderTargets[0].ptr()))
     m_lastDrawnRt0 = m_renderTargets[0];
 
   // Drain any queued draws first so they land on the pre-Clear pass.
@@ -8178,8 +8195,14 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
   // Every draw entry point (DP/DIP/DPUP/DIPUP) funnels through here, so
   // this is the one place that knows which RT0 the frame was actually
   // drawn into, whatever gets bound afterwards. Pointer compare first:
-  // the steady state is the same RT0 for a whole frame.
-  if (m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr())
+  // the steady state is the same RT0 for a whole frame. Only a
+  // backbuffer-sized RT0 is recorded: PAL4's gameplay frame lands in
+  // a full-size RT, then small RTs (32x32/64x64) are drawn later in
+  // the same frame -- recording those made Present scale a tiny
+  // surface up to the full backbuffer (large-block blur), and merely
+  // skipping the scaled copy froze the picture instead. Ignoring
+  // small RTs here keeps the full-size frame as the copy source.
+  if (m_lastDrawnRt0.ptr() != m_renderTargets[0].ptr() && isBackBufferSizedRt0(m_renderTargets[0].ptr()))
     m_lastDrawnRt0 = m_renderTargets[0];
   // Regenerate any bound AUTOGENMIPMAP texture's dirty mip chain before this
   // draw is pushed, so the mip-gen op precedes the draws that sample it in the

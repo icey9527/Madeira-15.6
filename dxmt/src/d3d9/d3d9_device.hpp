@@ -405,8 +405,17 @@ public:
   // keeping the surface alive, so Present must clearLastDrawnRt0()
   // only after the copy is queued; clearing also stops a later
   // draw-less Present re-copying a stale RT over bb0.
+  // Only a backbuffer-sized RT0 is ever recorded (see
+  // isBackBufferSizedRt0): PAL4 draws its frame into a full-size RT
+  // and then touches small RTs (32x32/64x64) later in the same frame,
+  // and recording those made Present StretchRect a tiny surface up to
+  // the whole backbuffer -- the large-block blur. Ignoring them keeps
+  // the full-size frame as the record.
   IDirect3DSurface9 *lastDrawnRt0();
   void clearLastDrawnRt0();
+  // True when rt matches the implicit backbuffer's extent exactly --
+  // the only RT0 shape the Present rt-copy records/copies.
+  bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
   // PAL4 diagnostic: log + reset the per-frame draw census accumulated
   // in QueueBatchedDraw (FFP vs programmable, POSITIONT, RT0 identity).
   // Called by the swapchain Present at each mode boundary.
@@ -1751,11 +1760,12 @@ private:
   // to the implicit backbuffer at ctor/Reset; SetRenderTarget(0, NULL)
   // is rejected per wined3d's contract.
   Com<class MTLD3D9Surface, false> m_renderTargets[D3D_MAX_SIMULTANEOUS_RENDERTARGETS];
-  // Last RT0 actually drawn to (QueueBatchedDraw) or colour-cleared
-  // (Clear with D3DCLEAR_TARGET) since the last Present consumed it via
-  // clearLastDrawnRt0. Private-ref pinning like m_renderTargets, so the
-  // surface stays alive even if the app unbinds and releases it before
-  // Present. Cleared on Reset alongside the RT slots.
+  // Last backbuffer-sized RT0 actually drawn to (QueueBatchedDraw) or
+  // colour-cleared (Clear with D3DCLEAR_TARGET) since the last Present
+  // consumed it via clearLastDrawnRt0; smaller RTs never replace it.
+  // Private-ref pinning like m_renderTargets, so the surface stays
+  // alive even if the app unbinds and releases it before Present.
+  // Cleared on Reset alongside the RT slots.
   Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
   // PAL4 diagnostic census (calling thread only, reset at Present).
   uint32_t m_diagDraws = 0, m_diagFfpVs = 0, m_diagProgVs = 0, m_diagFfpPs = 0, m_diagProgPs = 0;

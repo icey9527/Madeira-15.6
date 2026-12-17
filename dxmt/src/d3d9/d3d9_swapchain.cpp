@@ -976,29 +976,34 @@ MTLD3D9SwapChain::Present(
   // bb0 being restored (or another surface bound, or the RT resized)
   // between the draw and Present, which the old bound-and-same-size
   // gate silently skipped. Only when nothing was drawn/cleared this
-  // frame do we fall back to the bound RT0 (the original behaviour,
-  // for frames composed purely by blits). Sizes need not match:
-  // StretchRect scales (linear filter when scaling, none at 1:1).
+  // frame do we fall back to the bound RT0 (for frames composed purely
+  // by blits). Either way the source must match the backbuffer size
+  // exactly -- never scaled: PAL4 touches small RTs (32x32/64x64)
+  // after drawing its full-size frame, and copying one of those up to
+  // the whole backbuffer was the large-block blur. The recording side
+  // already ignores small RTs (isBackBufferSizedRt0), so the drawn
+  // record stays the full-size frame; the size check here also covers
+  // the bound fallback and any additional chain whose backbuffer
+  // differs from the implicit one the record was gated against.
   if (!m_backBuffers.empty()) {
     IDirect3DSurface9 *drawn_rt0 = m_device->lastDrawnRt0();
-    IDirect3DSurface9 *src_rt0 = drawn_rt0 ? drawn_rt0 : m_device->boundRt0();
+    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
     IDirect3DSurface9 *bb0 = m_backBuffers[0].ptr();
-    D3DSURFACE_DESC rt_desc = {};
-    const bool have_desc = src_rt0 && SUCCEEDED(src_rt0->GetDesc(&rt_desc));
+    auto full_size_desc = [bb_w, bb_h](IDirect3DSurface9 *rt, D3DSURFACE_DESC &desc) {
+      return rt && SUCCEEDED(rt->GetDesc(&desc)) && desc.Width == bb_w && desc.Height == bb_h;
+    };
+    D3DSURFACE_DESC drawn_desc = {}, bound_desc = {};
+    const bool drawn_full = full_size_desc(drawn_rt0, drawn_desc);
+    const bool bound_full = full_size_desc(bound_rt0, bound_desc);
+    IDirect3DSurface9 *src_rt0 = drawn_full ? drawn_rt0 : (bound_full ? bound_rt0 : nullptr);
+    const bool src_is_drawn = src_rt0 != nullptr && src_rt0 == drawn_rt0;
+    D3DSURFACE_DESC rt_desc = src_is_drawn ? drawn_desc : bound_desc;
+    const bool have_desc = src_rt0 != nullptr;
     HRESULT copy_hr = D3D_OK;
     const uint32_t diag_mode = pal4_diag_mode();
-    // PAL4 mode 5: only a full-size (== backbuffer) drawn RT0 is copied;
-    // a scaled copy is skipped so its effect on the picture (and on any
-    // 2D already in bb0) is isolated from the other variants.
-    const bool diag_skip_scaled =
-        diag_mode == 5 && have_desc && (rt_desc.Width != bb_w || rt_desc.Height != bb_h);
-    const bool do_copy =
-        have_desc && src_rt0 != bb0 && rt_desc.Width > 0 && rt_desc.Height > 0 && !diag_skip_scaled;
+    const bool do_copy = have_desc && src_rt0 != bb0;
     if (do_copy) {
-      const bool scaling = rt_desc.Width != bb_w || rt_desc.Height != bb_h;
-      copy_hr = m_device->StretchRect(
-          src_rt0, nullptr, bb0, nullptr, scaling ? D3DTEXF_LINEAR : D3DTEXF_NONE
-      );
+      copy_hr = m_device->StretchRect(src_rt0, nullptr, bb0, nullptr, D3DTEXF_NONE);
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
     }
@@ -1023,20 +1028,20 @@ MTLD3D9SwapChain::Present(
       rt_copy_logs = 0;
     }
     const unsigned rt_copy_quota = diag_frame_now >= 540 ? 64 : 16;
-    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
     const bool changed = src_rt0 != last_src || bound_rt0 != last_bound ||
                          (have_desc && (rt_desc.Width != last_src_w || rt_desc.Height != last_src_h)) ||
                          bb_w != last_bb_w || bb_h != last_bb_h || copy_hr != last_hr ||
-                         (drawn_rt0 != nullptr) != last_drawn || do_copy != last_copy ||
+                         src_is_drawn != last_drawn || do_copy != last_copy ||
                          m_device->diagPosTRt() != last_posT_rt;
     if (changed || (m_presentationCount % 600) == 0) {
       if (rt_copy_logs++ < rt_copy_quota)
         Logger::warn(str::format(
             "[rt-copy] present=", m_presentationCount, " mode=", diag_mode, " ", pal4_diag_mode_name(diag_mode),
-            " src=", drawn_rt0 ? "drawn" : "bound", " copy=",
+            " src=", src_rt0 ? (src_is_drawn ? "drawn" : "bound") : "none", " copy=",
             do_copy ? 1 : 0, " hr=0x", std::hex, (uint32_t)copy_hr, std::dec, " srcPtr=",
             static_cast<const void *>(src_rt0), " srcSize=", have_desc ? rt_desc.Width : 0, "x",
-            have_desc ? rt_desc.Height : 0, " boundPtr=", static_cast<const void *>(bound_rt0), " bbPtr=",
+            have_desc ? rt_desc.Height : 0, " boundPtr=", static_cast<const void *>(bound_rt0), " boundSize=",
+            bound_desc.Width, "x", bound_desc.Height, " bbPtr=",
             static_cast<const void *>(bb0), " bbSize=", bb_w, "x", bb_h,
             // 2D overlay fate: POSITIONT draws on bb0 are wiped by this
             // full-frame copy, on the source RT they ride along, on any
@@ -1055,7 +1060,7 @@ MTLD3D9SwapChain::Present(
       last_bb_w = bb_w;
       last_bb_h = bb_h;
       last_hr = copy_hr;
-      last_drawn = drawn_rt0 != nullptr;
+      last_drawn = src_is_drawn;
       last_copy = do_copy;
       last_posT_rt = m_device->diagPosTRt();
     }
@@ -1063,9 +1068,10 @@ MTLD3D9SwapChain::Present(
     // through GetDesc/StretchRect above.
     m_device->clearLastDrawnRt0();
   }
-  // PAL4 diagnostic rotation: at each mode boundary log the frame
-  // census under the mode that just ran, then advance. The first
-  // Present logs too, so the log always names the starting mode.
+  // PAL4 diagnostic census: at each 180-Present window boundary log
+  // the frame census, then advance the counter the log quotas key
+  // on. The variant rotation itself is disabled (baseline pinned in
+  // d3d9_pal4_diag.hpp); the first Present logs too.
   {
     const uint32_t diag_frame = pal4_diag_frame_counter().load(std::memory_order_relaxed);
     if (diag_frame == 0 || (diag_frame + 1) % kPal4DiagFramesPerMode == 0)

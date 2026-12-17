@@ -24,6 +24,17 @@
  *   5 rtcopy-full-only  -- Present copies the drawn RT0 into bb0 only
  *                          when it already matches the backbuffer size
  *
+ * ROTATION DISABLED: the device test isolated the blur to rt-copy
+ * scaling a small (32x32) last-drawn RT up to the full backbuffer, so
+ * pal4_diag_mode() is pinned to 0 (baseline) and the variants below
+ * are unreachable; the picture must not keep changing every 180
+ * Presents. The frame counter still advances -- the log quotas and
+ * the per-window census summary key on it. Mode 5's full-size-only
+ * copy gate is now permanent Present behaviour (with the recording
+ * side fixed so a small RT no longer replaces the full-size frame
+ * record, which is what froze mode 5), so re-enabling the rotation
+ * would also need that gate restored as a variant.
+ *
  * Log quotas (pal4-draw / rt-copy) reset every 180-Present window and
  * reserve their bulk for present>=540: a flat cap was exhausted during
  * loading, before the 3D scene that actually looks wrong ever drew.
@@ -51,15 +62,18 @@ pal4_diag_frame_counter() {
 
 inline uint32_t
 pal4_diag_mode() {
-  return (pal4_diag_frame_counter().load(std::memory_order_relaxed) / kPal4DiagFramesPerMode) % kPal4DiagModes;
+  // Pinned to baseline; see the header comment. The rotating form was
+  // (frame / kPal4DiagFramesPerMode) % kPal4DiagModes.
+  return 0;
 }
 
 /* Called once per swapchain Present, after the rt-copy. Returns the
- * mode the NEXT frame will draw with. */
+ * mode the NEXT frame will draw with (always baseline now; the
+ * counter itself still drives the log-quota windows). */
 inline uint32_t
 pal4_diag_advance_frame() {
-  uint32_t frame = pal4_diag_frame_counter().fetch_add(1, std::memory_order_relaxed) + 1;
-  return (frame / kPal4DiagFramesPerMode) % kPal4DiagModes;
+  pal4_diag_frame_counter().fetch_add(1, std::memory_order_relaxed);
+  return 0;
 }
 
 inline const char *
