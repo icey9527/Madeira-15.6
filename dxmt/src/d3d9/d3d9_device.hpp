@@ -1885,6 +1885,10 @@ private:
   uint32_t m_diagRedirectBinds = 0, m_diagRedirectSuspends = 0, m_diagRedirectResumes = 0;
   uint32_t m_diagClearRecorded = 0, m_diagClearReplayed = 0;
   uint32_t m_diagSuspendedFullVpDraws = 0, m_diagRedirectDraws = 0, m_diagDsMismatchDraws = 0;
+  // HUD census: POSITIONT draws on the full-size frame RT, how many
+  // had depth test on / a clipping scissor, and big-RT learn rejects.
+  uint32_t m_diagHudPosTFull = 0, m_diagHudDepthOn = 0, m_diagHudScissorClip = 0;
+  uint32_t m_diagLearnRejectedBig = 0;
   // Present-window (180 Presents) the pal4-draw quota above belongs to;
   // ~0u = none yet. A new window resets the quota and the state hash so
   // a later scene always gets records (see QueueBatchedDraw).
