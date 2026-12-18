@@ -1916,6 +1916,16 @@ private:
   uint32_t m_diagHudPosTFull = 0, m_diagHudDepthOn = 0, m_diagHudScissorClip = 0;
   uint32_t m_diagLearnRejectedBig = 0;
   uint32_t m_diagLearnRejectedWeak = 0, m_diagSampledLearned = 0;
+  // One-shot diagnostic census (avatar freeze + C+C residue): HUD
+  // POSITIONT tex0 identity slots, texture-update calls, and staged
+  // Clear target identity. Windowed with pal4-diag; remove after use.
+  struct DiagHudTex { const void *tex = nullptr; uint32_t w = 0, h = 0, fmt = 0, count = 0; };
+  DiagHudTex m_diagHudTex[8] = {};
+  uint32_t m_diagHudTexOverflow = 0;
+  uint32_t m_diagUpdateTexture = 0, m_diagUpdateSurface = 0, m_diagColorFill = 0;
+  const void *m_diagLastUpdateDst = nullptr;
+  uint32_t m_diagClearStaged = 0, m_diagClearOverwrite = 0, m_diagClearDrainMismatch = 0;
+  uint32_t m_diagClearClipped = 0, m_diagSetRtWithPendingClear = 0;
   // Present-window (180 Presents) the pal4-draw quota above belongs to;
   // ~0u = none yet. A new window resets the quota and the state hash so
   // a later scene always gets records (see QueueBatchedDraw).
@@ -2304,6 +2314,7 @@ private:
     float depth = 1.0f;
     bool stencil_valid = false;
     uint8_t stencil = 0;
+    const void *diag_rt0 = nullptr; // diagnostic: RT0 at stage time
   };
   PendingClear m_pendingClear;
 

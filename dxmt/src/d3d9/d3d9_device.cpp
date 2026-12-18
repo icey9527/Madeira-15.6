@@ -1201,6 +1201,8 @@ MTLD3D9Device::drainPendingClear() {
 
   PendingClear pc = m_pendingClear;
   m_pendingClear = {};
+  if (pc.diag_rt0 && pc.diag_rt0 != m_renderTargets[0].ptr())
+    ++m_diagClearDrainMismatch;
 
   bool have_any_color = false;
   if (pc.color_valid)
@@ -4122,6 +4124,7 @@ MTLD3D9Device::UpdateSurface(
     const POINT *pDestPoint
 ) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_UpdateSurface);
+  ++m_diagUpdateSurface; m_diagLastUpdateDst = pDestinationSurface;
   D9DeviceLock lock = LockDevice();
   settleUploadPressure(); // ml1490, as in UpdateTexture
   if (!pSourceSurface || !pDestinationSurface)
@@ -4296,6 +4299,7 @@ MTLD3D9Device::UpdateSurface(
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *pSourceTexture, IDirect3DBaseTexture9 *pDestinationTexture) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_UpdateTexture);
+  ++m_diagUpdateTexture; m_diagLastUpdateDst = pDestinationTexture;
   D9DeviceLock lock = LockDevice();
   // Wine main thread has no outer NSAutoreleasePool; the upload path
   // touches Metal APIs (texture view, fence access) that return
@@ -5795,6 +5799,7 @@ encode_bc_solid_block(D3DFORMAT format, D3DCOLOR color, uint8_t out[16]) {
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::ColorFill(IDirect3DSurface9 *pSurface, const RECT *pRect, D3DCOLOR Color) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_ColorFill);
+  ++m_diagColorFill;
   D9DeviceLock lock = LockDevice();
   // Wine main thread has no outer NSAutoreleasePool. Clear-encoder
   // chunk emit touches Metal APIs (view, fence) that return
@@ -6282,6 +6287,9 @@ MTLD3D9Device::CreateOffscreenPlainSurface(
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRenderTarget) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_SetRenderTarget);
+  if (RenderTargetIndex == 0 &&
+      (m_pendingClear.color_valid || m_pendingClear.depth_valid || m_pendingClear.stencil_valid))
+    ++m_diagSetRtWithPendingClear;
   D9DeviceLock lock = LockDevice();
   if (RenderTargetIndex >= D3D_MAX_SIMULTANEOUS_RENDERTARGETS)
     return D3DERR_INVALIDCALL;
@@ -7175,6 +7183,10 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     full_cover = clip_covers(ds->desc().Width, ds->desc().Height);
 
   if (full_cover) {
+    ++m_diagClearStaged;
+    if (m_pendingClear.color_valid || m_pendingClear.depth_valid || m_pendingClear.stencil_valid)
+      ++m_diagClearOverwrite;
+    m_pendingClear.diag_rt0 = m_renderTargets[0].ptr();
     if (Flags & D3DCLEAR_TARGET) {
       // Decode D3DCOLOR (0xAARRGGBB). DXVK DecodeD3DCOLOR same shape.
       m_pendingClear.color_valid = true;
@@ -7215,8 +7227,10 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
         });
       }
     }
-    if (!regions.empty())
+    if (!regions.empty()) {
+      ++m_diagClearClipped;
       emitClippedClear(regions, Flags, Color, Z, Stencil);
+    }
   }
   // wined3d device.c calls d3d9_rts_flag_auto_gen_mipmap after a
   // successful Clear: every bound RT whose container is a texture
@@ -8672,13 +8686,27 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " learned=", m_learnedSmallRtCount, " hudPosTFull=", m_diagHudPosTFull,
       " hudDepthOn=", m_diagHudDepthOn, " hudScissorClip=", m_diagHudScissorClip,
       " learnRejectedBig=", m_diagLearnRejectedBig, " learnRejectedWeak=", m_diagLearnRejectedWeak,
-      " sampledLearned=", m_diagSampledLearned
+      " sampledLearned=", m_diagSampledLearned,
+      " updTex=", m_diagUpdateTexture, " updSurf=", m_diagUpdateSurface,
+      " colorFill=", m_diagColorFill, " lastUpdDst=", m_diagLastUpdateDst,
+      " clrStaged=", m_diagClearStaged, " clrOverwrite=", m_diagClearOverwrite,
+      " clrMismatch=", m_diagClearDrainMismatch, " clrClipped=", m_diagClearClipped,
+      " setRtPendingClr=", m_diagSetRtWithPendingClear,
+      " hudTexOverflow=", m_diagHudTexOverflow
   ));
+  for (auto &slot : m_diagHudTex)
+    if (slot.count)
+      Logger::warn(str::format("[diag-hudtex] present=", present_count, " tex=", slot.tex,
+          " ", slot.w, "x", slot.h, " fmt=", slot.fmt, " count=", slot.count));
   m_diagRedirectBinds = m_diagRedirectSuspends = m_diagRedirectResumes = 0;
   m_diagClearRecorded = m_diagClearReplayed = 0;
   m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
   m_diagHudPosTFull = m_diagHudDepthOn = m_diagHudScissorClip = m_diagLearnRejectedBig = 0;
   m_diagLearnRejectedWeak = m_diagSampledLearned = 0;
+  for (auto &slot : m_diagHudTex) slot = {}; m_diagHudTexOverflow = 0; m_diagLastUpdateDst = nullptr;
+  m_diagUpdateTexture = m_diagUpdateSurface = m_diagColorFill = 0;
+  m_diagClearStaged = m_diagClearOverwrite = m_diagClearDrainMismatch = 0;
+  m_diagClearClipped = m_diagSetRtWithPendingClear = 0;
   m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
   m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
   m_diagPosTRt = nullptr;
@@ -8739,6 +8767,20 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
         ++m_diagHudPosTFull;
         if (m_renderStates[D3DRS_ZENABLE] != D3DZB_FALSE)
           ++m_diagHudDepthOn;
+        if (MTLD3D9CommonTexture *t0 = m_textures[0].ptr()) {
+          bool placed = false;
+          for (auto &slot : m_diagHudTex) {
+            if (slot.tex == t0) { ++slot.count; placed = true; break; }
+            if (!slot.count) {
+              slot.tex = t0; slot.count = 1; slot.fmt = (uint32_t)t0->d3dFormat();
+              if (auto *tex = dynamic_cast<MTLD3D9Texture *>(t0)) {
+                D3DSURFACE_DESC d{}; if (SUCCEEDED(tex->GetLevelDesc(0, &d))) { slot.w = d.Width; slot.h = d.Height; slot.fmt = (uint32_t)d.Format; }
+              }
+              placed = true; break;
+            }
+          }
+          if (!placed) ++m_diagHudTexOverflow;
+        }
         if (m_renderStates[D3DRS_SCISSORTESTENABLE] &&
             (m_scissorRect.left > 0 || m_scissorRect.top > 0 ||
              m_scissorRect.right < static_cast<LONG>(m_renderTargets[0].ptr()->desc().Width) ||
