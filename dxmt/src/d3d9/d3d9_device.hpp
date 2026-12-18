@@ -422,13 +422,18 @@ public:
   // presents src=none (only small RTs drawn) and freezes. Only the
   // Present replay restores; a genuine app draw/clear/blit into bb0
   // still drops the record.
-  void restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp);
+  void restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp,
+                           IDirect3DSurface9 *small_rt, uint32_t small_stamp);
   // True when rt matches the implicit backbuffer's extent exactly --
   // the only RT0 shape the Present rt-copy records/copies.
   bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
   // Record rt as the frame surface if it is a backbuffer-sized
   // non-backbuffer surface; small RTs never replace the record.
-  void noteFrameSurface(class MTLD3D9Surface *rt);
+  void noteFrameSurface(class MTLD3D9Surface *rt, bool learn_small = true);
+  // Re-check redirect invariants after texture/MRT/stateblock changes:
+  // cancel on sampler feedback against the full frame RT, retry a
+  // suspended resume whose blocker may have cleared.
+  void revalidateRedirect();
   // PAL4 919c5e7: gameplay draws the whole scene into a 32x32 RT with a
   // 1024x768 viewport; the full-size record goes stale and Present
   // replays the loading frame. Track write stamps (diag present count)
@@ -1807,7 +1812,8 @@ private:
   // substituted too. Cleared on Reset.
   Com<class MTLD3D9Surface, false> m_redirectDs;
   bool m_redirectRtActive = false;
-  class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format);
+  class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format, const D3DSURFACE_DESC &full_rt_desc);
+  void cancelRedirect();
   // PAL4 texture rotation: several distinct small scene surfaces
   // rotate through the frame (log: 4 scene faces + legit small
   // faces), so a single learned pointer is overwritten by the next
@@ -1828,6 +1834,14 @@ private:
   static constexpr uint32_t kMaxLearnedSmallRts = 32;
   LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
   uint32_t m_learnedSmallRtCount = 0;
+  // Learn confirmation: a candidate must be drawn under a full-size
+  // viewport on two distinct frames before it enters the set, so a
+  // one-off legit small pass is never redirected.
+  struct LearnCandidate {
+    Com<class MTLD3D9Surface, false> surface;
+    uint32_t stamp = 0;
+  };
+  LearnCandidate m_learnCandidates[8];
   bool isLearnedSmallRt(class MTLD3D9Surface *rt);
   void learnSmallRt(class MTLD3D9Surface *rt, uint32_t stamp);
   // While a redirect is bound, m_redirectSource is the logical

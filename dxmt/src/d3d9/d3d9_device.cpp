@@ -2768,6 +2768,12 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *pPresentationParameters) {
     m_learnedSmallRts[i].stamp = 0;
   }
   m_learnedSmallRtCount = 0;
+  for (auto &candidate : m_learnCandidates) {
+    candidate.surface = nullptr;
+    candidate.stamp = 0;
+  }
+  m_fullFrameWriteStamp = 0;
+  m_smallFrameWriteStamp = 0;
 
   // 3. Tell the swapchain to drop + rebuild its backbuffer at the new
   //    dimensions/format. If that fails (OOM / bad format), the chain
@@ -5504,12 +5510,21 @@ MTLD3D9Device::StretchRect(
     D3DTEXTUREFILTERTYPE Filter
 ) {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_StretchRect);
+  // While a redirect is live the scene content sits in the full
+  // frame RT, not the logical small source: a whole-surface blit
+  // from that source must read the frame RT instead.
+  if (!pSourceRect && m_redirectRtActive && m_redirectSource.ptr() &&
+      pSourceSurface == static_cast<IDirect3DSurface9 *>(m_redirectSource.ptr()) && m_lastDrawnRt0.ptr())
+    pSourceSurface = static_cast<IDirect3DSurface9 *>(m_lastDrawnRt0.ptr());
   HRESULT hr =
       stretchRectImpl(pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter, /* from_readback */ false);
   if (SUCCEEDED(hr) && pDestSurface) {
     // A frame composed by blits never passes QueueBatchedDraw/Clear,
     // so record a full-size blit destination as the frame surface.
-    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface));
+    // A blit destination is never learned as a scene surface: an
+    // arbitrary small dst under a full viewport would otherwise be
+    // redirected on its next bind and hijack the Present fallback.
+    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface), /*learn_small=*/false);
     static const void *last_src, *last_dst;
     static unsigned blit_logs;
     if ((pSourceSurface != last_src || pDestSurface != last_dst) && blit_logs++ < 128) {
@@ -6138,9 +6153,9 @@ MTLD3D9Device::CreateOffscreenPlainSurface(
   info.height = Height;
   info.depth = 1;
   info.array_length = 1;
-  info.type = WMTTextureType2D;
+  info.type = sample_count > 1 ? WMTTextureType2DMultisample : WMTTextureType2D;
   info.mipmap_level_count = 1;
-  info.sample_count = 1;
+  info.sample_count = sample_count;
   info.usage = usage;
   info.options = storage;
 
@@ -6322,7 +6337,10 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
     // stamp-expiry gate, or rotation/menu pauses make binds miss.
     const bool learned = surface && isLearnedSmallRt(surface);
     bool redirect = learned && m_lastDrawnRt0.ptr() && surface != m_lastDrawnRt0.ptr() &&
-                    isBackBufferSizedRt0(m_lastDrawnRt0.ptr());
+                    isBackBufferSizedRt0(m_lastDrawnRt0.ptr()) &&
+                    surface->desc().Format == m_lastDrawnRt0.ptr()->desc().Format &&
+                    surface->desc().MultiSampleType == m_lastDrawnRt0.ptr()->desc().MultiSampleType &&
+                    surface->desc().MultiSampleQuality == m_lastDrawnRt0.ptr()->desc().MultiSampleQuality;
     if (redirect) {
       for (unsigned i = 1; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i)
         if (m_renderTargets[i].ptr())
@@ -6348,6 +6366,15 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
         if (miss_feedback_logs++ < 8)
           Logger::warn("[rt-redirect] miss reason=feedback");
       }
+    }
+    if (redirect) {
+      // A small DS needs a full-size substitute; if it cannot be
+      // created, do not redirect at all rather than rasterize the
+      // full frame with an undersized DS the encoder drops.
+      MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
+      if (ds && !isBackBufferSizedRt0(ds) &&
+          !ensureRedirectDs(ds->desc().Format, m_lastDrawnRt0.ptr()->desc()))
+        redirect = false;
     }
     m_redirectRtActive = redirect;
     m_redirectSuspended = false;
@@ -6376,12 +6403,13 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
       MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
       if (ds && !isBackBufferSizedRt0(ds)) {
         m_redirectLogicalDs = ds;
-        if (MTLD3D9Surface *rds = ensureRedirectDs(ds->desc().Format)) {
-          drainPendingClear();
-          m_depthStencilSurface = rds;
-          rds->AddRefPrivate();
-          QueueRefOp(PendingRefOp::DepthStencilSurface, rds);
-        }
+        MTLD3D9Surface *rds = ensureRedirectDs(ds->desc().Format, surface->desc());
+        // ensureRedirectDs was pre-checked below before committing;
+        // rds is non-null here.
+        drainPendingClear();
+        m_depthStencilSurface = rds;
+        rds->AddRefPrivate();
+        QueueRefOp(PendingRefOp::DepthStencilSurface, rds);
       }
     }
   }
@@ -6391,6 +6419,13 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   // even with the same surface (DXVK d3d9_device.cpp, wined3d
   // device.c). Slot >0 has no such semantic: pure refcount churn
   // if the surface didn't change.
+  // Binding an MRT slot while the redirect substitutes slot 0 would
+  // pair the full frame RT with a small/mismatched slot: cancel the
+  // redirect back to the logical small RT first. While suspended the
+  // physical RT is already small, so keep the suspension; the resume
+  // guard re-checks MRT and unbinding retries it below.
+  if (RenderTargetIndex != 0 && surface && m_redirectRtActive)
+    cancelRedirect();
   if (RenderTargetIndex != 0 && m_renderTargets[RenderTargetIndex].ptr() == surface)
     return D3D_OK;
 
@@ -6487,6 +6522,8 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   // staged clear to the old attachments).
   if (RenderTargetIndex == 0 && m_redirectRtActive)
     applyRedirectClearPending();
+  if (RenderTargetIndex != 0 && !surface && m_redirectSuspended)
+    evaluateRedirectViewport();
   return D3D_OK;
 }
 
@@ -6507,6 +6544,11 @@ MTLD3D9Device::GetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 **ppRe
   // when the slot is unbound matches the D3D9 contract. wined3d
   // explicitly sets the out-ptr to null on the NOTFOUND path; replicate.
   MTLD3D9Surface *bound = m_renderTargets[RenderTargetIndex].ptr();
+  // Report the logical binding the app made, not the substituted
+  // full frame RT, or a save/restore round-trip binds the internal
+  // surface and breaks the redirect.
+  if (RenderTargetIndex == 0 && (m_redirectRtActive || m_redirectSuspended) && m_redirectSource.ptr())
+    bound = m_redirectSource.ptr();
   if (!bound) {
     *ppRenderTarget = nullptr;
     return D3DERR_NOTFOUND;
@@ -6544,9 +6586,15 @@ MTLD3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *pNewZStencil) {
   if (surface && (m_redirectRtActive || m_redirectSuspended) && !isBackBufferSizedRt0(surface)) {
     m_redirectLogicalDs = surface;
     if (m_redirectRtActive) {
-      if (MTLD3D9Surface *rds = ensureRedirectDs(surface->desc().Format)) {
+      MTLD3D9Surface *rds =
+          m_lastDrawnRt0.ptr() ? ensureRedirectDs(surface->desc().Format, m_lastDrawnRt0.ptr()->desc()) : nullptr;
+      if (rds) {
         surface = rds;
         substituted = true;
+      } else {
+        // No full-size DS substitute: fall back to the logical
+        // small RT/DS pair instead of depthless full-frame draws.
+        cancelRedirect();
       }
     }
   } else if (m_redirectRtActive || m_redirectSuspended) {
@@ -6579,6 +6627,8 @@ MTLD3D9Device::GetDepthStencilSurface(IDirect3DSurface9 **ppZStencilSurface) {
     return D3DERR_INVALIDCALL;
   *ppZStencilSurface = nullptr;
   MTLD3D9Surface *bound = m_depthStencilSurface.ptr();
+  if (m_redirectRtActive && m_redirectLogicalDs.ptr())
+    bound = m_redirectLogicalDs.ptr();
   if (!bound)
     return D3DERR_NOTFOUND;
   *ppZStencilSurface = ::dxmt::ref<IDirect3DSurface9>(bound);
@@ -6643,9 +6693,44 @@ MTLD3D9Device::clearLastDrawnRt0() {
 }
 
 void
-MTLD3D9Device::restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp) {
+MTLD3D9Device::restoreLastDrawnRt0(
+    IDirect3DSurface9 *rt, uint32_t full_stamp, IDirect3DSurface9 *small_rt, uint32_t small_stamp
+) {
   m_lastDrawnRt0 = static_cast<MTLD3D9Surface *>(rt);
   m_fullFrameWriteStamp = full_stamp;
+  m_lastSmallFrameRt0 = static_cast<MTLD3D9Surface *>(small_rt);
+  m_smallFrameWriteStamp = small_stamp;
+}
+
+void
+MTLD3D9Device::cancelRedirect() {
+  if (!m_redirectRtActive && !m_redirectSuspended)
+    return;
+  if (m_redirectRtActive && m_redirectSource.ptr()) {
+    MTLD3D9Surface *ds = m_redirectLogicalDs.ptr() ? m_redirectLogicalDs.ptr()
+                                                   : m_depthStencilSurface.ptr();
+    swapRedirectPhysical(m_redirectSource.ptr(), ds);
+  }
+  m_redirectRtActive = false;
+  m_redirectSuspended = false;
+  m_redirectSource = nullptr;
+  m_redirectLogicalDs = nullptr;
+}
+
+void
+MTLD3D9Device::revalidateRedirect() {
+  if (m_redirectRtActive && m_lastDrawnRt0.ptr()) {
+    const auto &full_tex = m_lastDrawnRt0.ptr()->dxmtTexture();
+    for (auto &tex : m_textures)
+      if (tex.ptr() && full_tex.ptr() && tex.ptr()->dxmtTexture() == full_tex) {
+        // Sampler feedback against the substituted frame RT bound
+        // after the redirect: drop back to the logical small RT.
+        cancelRedirect();
+        return;
+      }
+  }
+  if (m_redirectSuspended)
+    evaluateRedirectViewport();
 }
 
 bool
@@ -6662,13 +6747,22 @@ MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
 }
 
 MTLD3D9Surface *
-MTLD3D9Device::ensureRedirectDs(D3DFORMAT format) {
+MTLD3D9Device::ensureRedirectDs(D3DFORMAT format, const D3DSURFACE_DESC &full_rt_desc) {
   if (!m_implicitSwapChain || !m_implicitSwapChain->backBuffer())
     return nullptr;
   const D3DSURFACE_DESC &bb = m_implicitSwapChain->backBuffer()->desc();
   if (m_redirectDs.ptr() && m_redirectDs.ptr()->desc().Format == format &&
-      m_redirectDs.ptr()->desc().Width == bb.Width && m_redirectDs.ptr()->desc().Height == bb.Height)
+      m_redirectDs.ptr()->desc().Width == bb.Width && m_redirectDs.ptr()->desc().Height == bb.Height &&
+      m_redirectDs.ptr()->desc().MultiSampleType == full_rt_desc.MultiSampleType &&
+      m_redirectDs.ptr()->desc().MultiSampleQuality == full_rt_desc.MultiSampleQuality)
     return m_redirectDs.ptr();
+  // The substitute DS must match the full RT's sample count or the
+  // encoder drops it; derive it from the RT desc, not the small DS.
+  auto [sample_count, ms_hr] = multisample_type_to_metal_sample_count(
+      full_rt_desc.MultiSampleType, full_rt_desc.MultiSampleQuality, m_metalDevice
+  );
+  if (FAILED(ms_hr))
+    return nullptr;
   WMTPixelFormat fmt = D3DFormatToMetal(format, D3D9FormatUsage::DepthStencil);
   if (fmt == WMTPixelFormatInvalid)
     return nullptr;
@@ -6697,8 +6791,8 @@ MTLD3D9Device::ensureRedirectDs(D3DFORMAT format) {
   desc.Type = D3DRTYPE_SURFACE;
   desc.Usage = D3DUSAGE_DEPTHSTENCIL;
   desc.Pool = D3DPOOL_DEFAULT;
-  desc.MultiSampleType = D3DMULTISAMPLE_NONE;
-  desc.MultiSampleQuality = 0;
+  desc.MultiSampleType = full_rt_desc.MultiSampleType;
+  desc.MultiSampleQuality = full_rt_desc.MultiSampleQuality;
   desc.Width = bb.Width;
   desc.Height = bb.Height;
   auto *ds = new MTLD3D9Surface(
@@ -6745,11 +6839,14 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
   }
   // Full: evict the least recently learned/used face (never the
   // currently redirected source).
-  uint32_t victim = 0;
-  for (uint32_t i = 1; i < m_learnedSmallRtCount; ++i)
-    if (m_learnedSmallRts[i].stamp < m_learnedSmallRts[victim].stamp)
+  uint32_t victim = kMaxLearnedSmallRts;
+  for (uint32_t i = 0; i < m_learnedSmallRtCount; ++i) {
+    if (m_learnedSmallRts[i].surface.ptr() == m_redirectSource.ptr())
+      continue;
+    if (victim == kMaxLearnedSmallRts || m_learnedSmallRts[i].stamp < m_learnedSmallRts[victim].stamp)
       victim = i;
-  if (m_learnedSmallRts[victim].surface.ptr() == m_redirectSource.ptr())
+  }
+  if (victim == kMaxLearnedSmallRts)
     return;
   static unsigned evict_logs;
   if (evict_logs++ < 8)
@@ -6807,7 +6904,7 @@ MTLD3D9Device::applyRedirectClearPending() {
 }
 
 void
-MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
+MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small) {
   if (!rt)
     return;
   const uint32_t stamp = pal4_diag_frame_counter().load(std::memory_order_relaxed);
@@ -6816,6 +6913,8 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
     // frame now, so a persisted offscreen record must not overwrite it.
     m_lastDrawnRt0 = nullptr;
     m_fullFrameWriteStamp = stamp;
+    m_lastSmallFrameRt0 = nullptr;
+    m_smallFrameWriteStamp = 0;
     return;
   }
   if (isBackBufferSizedRt0(rt)) {
@@ -6824,7 +6923,7 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
   } else if (m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
              m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
              m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height &&
-             rt->desc().Width <= 64 && rt->desc().Height <= 64) {
+             rt->desc().Width <= 64 && rt->desc().Height <= 64 && learn_small) {
     // Scene-sized viewport into a small RT (PAL4 gameplay): remember it
     // as the live-frame fallback; Present uses it only if the full
     // record is stale, so normal small passes never hijack the frame.
@@ -6832,10 +6931,32 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
     // faces must all stay redirectable, not just the most recent.
     m_lastSmallFrameRt0 = rt;
     m_smallFrameWriteStamp = stamp;
-    learnSmallRt(rt, stamp);
+    if (isLearnedSmallRt(rt)) {
+      learnSmallRt(rt, stamp);
+    } else {
+      // Rotating scene faces each need their own candidate slot.
+      LearnCandidate *slot = nullptr;
+      for (auto &candidate : m_learnCandidates)
+        if (candidate.surface.ptr() == rt)
+          slot = &candidate;
+      if (slot && slot->stamp != stamp) {
+        learnSmallRt(rt, stamp);
+        slot->surface = nullptr;
+      } else if (!slot) {
+        for (auto &candidate : m_learnCandidates)
+          if (!candidate.surface.ptr() || candidate.stamp + 8 < stamp) {
+            slot = &candidate;
+            break;
+          }
+        if (slot) {
+          slot->surface = rt;
+          slot->stamp = stamp;
+        }
+      }
+    }
   } else if (m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
              m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
-             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
+             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height && learn_small) {
     // A larger-than-64 RT (HUD atlas / portrait RTT) drawn under a
     // full-size viewport must never be learned: redirecting its next
     // bind would write its update into the frame RT and leave the
@@ -6943,9 +7064,13 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   // the redirect next binds. Partial-rect clears are not migrated
   // (no coordinate mapping); a Clear already on the full
   // attachments supersedes any recorded one.
-  if (Count == 0 && m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
-      m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
-      m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
+  if (Count == 0 && m_implicitSwapChain && m_implicitSwapChain->backBuffer() && m_viewport.X == 0 &&
+      m_viewport.Y == 0 && m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
+      m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height &&
+      (!m_renderStates[D3DRS_SCISSORTESTENABLE] ||
+       (m_scissorRect.left <= 0 && m_scissorRect.top <= 0 &&
+        m_scissorRect.right >= static_cast<LONG>(m_viewport.Width) &&
+        m_scissorRect.bottom >= static_cast<LONG>(m_viewport.Height)))) {
     MTLD3D9Surface *rt0 = m_renderTargets[0].ptr();
     const bool rt_small_learned =
         rt0 && !isBackBufferSizedRt0(rt0) && isLearnedSmallRt(rt0);
@@ -6971,7 +7096,14 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
       if (recorded_logs++ < 8)
         Logger::warn(str::format("[rt-redirect] clear recorded flags=", Flags));
     } else if (m_redirectRtActive && !ds_small) {
-      m_redirectClearPending = {};
+      // A full clear on the full attachments supersedes only the
+      // aspects it actually cleared.
+      if (Flags & D3DCLEAR_TARGET)
+        m_redirectClearPending.color_valid = false;
+      if (Flags & D3DCLEAR_ZBUFFER)
+        m_redirectClearPending.depth_valid = false;
+      if (Flags & D3DCLEAR_STENCIL)
+        m_redirectClearPending.stencil_valid = false;
     }
   }
   // A colour clear writes RT0: record it as the frame's surface for the
@@ -7199,8 +7331,8 @@ MTLD3D9Device::evaluateRedirectViewport() {
   // residue. Suspend back to the original small RT/DS for a
   // source-sized viewport; re-redirect on a full-size viewport.
   if (m_redirectRtActive && m_redirectSource.ptr() && vp.X == 0 && vp.Y == 0 &&
-      vp.Width == m_redirectSource.ptr()->desc().Width &&
-      vp.Height == m_redirectSource.ptr()->desc().Height) {
+      vp.Width <= m_redirectSource.ptr()->desc().Width &&
+      vp.Height <= m_redirectSource.ptr()->desc().Height) {
     MTLD3D9Surface *ds = m_redirectLogicalDs.ptr() ? m_redirectLogicalDs.ptr()
                                                    : m_depthStencilSurface.ptr();
     swapRedirectPhysical(m_redirectSource.ptr(), ds);
@@ -7239,8 +7371,11 @@ MTLD3D9Device::evaluateRedirectViewport() {
     if (redirect) {
       MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
       if (m_redirectLogicalDs.ptr()) {
-        if (MTLD3D9Surface *rds = ensureRedirectDs(m_redirectLogicalDs.ptr()->desc().Format))
-          ds = rds;
+        MTLD3D9Surface *rds =
+            ensureRedirectDs(m_redirectLogicalDs.ptr()->desc().Format, m_lastDrawnRt0.ptr()->desc());
+        if (!rds)
+          return; // stay suspended; retry on the next evaluate
+        ds = rds;
       }
       swapRedirectPhysical(m_lastDrawnRt0.ptr(), ds);
       if (m_scissorRect.left == 0 && m_scissorRect.top == 0 &&
@@ -7814,8 +7949,10 @@ MTLD3D9Device::SetTexture(DWORD Stage, IDirect3DBaseTexture9 *pTexture) {
   // state-set unconditionally. Without the early-out each one costs a SetRef op,
   // an AddRefPrivate / ReleasePrivate pair, and a generation bump that would
   // invalidate the resolve cluster cache for the next draw.
-  if (m_textures[slot].ptr() == common)
+  if (m_textures[slot].ptr() == common) {
+    revalidateRedirect();
     return D3D_OK;
+  }
   m_textures[slot] = common;
   // Binding a texture whose mip chain is already dirty (dirtied while unbound)
   // must move the sweep epoch: the mark itself bumped it earlier, but that
@@ -7834,6 +7971,9 @@ MTLD3D9Device::SetTexture(DWORD Stage, IDirect3DBaseTexture9 *pTexture) {
   if (common)
     common->AddRefPrivate();
   QueueRefOp(static_cast<PendingRefOp::Slot>(PendingRefOp::Texture0 + slot), common);
+  // A texture bound after the redirect can create sampler feedback
+  // against the frame RT; unbinding one can unblock a resume.
+  revalidateRedirect();
   return D3D_OK;
 }
 
