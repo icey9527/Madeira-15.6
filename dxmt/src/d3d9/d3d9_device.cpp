@@ -6153,9 +6153,9 @@ MTLD3D9Device::CreateOffscreenPlainSurface(
   info.height = Height;
   info.depth = 1;
   info.array_length = 1;
-  info.type = sample_count > 1 ? WMTTextureType2DMultisample : WMTTextureType2D;
+  info.type = WMTTextureType2D;
   info.mipmap_level_count = 1;
-  info.sample_count = sample_count;
+  info.sample_count = 1;
   info.usage = usage;
   info.options = storage;
 
