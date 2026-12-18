@@ -951,7 +951,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     assert(encoder_index == encoder_count);
   }
 
-  if (encoder_count > 1) {
+  // Madeira: a small flush (a 2D frame: a handful of clears and
+  // layer passes, e.g. CROSS†CHANNEL's ~26 encoders) gains nothing
+  // from the coalescer below -- every clear already has its own
+  // pass and every layer switch already splits the encoder -- but
+  // it is exactly the shape where a fold/merge mistake leaves the
+  // previous frame's text under the new one (residue overlap that
+  // survived the clear-store exclusion). Skip the optimizer whole
+  // for small flushes: clears stay standalone loadAction=Clear
+  // passes, renders stay in arrival order, nothing is folded,
+  // merged or store-discarded. Large flushes (3D scenes) keep the
+  // coalescer and its savings.
+  if (encoder_count > 1 && encoder_count <= 64) {
+    static std::atomic<uint64_t> small_flushes{0};
+    const auto total = small_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (total <= 4 || !(total % 600))
+      Logger::warn(str::format(
+          "[clr-opt] small-flush optimizer bypass flushes=", total, " encoders=", encoder_count
+      ));
+  } else if (encoder_count > 1) {
     unsigned j, i;
     for (j = encoder_count - 2; j != ~0u; j--) {
       if (encoders[j]->type == EncoderType::Null)
@@ -1502,14 +1520,21 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         break;
 
       if (clear->clear_dsv) {
+        // Only consume a clear aspect that actually folds. The old
+        // shape cleared the bit (and destroyed the encoder below)
+        // even when the attachment load was not Load, silently
+        // eating the clear: the attachment kept its stale depth /
+        // stencil and no standalone clear pass ever ran. An
+        // unfolded aspect stays on the clear encoder, which then
+        // encodes as its own clear pass in arrival order.
         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
             depth_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
+            clear->clear_dsv &= ~1;
           }
-          clear->clear_dsv &= ~1;
         }
         if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
           if (stencil_attachment->load_action == WMTLoadActionLoad) {
@@ -1517,8 +1542,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             stencil_attachment->load_action = WMTLoadActionClear;
             stencil_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
+            clear->clear_dsv &= ~2;
           }
-          clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
           currentFrameStatistics().clear_pass_optimized++;
@@ -1529,17 +1554,28 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
       } else {
         if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+          // Same eaten-clear guard as the depth/stencil arm: only
+          // destroy the clear encoder when it really folded into
+          // the load action. A non-Load attachment (an earlier
+          // folded clear, a DontCare load) must not swallow this
+          // clear; leaving the encoder in place encodes it as a
+          // standalone clear pass ahead of the render.
           if (attachment->load_action == WMTLoadActionLoad) {
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
             if (attachment->store_action != WMTStoreActionDontCare)
               render->tex_write.merge(clear->tex_write);
-          }
 
-          currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+            currentFrameStatistics().clear_pass_optimized++;
+            clear->~ClearEncoderData();
+            clear->next = nullptr;
+            clear->type = EncoderType::Null;
+            return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+          }
+          static std::atomic<uint64_t> unfolded{0};
+          const auto total = unfolded.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (total <= 4 || !(total % 4096))
+            Logger::warn(str::format("[clr-opt] clear kept standalone (load not Load) n=", total));
           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       }
@@ -1705,6 +1741,10 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
       return false;
+    // Same texture, different subresource is a different pass:
+    // merging would draw both into r1's level/slice.
+    if (r0->depth.level != r1->depth.level || r0->depth.slice != r1->depth.slice)
+      return false;
     if (r0->dsv_readonly_flags & 1) {
       if (r1->depth.load_action == WMTLoadActionClear)
         return false;
@@ -1717,6 +1757,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   }
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
+      return false;
+    if (r0->stencil.level != r1->stencil.level || r0->stencil.slice != r1->stencil.slice)
       return false;
     if (r0->dsv_readonly_flags & 2) {
       if (r1->stencil.load_action == WMTLoadActionClear)
@@ -1732,6 +1774,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     auto &a0 = r0->colors[i];
     auto &a1 = r1->colors[i];
     if (a0.attachment != a1.attachment)
+      return false;
+    if (a0.level != a1.level || a0.slice != a1.slice)
       return false;
     if (a0.depth_plane != a1.depth_plane)
       return false;
