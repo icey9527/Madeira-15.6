@@ -422,7 +422,7 @@ public:
   // presents src=none (only small RTs drawn) and freezes. Only the
   // Present replay restores; a genuine app draw/clear/blit into bb0
   // still drops the record.
-  void restoreLastDrawnRt0(IDirect3DSurface9 *rt);
+  void restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp);
   // True when rt matches the implicit backbuffer's extent exactly --
   // the only RT0 shape the Present rt-copy records/copies.
   bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
