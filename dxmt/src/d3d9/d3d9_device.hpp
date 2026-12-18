@@ -1796,6 +1796,18 @@ private:
   // Cleared on Reset alongside the RT slots.
   Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
   Com<class MTLD3D9Surface, false> m_lastSmallFrameRt0;
+  // PAL4 clear-frame redirect: once a small RT is learned as the live
+  // scene surface (drawn under a backbuffer-sized viewport while the
+  // full-size record goes stale), binding it again substitutes the
+  // full-size record RT so the scene rasterizes at full resolution
+  // instead of Present scaling a 32x32 frame up. m_redirectDs is the
+  // matching full-size depth-stencil (the encoder drops a DS smaller
+  // than the RT, which would lose depth testing); m_redirectRtActive
+  // marks the substituted binding so a following small-DS bind is
+  // substituted too. Cleared on Reset.
+  Com<class MTLD3D9Surface, false> m_redirectDs;
+  bool m_redirectRtActive = false;
+  class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format);
   uint32_t m_fullFrameWriteStamp = 0, m_smallFrameWriteStamp = 0;
   uint32_t m_setRtFull = 0, m_setRtSmall = 0, m_setRtFail = 0;
   // PAL4 diagnostic census (calling thread only, reset at Present).
