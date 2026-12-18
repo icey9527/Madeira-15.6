@@ -6318,7 +6318,7 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
           redirect = false;
       IUnknown *full_container = m_lastDrawnRt0.ptr()->container();
       for (auto &tex : m_textures)
-        if (tex.ptr() && static_cast<IUnknown *>(tex.ptr()) == full_container)
+        if (tex.ptr() && tex.ptr()->container() == full_container)
           redirect = false;
     }
     m_redirectRtActive = redirect;
