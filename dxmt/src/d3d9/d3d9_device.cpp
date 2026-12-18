@@ -2756,6 +2756,9 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *pPresentationParameters) {
   // it stops the first post-Reset Present copying a stale RT into the
   // rebuilt backbuffer.
   m_lastDrawnRt0 = nullptr;
+  m_lastSmallFrameRt0 = nullptr;
+  m_redirectDs = nullptr;
+  m_redirectRtActive = false;
 
   // 3. Tell the swapchain to drop + rebuild its backbuffer at the new
   //    dimensions/format. If that fails (OOM / bad format), the chain
@@ -6296,6 +6299,57 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
     return D3DERR_INVALIDCALL;
   }
 
+  // PAL4 clear-frame redirect (see m_redirectDs): the learned live
+  // small scene RT, re-bound while its write stamp is fresh and a
+  // full-size frame record exists, is substituted with that record
+  // RT. Viewport/scissor reset below then covers the full frame, and
+  // Clear/draws/POSITIONT land at full resolution. Guards: MRT slots
+  // empty (a small RT1 would mismatch), and the full RT's container
+  // not bound as a sampler texture (feedback loop). Any other bind
+  // clears the redirect flag.
+  if (RenderTargetIndex == 0) {
+    const uint32_t diag_now = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    bool redirect = surface && surface == m_lastSmallFrameRt0.ptr() && m_lastDrawnRt0.ptr() &&
+                    surface != m_lastDrawnRt0.ptr() && isBackBufferSizedRt0(m_lastDrawnRt0.ptr()) &&
+                    diag_now <= m_smallFrameWriteStamp + 2;
+    if (redirect) {
+      for (unsigned i = 1; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i)
+        if (m_renderTargets[i].ptr())
+          redirect = false;
+      IUnknown *full_container = m_lastDrawnRt0.ptr()->container();
+      for (auto &tex : m_textures)
+        if (tex.ptr() && static_cast<IUnknown *>(tex.ptr()) == full_container)
+          redirect = false;
+    }
+    m_redirectRtActive = redirect;
+    if (redirect) {
+      // Draws now land on the full RT, so noteFrameSurface no longer
+      // refreshes the small stamp; refresh it here or the redirect
+      // would lapse every third frame and flicker blurry/clear. It
+      // still expires on its own once the app stops binding the
+      // small surface.
+      m_smallFrameWriteStamp = diag_now;
+      static unsigned redirect_logs;
+      if (redirect_logs++ < 8)
+        Logger::warn(str::format(
+            "[rt-redirect] small=", surface->desc().Width, "x", surface->desc().Height, " -> full=",
+            m_lastDrawnRt0.ptr()->desc().Width, "x", m_lastDrawnRt0.ptr()->desc().Height
+        ));
+      surface = m_lastDrawnRt0.ptr();
+      // A DS smaller than the substituted RT is dropped by the
+      // encoder (no depth test); swap in the full-size redirect DS.
+      MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
+      if (ds && !isBackBufferSizedRt0(ds)) {
+        if (MTLD3D9Surface *rds = ensureRedirectDs(ds->desc().Format)) {
+          drainPendingClear();
+          m_depthStencilSurface = rds;
+          rds->AddRefPrivate();
+          QueueRefOp(PendingRefOp::DepthStencilSurface, rds);
+        }
+      }
+    }
+  }
+
   // No-op rebind on a non-zero slot. Slot 0 falls through because D3D9
   // spec resets viewport+scissor on every SetRenderTarget(0, ...) call,
   // even with the same surface (DXVK d3d9_device.cpp, wined3d
@@ -6438,6 +6492,13 @@ MTLD3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *pNewZStencil) {
   // every level surface so shadow-map texture-as-DS still passes.
   if (surface && !(surface->desc().Usage & D3DUSAGE_DEPTHSTENCIL))
     return D3DERR_INVALIDCALL;
+  // PAL4 redirect: while the substituted full-size RT is bound, a
+  // small DS bind gets the full-size redirect DS instead (the
+  // encoder drops an undersized DS, losing depth testing).
+  if (surface && m_redirectRtActive && !isBackBufferSizedRt0(surface)) {
+    if (MTLD3D9Surface *rds = ensureRedirectDs(surface->desc().Format))
+      surface = rds;
+  }
   if (m_depthStencilSurface.ptr() == surface)
     return D3D_OK;
   // DS surface is actually changing: drain any staged depth/stencil
@@ -6540,6 +6601,56 @@ MTLD3D9Device::isBackBufferSizedRt0(MTLD3D9Surface *rt) {
   // m_presentParams: a windowed Reset can leave the params' extent
   // at 0 while the rebuilt backbuffer carries the real size.
   return rt->desc().Width == bb->desc().Width && rt->desc().Height == bb->desc().Height;
+}
+
+MTLD3D9Surface *
+MTLD3D9Device::ensureRedirectDs(D3DFORMAT format) {
+  if (!m_implicitSwapChain || !m_implicitSwapChain->backBuffer())
+    return nullptr;
+  const D3DSURFACE_DESC &bb = m_implicitSwapChain->backBuffer()->desc();
+  if (m_redirectDs.ptr() && m_redirectDs.ptr()->desc().Format == format &&
+      m_redirectDs.ptr()->desc().Width == bb.Width && m_redirectDs.ptr()->desc().Height == bb.Height)
+    return m_redirectDs.ptr();
+  WMTPixelFormat fmt = D3DFormatToMetal(format, D3D9FormatUsage::DepthStencil);
+  if (fmt == WMTPixelFormatInvalid)
+    return nullptr;
+  WMTTextureInfo info{};
+  info.pixel_format = fmt;
+  info.width = bb.Width;
+  info.height = bb.Height;
+  info.depth = 1;
+  info.array_length = 1;
+  info.type = WMTTextureType2D;
+  info.mipmap_level_count = 1;
+  info.sample_count = 1;
+  info.usage = WMTTextureUsageRenderTarget;
+  info.options = WMTResourceStorageModePrivate;
+  Rc<dxmt::Texture> tex = new dxmt::Texture(info, m_metalDevice);
+  dxmt::Flags<dxmt::TextureAllocationFlag> flags;
+  flags.set(dxmt::TextureAllocationFlag::CpuInvisible);
+  auto allocation = tex->allocate(flags);
+  if (!allocation || !allocation->texture())
+    return nullptr;
+  WMT::Texture raw = allocation->texture();
+  tex->rename(std::move(allocation));
+  initTextureWithZero(tex.ptr());
+  D3DSURFACE_DESC desc{};
+  desc.Format = format;
+  desc.Type = D3DRTYPE_SURFACE;
+  desc.Usage = D3DUSAGE_DEPTHSTENCIL;
+  desc.Pool = D3DPOOL_DEFAULT;
+  desc.MultiSampleType = D3DMULTISAMPLE_NONE;
+  desc.MultiSampleQuality = 0;
+  desc.Width = bb.Width;
+  desc.Height = bb.Height;
+  auto *ds = new MTLD3D9Surface(
+      this, desc, /*container=*/static_cast<IDirect3DDevice9 *>(this), WMT::Reference<WMT::Texture>(raw),
+      /*mipLevel=*/0, /*selfPin=*/false, /*parentTextureType=*/WMTTextureType2D, /*buffer=*/{},
+      /*cpuPtr=*/nullptr, /*pitch=*/0, /*arraySlice=*/0, /*ownedBacking=*/nullptr,
+      /*dxmtTexture=*/std::move(tex)
+  );
+  m_redirectDs = ds;
+  return ds;
 }
 
 void
