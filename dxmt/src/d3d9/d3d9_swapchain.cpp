@@ -1024,9 +1024,10 @@ MTLD3D9SwapChain::Present(
       // loading frame. Restoring keeps the record persistent; a
       // genuine app draw/clear/blit into bb0 still drops it.
       IDirect3DSurface9 *saved_drawn_rt0 = drawn_rt0;
+      const uint32_t saved_full_stamp = m_device->fullFrameWriteStamp();
       copy_hr = m_device->StretchRect(src_rt0, nullptr, bb0, nullptr,
                                       use_small ? D3DTEXF_LINEAR : D3DTEXF_NONE);
-      m_device->restoreLastDrawnRt0(saved_drawn_rt0);
+      m_device->restoreLastDrawnRt0(saved_drawn_rt0, saved_full_stamp);
       m_device->FlushDrawBatch();
       m_device->flushOpenWork();
     }
