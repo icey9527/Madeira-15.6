@@ -1841,6 +1841,13 @@ private:
   Com<class MTLD3D9Surface, false> m_redirectLogicalDs;
   bool m_redirectSuspended = false;
   void swapRedirectPhysical(class MTLD3D9Surface *rt, class MTLD3D9Surface *ds);
+  // Re-evaluate suspend/resume against the current viewport. Called
+  // from SetViewport (even on an unchanged value) and from
+  // StateBlock::Apply, which restores m_viewport directly and would
+  // otherwise leave the physical RT/DS mismatched with the viewport
+  // (scene draws into the small RT, or small-pass draws clipped into
+  // the full frame's corner).
+  void evaluateRedirectViewport();
   // A full-viewport, full-cover Clear issued while the learned
   // small RT / small DS are physically bound (redirect blocked or
   // first learn) never reaches the full frame / redirect DS, so
@@ -1870,6 +1877,14 @@ private:
   uint32_t m_diagRt0Switches = 0;
   uint64_t m_diagLastStateHash = 0;
   uint32_t m_diagStateLogs = 0, m_diagStateSuppressed = 0;
+  // Uncapped redirect census for the pal4-diag window (the
+  // [rt-redirect] event logs cap at 8, which hid steady-state
+  // behaviour): binds/suspends/resumes, clear record/replay, draws
+  // while suspended under a full viewport (lost scene draws), draws
+  // while redirect active, and draws whose DS is smaller than RT0.
+  uint32_t m_diagRedirectBinds = 0, m_diagRedirectSuspends = 0, m_diagRedirectResumes = 0;
+  uint32_t m_diagClearRecorded = 0, m_diagClearReplayed = 0;
+  uint32_t m_diagSuspendedFullVpDraws = 0, m_diagRedirectDraws = 0, m_diagDsMismatchDraws = 0;
   // Present-window (180 Presents) the pal4-draw quota above belongs to;
   // ~0u = none yet. A new window resets the quota and the state hash so
   // a later scene always gets records (see QueueBatchedDraw).

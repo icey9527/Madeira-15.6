@@ -6361,6 +6361,7 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
       m_lastSmallFrameRt0 = surface;
       m_smallFrameWriteStamp = diag_now;
       learnSmallRt(surface, diag_now);
+      ++m_diagRedirectBinds;
       static unsigned redirect_logs;
       if (redirect_logs++ < 8)
         Logger::warn(str::format(
@@ -6789,6 +6790,7 @@ MTLD3D9Device::applyRedirectClearPending() {
     m_pendingClear.stencil_valid = true;
     m_pendingClear.stencil = pc.stencil;
   }
+  ++m_diagClearReplayed;
   static unsigned applied_logs;
   if (applied_logs++ < 8)
     Logger::warn(str::format(
@@ -6949,6 +6951,7 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
         m_redirectClearPending.stencil_valid = true;
         m_redirectClearPending.stencil = static_cast<uint8_t>(Stencil);
       }
+      ++m_diagClearRecorded;
       static unsigned recorded_logs;
       if (recorded_logs++ < 8)
         Logger::warn(str::format("[rt-redirect] clear recorded flags=", Flags));
@@ -7155,15 +7158,25 @@ MTLD3D9Device::SetViewport(const D3DVIEWPORT9 *pViewport) {
     m_recordingBlock->m_changes.viewport = true;
     return D3D_OK;
   }
-  // Unchanged-value short-circuit: D3D9 effect frameworks re-set the
-  // same viewport every pass.
-  if (std::memcmp(&m_viewport, &vp, sizeof(D3DVIEWPORT9)) == 0)
-    return D3D_OK;
+  // No unchanged-value short-circuit before the redirect check:
+  // StateBlock::Apply restores m_viewport directly, so a following
+  // SetViewport with that same value must still re-evaluate
+  // suspend/resume or the physical RT/DS stays mismatched.
+  const bool vp_changed = std::memcmp(&m_viewport, &vp, sizeof(D3DVIEWPORT9)) != 0;
   m_viewport = vp;
-  // The "scissor disabled" branch in wmt_scissor_from_d3d9 returns
-  // viewport bounds, so a viewport change implicitly invalidates the
-  // applied scissor too.
-  m_encShadowDirty |= dxmt::D9ES_DIRTY_VIEWPORT | dxmt::D9ES_DIRTY_SCISSOR_RECT;
+  if (vp_changed) {
+    // The "scissor disabled" branch in wmt_scissor_from_d3d9 returns
+    // viewport bounds, so a viewport change implicitly invalidates
+    // the applied scissor too.
+    m_encShadowDirty |= dxmt::D9ES_DIRTY_VIEWPORT | dxmt::D9ES_DIRTY_SCISSOR_RECT;
+  }
+  evaluateRedirectViewport();
+  return D3D_OK;
+}
+
+void
+MTLD3D9Device::evaluateRedirectViewport() {
+  const D3DVIEWPORT9 &vp = m_viewport;
   // PAL4 redirect is viewport-aware: the same learned surface also
   // serves legit small passes (ping-pong blur at vp == surface
   // extent). Redirecting those draws them into the full frame's
@@ -7178,6 +7191,7 @@ MTLD3D9Device::SetViewport(const D3DVIEWPORT9 *pViewport) {
     swapRedirectPhysical(m_redirectSource.ptr(), ds);
     m_redirectRtActive = false;
     m_redirectSuspended = true;
+    ++m_diagRedirectSuspends;
     static unsigned switchback_logs;
     if (switchback_logs++ < 8)
       Logger::warn(str::format(
@@ -7205,6 +7219,7 @@ MTLD3D9Device::SetViewport(const D3DVIEWPORT9 *pViewport) {
       swapRedirectPhysical(m_lastDrawnRt0.ptr(), ds);
       m_redirectRtActive = true;
       m_redirectSuspended = false;
+      ++m_diagRedirectResumes;
       static unsigned reredirect_logs;
       if (reredirect_logs++ < 8)
         Logger::warn("[rt-redirect] resume full viewport");
@@ -7215,7 +7230,6 @@ MTLD3D9Device::SetViewport(const D3DVIEWPORT9 *pViewport) {
         Logger::warn("[rt-redirect] resume miss (mrt/feedback)");
     }
   }
-  return D3D_OK;
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -8457,8 +8471,16 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " posTRt=", m_diagPosTRt, " ", m_diagPosTRtW, "x", m_diagPosTRtH, " posTDraws=", m_diagPosTDraws,
       " posTOtherRt=", m_diagPosTOtherRtDraws,
       " setRtFull=", m_setRtFull, " setRtSmall=", m_setRtSmall, " setRtFail=", m_setRtFail,
-      " fullStamp=", m_fullFrameWriteStamp, " smallStamp=", m_smallFrameWriteStamp
+      " fullStamp=", m_fullFrameWriteStamp, " smallStamp=", m_smallFrameWriteStamp,
+      " redirBinds=", m_diagRedirectBinds, " suspends=", m_diagRedirectSuspends,
+      " resumes=", m_diagRedirectResumes, " clrRec=", m_diagClearRecorded,
+      " clrReplay=", m_diagClearReplayed, " suspFullVpDraws=", m_diagSuspendedFullVpDraws,
+      " redirDraws=", m_diagRedirectDraws, " dsMismatchDraws=", m_diagDsMismatchDraws,
+      " learned=", m_learnedSmallRtCount
   ));
+  m_diagRedirectBinds = m_diagRedirectSuspends = m_diagRedirectResumes = 0;
+  m_diagClearRecorded = m_diagClearReplayed = 0;
+  m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
   m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
   m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
   m_diagPosTRt = nullptr;
@@ -8476,6 +8498,16 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
   draw.diag_mode = static_cast<uint8_t>(pal4_diag_mode());
   {
     ++m_diagDraws;
+    if (m_redirectRtActive)
+      ++m_diagRedirectDraws;
+    if (m_redirectSuspended && m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
+        m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
+        m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height)
+      ++m_diagSuspendedFullVpDraws;
+    if (m_renderTargets[0].ptr() && m_depthStencilSurface.ptr() &&
+        (m_depthStencilSurface.ptr()->desc().Width < m_renderTargets[0].ptr()->desc().Width ||
+         m_depthStencilSurface.ptr()->desc().Height < m_renderTargets[0].ptr()->desc().Height))
+      ++m_diagDsMismatchDraws;
     const bool has_vs = m_vertexShader.ptr() != nullptr;
     const bool has_ps = m_pixelShader.ptr() != nullptr;
     const bool pos_t = m_vertexDeclaration.ptr() && m_vertexDeclaration->hasPositionT();

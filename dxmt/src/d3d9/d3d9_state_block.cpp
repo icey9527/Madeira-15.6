@@ -372,6 +372,10 @@ MTLD3D9StateBlock::Apply() {
   if (m_changes.viewport) {
     m_device->m_viewport = m_snapViewport;
     pod_dirty |= dxmt::D9ES_DIRTY_VIEWPORT;
+    // The raw restore bypasses SetViewport, so the PAL4 redirect
+    // suspend/resume evaluation must run here too or the physical
+    // RT/DS stays mismatched with the restored viewport.
+    m_device->evaluateRedirectViewport();
   }
   if (m_changes.scissor) {
     m_device->m_scissorRect = m_snapScissorRect;
