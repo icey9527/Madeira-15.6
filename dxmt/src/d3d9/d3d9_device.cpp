@@ -6316,9 +6316,14 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
       for (unsigned i = 1; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i)
         if (m_renderTargets[i].ptr())
           redirect = false;
-      IUnknown *full_container = m_lastDrawnRt0.ptr()->container();
+      // Feedback-loop guard: MTLD3D9CommonTexture has no container
+      // identity, so compare the underlying dxmt::Texture instead --
+      // a texture sub-resource surface shares its parent texture's
+      // Rc, so equality means the full RT's own texture is bound as
+      // a sampler. A standalone RT's Rc never appears in m_textures.
+      const auto &full_tex = m_lastDrawnRt0.ptr()->dxmtTexture();
       for (auto &tex : m_textures)
-        if (tex.ptr() && tex.ptr()->container() == full_container)
+        if (tex.ptr() && full_tex.ptr() && tex.ptr()->dxmtTexture() == full_tex)
           redirect = false;
     }
     m_redirectRtActive = redirect;
