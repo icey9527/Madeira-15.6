@@ -1787,8 +1787,14 @@ static void *wine_process_thread(void *arg) {
                  * skip_u32_unknown line per unknown RDEF dword. Metro 2033
                  * Redux reflects every shader at load: ~90,000 of a
                  * 105,000-line log in six seconds, all of it parsed by LogStore. */
-                setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler", 1);
-                LOG("WINEDEBUG = err+all,err-virtual,fixme-d3dcompiler (perf default — set MADEIRA_DEBUG_VERBOSE=1 for full trace)");
+                /* fixme-wow: wow64_NtQuerySystemInformation prints one
+                 * "unsupported class" line per query, and games query in
+                 * hot paths -- PAL4's log carried ~16,000 of them (a third
+                 * of the file), each a synchronous write on a game thread.
+                 * Same trade as fixme-d3dcompiler; MADEIRA_DEBUG_VERBOSE=1
+                 * restores the channel when WOW64 itself is the suspect. */
+                setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler,fixme-wow", 1);
+                LOG("WINEDEBUG = err+all,err-virtual,fixme-d3dcompiler,fixme-wow (perf default — set MADEIRA_DEBUG_VERBOSE=1 for full trace)");
             }
         }
 

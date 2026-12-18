@@ -54,6 +54,10 @@ void wine_log_set_file(const char *path)
     pthread_mutex_lock(&g_wine_log_mutex);
     if (g_wine_log_file) fclose(g_wine_log_file);
     g_wine_log_file = fopen(path, "a");
+    /* Buffered with a time-bounded flush in wine_log_write: the old
+     * fflush after every line made each diagnostic a synchronous
+     * write syscall (plus flash wear) on whichever thread logged. */
+    if (g_wine_log_file) setvbuf(g_wine_log_file, NULL, _IOFBF, 65536);
     pthread_mutex_unlock(&g_wine_log_mutex);
 }
 
@@ -80,7 +84,15 @@ static void wine_log_write(const char *fmt, ...)
         localtime_r(&tv.tv_sec, &tm);
         fprintf(g_wine_log_file, "[%02d:%02d:%02d.%03d] %s\n",
                 tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec/1000), buf);
-        fflush(g_wine_log_file);
+        /* Flush at most ~4x/s; the buffer also flushes itself when
+         * full. A pulled log can lag the last <250 ms of lines --
+         * the dprintf copy above is already in the same file. */
+        static struct timeval last_flush;
+        if (tv.tv_sec != last_flush.tv_sec ||
+            tv.tv_usec - last_flush.tv_usec >= 250000) {
+            fflush(g_wine_log_file);
+            last_flush = tv;
+        }
     }
     pthread_mutex_unlock(&g_wine_log_mutex);
 }
