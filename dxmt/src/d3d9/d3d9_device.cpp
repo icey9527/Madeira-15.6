@@ -6732,6 +6732,12 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
     }
   }
   if (m_learnedSmallRtCount < kMaxLearnedSmallRts) {
+    static unsigned learn_logs;
+    if (learn_logs++ < 32)
+      Logger::warn(str::format(
+          "[rt-redirect] learn small=", rt->desc().Width, "x", rt->desc().Height,
+          " learned=", m_learnedSmallRtCount + 1
+      ));
     m_learnedSmallRts[m_learnedSmallRtCount].surface = rt;
     m_learnedSmallRts[m_learnedSmallRtCount].stamp = stamp;
     ++m_learnedSmallRtCount;
@@ -6817,7 +6823,8 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
     m_fullFrameWriteStamp = stamp;
   } else if (m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
              m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
-             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
+             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height &&
+             rt->desc().Width <= 64 && rt->desc().Height <= 64) {
     // Scene-sized viewport into a small RT (PAL4 gameplay): remember it
     // as the live-frame fallback; Present uses it only if the full
     // record is stale, so normal small passes never hijack the frame.
@@ -6826,6 +6833,14 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt) {
     m_lastSmallFrameRt0 = rt;
     m_smallFrameWriteStamp = stamp;
     learnSmallRt(rt, stamp);
+  } else if (m_implicitSwapChain && m_implicitSwapChain->backBuffer() &&
+             m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
+             m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
+    // A larger-than-64 RT (HUD atlas / portrait RTT) drawn under a
+    // full-size viewport must never be learned: redirecting its next
+    // bind would write its update into the frame RT and leave the
+    // sampled texture frozen (PAL4 top-right avatar).
+    ++m_diagLearnRejectedBig;
   }
 }
 
@@ -7189,6 +7204,17 @@ MTLD3D9Device::evaluateRedirectViewport() {
     MTLD3D9Surface *ds = m_redirectLogicalDs.ptr() ? m_redirectLogicalDs.ptr()
                                                    : m_depthStencilSurface.ptr();
     swapRedirectPhysical(m_redirectSource.ptr(), ds);
+    // Keep scissor in step with the physical RT: a full-frame scissor
+    // left over from the redirect bind would otherwise ride into the
+    // small pass (and back), clipping later HUD draws.
+    if (m_scissorRect.left == 0 && m_scissorRect.top == 0 &&
+        m_lastDrawnRt0.ptr() &&
+        m_scissorRect.right == static_cast<LONG>(m_lastDrawnRt0.ptr()->desc().Width) &&
+        m_scissorRect.bottom == static_cast<LONG>(m_lastDrawnRt0.ptr()->desc().Height)) {
+      m_scissorRect.right = static_cast<LONG>(m_redirectSource.ptr()->desc().Width);
+      m_scissorRect.bottom = static_cast<LONG>(m_redirectSource.ptr()->desc().Height);
+      m_encShadowDirty |= dxmt::D9ES_DIRTY_SCISSOR_RECT;
+    }
     m_redirectRtActive = false;
     m_redirectSuspended = true;
     ++m_diagRedirectSuspends;
@@ -7217,6 +7243,13 @@ MTLD3D9Device::evaluateRedirectViewport() {
           ds = rds;
       }
       swapRedirectPhysical(m_lastDrawnRt0.ptr(), ds);
+      if (m_scissorRect.left == 0 && m_scissorRect.top == 0 &&
+          m_scissorRect.right == static_cast<LONG>(m_redirectSource.ptr()->desc().Width) &&
+          m_scissorRect.bottom == static_cast<LONG>(m_redirectSource.ptr()->desc().Height)) {
+        m_scissorRect.right = static_cast<LONG>(m_lastDrawnRt0.ptr()->desc().Width);
+        m_scissorRect.bottom = static_cast<LONG>(m_lastDrawnRt0.ptr()->desc().Height);
+        m_encShadowDirty |= dxmt::D9ES_DIRTY_SCISSOR_RECT;
+      }
       m_redirectRtActive = true;
       m_redirectSuspended = false;
       ++m_diagRedirectResumes;
@@ -8476,11 +8509,14 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " resumes=", m_diagRedirectResumes, " clrRec=", m_diagClearRecorded,
       " clrReplay=", m_diagClearReplayed, " suspFullVpDraws=", m_diagSuspendedFullVpDraws,
       " redirDraws=", m_diagRedirectDraws, " dsMismatchDraws=", m_diagDsMismatchDraws,
-      " learned=", m_learnedSmallRtCount
+      " learned=", m_learnedSmallRtCount, " hudPosTFull=", m_diagHudPosTFull,
+      " hudDepthOn=", m_diagHudDepthOn, " hudScissorClip=", m_diagHudScissorClip,
+      " learnRejectedBig=", m_diagLearnRejectedBig
   ));
   m_diagRedirectBinds = m_diagRedirectSuspends = m_diagRedirectResumes = 0;
   m_diagClearRecorded = m_diagClearReplayed = 0;
   m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
+  m_diagHudPosTFull = m_diagHudDepthOn = m_diagHudScissorClip = m_diagLearnRejectedBig = 0;
   m_diagDraws = m_diagFfpVs = m_diagProgVs = m_diagFfpPs = m_diagProgPs = 0;
   m_diagPositionT = m_diagPositionTOnRt = m_diagRt0Switches = 0;
   m_diagPosTRt = nullptr;
@@ -8521,6 +8557,16 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
       ++m_diagFfpPs;
     if (pos_t) {
       ++m_diagPositionT;
+      if (m_renderTargets[0].ptr() && isBackBufferSizedRt0(m_renderTargets[0].ptr())) {
+        ++m_diagHudPosTFull;
+        if (m_renderStates[D3DRS_ZENABLE] != D3DZB_FALSE)
+          ++m_diagHudDepthOn;
+        if (m_renderStates[D3DRS_SCISSORTESTENABLE] &&
+            (m_scissorRect.left > 0 || m_scissorRect.top > 0 ||
+             m_scissorRect.right < static_cast<LONG>(m_renderTargets[0].ptr()->desc().Width) ||
+             m_scissorRect.bottom < static_cast<LONG>(m_renderTargets[0].ptr()->desc().Height)))
+          ++m_diagHudScissorClip;
+      }
       if (m_renderTargets[0].ptr()) {
         ++m_diagPositionTOnRt;
         // 2D-overlay census: remember which RT the POSITIONT draws
