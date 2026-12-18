@@ -1808,6 +1808,54 @@ private:
   Com<class MTLD3D9Surface, false> m_redirectDs;
   bool m_redirectRtActive = false;
   class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format);
+  // PAL4 texture rotation: several distinct small scene surfaces
+  // rotate through the frame (log: 4 scene faces + legit small
+  // faces), so a single learned pointer is overwritten by the next
+  // face and the previous face's next bind misses the redirect --
+  // that layer lands in the 32x32 RT and is lost, leaving stale
+  // colour/depth in the full frame (white ground, pink blocks,
+  // see-through walls, menu texture residue). Learned identity is
+  // therefore a persistent set (strong refs, so a released surface
+  // cannot be address-reused into a false hit); the stamp is only
+  // LRU order, never an expiry gate -- a menu pause must not make
+  // the first post-menu frame miss. Only surfaces drawn/cleared
+  // under a backbuffer-sized viewport are learned, so legit small
+  // passes (vp == surface size) never enter the set.
+  struct LearnedSmallRt {
+    Com<class MTLD3D9Surface, false> surface;
+    uint32_t stamp = 0;
+  };
+  static constexpr uint32_t kMaxLearnedSmallRts = 32;
+  LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
+  uint32_t m_learnedSmallRtCount = 0;
+  bool isLearnedSmallRt(class MTLD3D9Surface *rt);
+  void learnSmallRt(class MTLD3D9Surface *rt, uint32_t stamp);
+  // While a redirect is bound, m_redirectSource is the logical
+  // (game-visible) small RT and m_redirectLogicalDs the logical
+  // small DS. A SetViewport to the source's own extent means a
+  // legit small pass on that surface (ping-pong blur): suspend the
+  // redirect back to the original surfaces so the small texture
+  // actually updates, and re-redirect when a full-size viewport
+  // returns. Any game SetRenderTarget(0) ends the suspension.
+  Com<class MTLD3D9Surface, false> m_redirectSource;
+  Com<class MTLD3D9Surface, false> m_redirectLogicalDs;
+  bool m_redirectSuspended = false;
+  void swapRedirectPhysical(class MTLD3D9Surface *rt, class MTLD3D9Surface *ds);
+  // A full-viewport, full-cover Clear issued while the learned
+  // small RT / small DS are physically bound (redirect blocked or
+  // first learn) never reaches the full frame / redirect DS, so
+  // stale depth/colour survives. Record it and replay it onto the
+  // full attachments when the redirect next binds.
+  struct RedirectClearPending {
+    bool color_valid = false;
+    double color[4] = {};
+    bool depth_valid = false;
+    float depth = 1.0f;
+    bool stencil_valid = false;
+    uint8_t stencil = 0;
+  };
+  RedirectClearPending m_redirectClearPending;
+  void applyRedirectClearPending();
   uint32_t m_fullFrameWriteStamp = 0, m_smallFrameWriteStamp = 0;
   uint32_t m_setRtFull = 0, m_setRtSmall = 0, m_setRtFail = 0;
   // PAL4 diagnostic census (calling thread only, reset at Present).
