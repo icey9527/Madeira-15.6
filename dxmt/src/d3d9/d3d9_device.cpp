@@ -6524,8 +6524,9 @@ MTLD3D9Device::clearLastDrawnRt0() {
 }
 
 void
-MTLD3D9Device::restoreLastDrawnRt0(IDirect3DSurface9 *rt) {
+MTLD3D9Device::restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp) {
   m_lastDrawnRt0 = static_cast<MTLD3D9Surface *>(rt);
+  m_fullFrameWriteStamp = full_stamp;
 }
 
 bool
