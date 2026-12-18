@@ -1831,15 +1831,27 @@ private:
     Com<class MTLD3D9Surface, false> surface;
     uint32_t stamp = 0;
   };
-  static constexpr uint32_t kMaxLearnedSmallRts = 32;
+  // Cap the set small: only canonical scene faces belong here. A
+  // ping-pong scratch face that slips in aliases onto the same full
+  // RT and its sampled texture freezes (PAL4 avatar); LRU eviction
+  // still lets a genuinely rotating scene face set turn over.
+  static constexpr uint32_t kMaxLearnedSmallRts = 4;
   LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
   uint32_t m_learnedSmallRtCount = 0;
   // Learn confirmation: a candidate must be drawn under a full-size
-  // viewport on two distinct frames before it enters the set, so a
-  // one-off legit small pass is never redirected.
+  // viewport at least kLearnMinFullVpDraws times across two distinct
+  // frames before it enters the set. A scene face takes hundreds of
+  // full-viewport draws per frame; a ping-pong scratch face only
+  // sees a clear + a quad or two under a full viewport at a scene
+  // transition, and learning it froze the texture it feeds (PAL4
+  // top-right avatar, learned 1->2 when a second 32x32 ping-pong
+  // pair appeared).
+  static constexpr uint32_t kLearnMinFullVpDraws = 8;
   struct LearnCandidate {
     Com<class MTLD3D9Surface, false> surface;
-    uint32_t stamp = 0;
+    uint32_t stamp = 0;       // last full-viewport note
+    uint32_t first_stamp = 0; // first full-viewport note
+    uint32_t draws = 0;       // full-viewport notes so far
   };
   LearnCandidate m_learnCandidates[8];
   bool isLearnedSmallRt(class MTLD3D9Surface *rt);
@@ -1903,6 +1915,7 @@ private:
   // had depth test on / a clipping scissor, and big-RT learn rejects.
   uint32_t m_diagHudPosTFull = 0, m_diagHudDepthOn = 0, m_diagHudScissorClip = 0;
   uint32_t m_diagLearnRejectedBig = 0;
+  uint32_t m_diagLearnRejectedWeak = 0, m_diagSampledLearned = 0;
   // Present-window (180 Presents) the pal4-draw quota above belongs to;
   // ~0u = none yet. A new window resets the quota and the state hash so
   // a later scene always gets records (see QueueBatchedDraw).
