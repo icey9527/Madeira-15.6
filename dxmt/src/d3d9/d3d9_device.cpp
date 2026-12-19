@@ -6988,6 +6988,24 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteK
       // effect at the next SetRenderTarget(0) bind, so there is no
       // mid-frame physical switch.
       {
+        // Multi-mode diagnostic (2026-12-20): one install, switch via
+        // madeira.cfg env.DXMT_D9_LEARN_MODE, restart game only.
+        // 0=scene-first+burst4+gate8 (default) 1=first-note-all
+        // 2=gate8-only 3=burst4+gate8 4=cleardepth-first
+        static const int learn_mode = [] {
+          const auto v = env::getEnvVar("DXMT_D9_LEARN_MODE");
+          return v.empty() ? 0 : std::atoi(v.c_str());
+        }();
+        static bool mode_logged = false;
+        if (!mode_logged) { mode_logged = true;
+          Logger::warn(str::format("[learn-mode] mode=", learn_mode)); }
+        if (learn_mode == 1 ||
+            (learn_mode == 0 && kind == LearnNoteKind::Scene) ||
+            (learn_mode == 4 && kind == LearnNoteKind::ClearDepth)) {
+          ++m_diagLearnFastScene;
+          learnSmallRt(rt, stamp, learn_mode == 1 ? "first" :
+                       learn_mode == 4 ? "cleardepth" : "scene");
+        } else {
         if (kind == LearnNoteKind::ClearDepth)
           ++m_diagLearnPendingClearDepth;
         // Rotating scene faces each need their own candidate slot.
@@ -7035,7 +7053,7 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteK
             ++slot->pos_t_notes;
           else
             ++slot->clear_notes;
-          if (slot->burst >= kLearnBurstNotes) {
+          if (learn_mode != 2 && slot->burst >= 4) {
             ++m_diagLearnFastBurst;
             learnSmallRt(rt, stamp, "burst");
             *slot = LearnCandidate{};
@@ -7044,6 +7062,7 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteK
             learnSmallRt(rt, stamp, "gate8");
             *slot = LearnCandidate{};
           }
+        }
         }
       }
     }
