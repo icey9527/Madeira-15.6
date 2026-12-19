@@ -1835,7 +1835,9 @@ private:
   // ping-pong scratch face that slips in aliases onto the same full
   // RT and its sampled texture freezes (PAL4 avatar); LRU eviction
   // still lets a genuinely rotating scene face set turn over.
-  static constexpr uint32_t kMaxLearnedSmallRts = 4;
+  // Array sized for the diagnostic cap; effective cap is 4 unless
+  // DXMT_D9_LEARN_CAP32=1 (three-switch PAL4 map test, 2026-12-19).
+  static constexpr uint32_t kMaxLearnedSmallRts = 32;
   LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
   uint32_t m_learnedSmallRtCount = 0;
   // Learn confirmation: a candidate must be drawn under a full-size

@@ -5505,6 +5505,7 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
   dst->flagContainerDirtyRegion(nullptr);
   return D3D_OK;
 }
+static bool e9ReadSrc(); // three-switch diagnostic, defined below
 // StretchRect: DEFAULT->DEFAULT surface blit. Validation per DXVK
 // d3d9_device.cpp. plan_stretch_rect picks the Metal path, since a same-format
 // copy, a scale, a format convert and an MSAA resolve need different ones and
@@ -5519,7 +5520,7 @@ MTLD3D9Device::StretchRect(
   // While a redirect is live the scene content sits in the full
   // frame RT, not the logical small source: a whole-surface blit
   // from that source must read the frame RT instead.
-  if (!pSourceRect && m_redirectRtActive && m_redirectSource.ptr() &&
+  if (e9ReadSrc() && !pSourceRect && m_redirectRtActive && m_redirectSource.ptr() &&
       pSourceSurface == static_cast<IDirect3DSurface9 *>(m_redirectSource.ptr()) && m_lastDrawnRt0.ptr())
     pSourceSurface = static_cast<IDirect3DSurface9 *>(m_lastDrawnRt0.ptr());
   HRESULT hr =
@@ -5530,7 +5531,7 @@ MTLD3D9Device::StretchRect(
     // A blit destination is never learned as a scene surface: an
     // arbitrary small dst under a full viewport would otherwise be
     // redirected on its next bind and hijack the Present fallback.
-    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface), /*learn_small=*/false);
+    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface), /*learn_small=*/!e9ReadSrc());
     static const void *last_src, *last_dst;
     static unsigned blit_logs;
     if ((pSourceSurface != last_src || pDestSurface != last_dst) && blit_logs++ < 128) {
@@ -6832,6 +6833,41 @@ MTLD3D9Device::ensureRedirectDs(D3DFORMAT format, const D3DSURFACE_DESC &full_rt
   return ds;
 }
 
+
+// Three-switch PAL4 map diagnostic (2026-12-19): defaults keep the
+// current behaviour; flip ONE switch per run, same save/scene.
+//  A DXMT_D9_LEARN_CAP32=1  learned cap 4 -> 32 (eviction suspect)
+//  B DXMT_D9_LEARN_GATE8=0  bypass >=8-notes/two-frame learn gate
+//  C DXMT_D9_E9_READSRC=0   bypass e9 read-source group (StretchRect
+//                           logical-small source substitution and
+//                           blit-destination never-learns)
+static uint32_t
+learnedCap() {
+  static const uint32_t cap = env::getEnvVar("DXMT_D9_LEARN_CAP32") == "1" ? 32u : 4u;
+  return cap;
+}
+static bool
+learnGate8() {
+  static const bool v = env::getEnvVar("DXMT_D9_LEARN_GATE8") != "0";
+  return v;
+}
+static bool
+e9ReadSrc() {
+  static const bool v = env::getEnvVar("DXMT_D9_E9_READSRC") != "0";
+  return v;
+}
+static void
+logThreeSwitchesOnce() {
+  static const bool once = [] {
+    Logger::warn(str::format(
+        "[three-switch] cap=", learnedCap(), " gate8=", learnGate8() ? 1 : 0,
+        " e9ReadSrc=", e9ReadSrc() ? 1 : 0
+    ));
+    return true;
+  }();
+  (void)once;
+}
+
 bool
 MTLD3D9Device::isLearnedSmallRt(MTLD3D9Surface *rt) {
   if (!rt)
@@ -6844,6 +6880,7 @@ MTLD3D9Device::isLearnedSmallRt(MTLD3D9Surface *rt) {
 
 void
 MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
+  logThreeSwitchesOnce();
   if (!rt)
     return;
   for (uint32_t i = 0; i < m_learnedSmallRtCount; ++i) {
@@ -6852,7 +6889,7 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
       return;
     }
   }
-  if (m_learnedSmallRtCount < kMaxLearnedSmallRts) {
+  if (m_learnedSmallRtCount < learnedCap()) {
     static unsigned learn_logs;
     if (learn_logs++ < 32)
       Logger::warn(str::format(
@@ -6866,7 +6903,7 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
   }
   // Full: evict the least recently learned/used face (never the
   // currently redirected source).
-  uint32_t victim = kMaxLearnedSmallRts;
+  uint32_t victim = kMaxLearnedSmallRts; // sentinel == array size
   for (uint32_t i = 0; i < m_learnedSmallRtCount; ++i) {
     if (m_learnedSmallRts[i].surface.ptr() == m_redirectSource.ptr())
       continue;
@@ -6958,7 +6995,7 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small) {
     // faces must all stay redirectable, not just the most recent.
     m_lastSmallFrameRt0 = rt;
     m_smallFrameWriteStamp = stamp;
-    if (isLearnedSmallRt(rt)) {
+    if (isLearnedSmallRt(rt) || !learnGate8()) {
       learnSmallRt(rt, stamp);
     } else {
       // Rotating scene faces each need their own candidate slot.
