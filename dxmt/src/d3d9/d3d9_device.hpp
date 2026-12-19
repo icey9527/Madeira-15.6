@@ -429,7 +429,9 @@ public:
   bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
   // Record rt as the frame surface if it is a backbuffer-sized
   // non-backbuffer surface; small RTs never replace the record.
-  void noteFrameSurface(class MTLD3D9Surface *rt, bool learn_small = true);
+  enum class LearnNoteKind : uint32_t { Neutral = 0, PosT = 1, Scene = 2, ClearDepth = 3 };
+  void noteFrameSurface(class MTLD3D9Surface *rt, bool learn_small = true,
+                        LearnNoteKind kind = LearnNoteKind::Neutral);
   // Re-check redirect invariants after texture/MRT/stateblock changes:
   // cancel on sampler feedback against the full frame RT, retry a
   // suspended resume whose blocker may have cleared.
@@ -1835,9 +1837,7 @@ private:
   // ping-pong scratch face that slips in aliases onto the same full
   // RT and its sampled texture freezes (PAL4 avatar); LRU eviction
   // still lets a genuinely rotating scene face set turn over.
-  // Array sized for the diagnostic cap; effective cap is 4 unless
-  // DXMT_D9_LEARN_CAP32=1 (three-switch PAL4 map test, 2026-12-19).
-  static constexpr uint32_t kMaxLearnedSmallRts = 32;
+  static constexpr uint32_t kMaxLearnedSmallRts = 4;
   LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
   uint32_t m_learnedSmallRtCount = 0;
   // Learn confirmation: a candidate must be drawn under a full-size
@@ -1854,10 +1854,13 @@ private:
     uint32_t stamp = 0;       // last full-viewport note
     uint32_t first_stamp = 0; // first full-viewport note
     uint32_t draws = 0;       // full-viewport notes so far
+    uint32_t burst_stamp = 0; // frame of the current note burst
+    uint32_t burst = 0;       // notes within burst_stamp
+    uint32_t scene_notes = 0, pos_t_notes = 0, clear_notes = 0;
   };
   LearnCandidate m_learnCandidates[8];
   bool isLearnedSmallRt(class MTLD3D9Surface *rt);
-  void learnSmallRt(class MTLD3D9Surface *rt, uint32_t stamp);
+  void learnSmallRt(class MTLD3D9Surface *rt, uint32_t stamp, const char *reason = "gate8");
   // While a redirect is bound, m_redirectSource is the logical
   // (game-visible) small RT and m_redirectLogicalDs the logical
   // small DS. A SetViewport to the source's own extent means a
@@ -1918,6 +1921,7 @@ private:
   uint32_t m_diagHudPosTFull = 0, m_diagHudDepthOn = 0, m_diagHudScissorClip = 0;
   uint32_t m_diagLearnRejectedBig = 0;
   uint32_t m_diagLearnRejectedWeak = 0, m_diagSampledLearned = 0;
+  uint32_t m_diagLearnFastScene = 0, m_diagLearnFastBurst = 0, m_diagLearnGate8 = 0;
   uint32_t m_diagRedirectCancels = 0;
   // One-shot diagnostic census (avatar freeze + C+C residue): HUD
   // POSITIONT tex0 identity slots, texture-update calls, and staged
