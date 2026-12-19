@@ -2770,12 +2770,8 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *pPresentationParameters) {
     m_learnedSmallRts[i].stamp = 0;
   }
   m_learnedSmallRtCount = 0;
-  for (auto &candidate : m_learnCandidates) {
-    candidate.surface = nullptr;
-    candidate.stamp = 0;
-    candidate.first_stamp = 0;
-    candidate.draws = 0;
-  }
+  for (auto &candidate : m_learnCandidates)
+    candidate = LearnCandidate{};
   m_fullFrameWriteStamp = 0;
   m_smallFrameWriteStamp = 0;
 
@@ -5505,7 +5501,6 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
   dst->flagContainerDirtyRegion(nullptr);
   return D3D_OK;
 }
-static bool e9ReadSrc(); // three-switch diagnostic, defined below
 // StretchRect: DEFAULT->DEFAULT surface blit. Validation per DXVK
 // d3d9_device.cpp. plan_stretch_rect picks the Metal path, since a same-format
 // copy, a scale, a format convert and an MSAA resolve need different ones and
@@ -5520,7 +5515,7 @@ MTLD3D9Device::StretchRect(
   // While a redirect is live the scene content sits in the full
   // frame RT, not the logical small source: a whole-surface blit
   // from that source must read the frame RT instead.
-  if (e9ReadSrc() && !pSourceRect && m_redirectRtActive && m_redirectSource.ptr() &&
+  if (!pSourceRect && m_redirectRtActive && m_redirectSource.ptr() &&
       pSourceSurface == static_cast<IDirect3DSurface9 *>(m_redirectSource.ptr()) && m_lastDrawnRt0.ptr())
     pSourceSurface = static_cast<IDirect3DSurface9 *>(m_lastDrawnRt0.ptr());
   HRESULT hr =
@@ -5531,7 +5526,7 @@ MTLD3D9Device::StretchRect(
     // A blit destination is never learned as a scene surface: an
     // arbitrary small dst under a full viewport would otherwise be
     // redirected on its next bind and hijack the Present fallback.
-    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface), /*learn_small=*/!e9ReadSrc());
+    noteFrameSurface(static_cast<MTLD3D9Surface *>(pDestSurface), /*learn_small=*/false);
     static const void *last_src, *last_dst;
     static unsigned blit_logs;
     if ((pSourceSurface != last_src || pDestSurface != last_dst) && blit_logs++ < 128) {
@@ -6398,7 +6393,7 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
       // small-RT fallback and the learned set's LRU order.
       m_lastSmallFrameRt0 = surface;
       m_smallFrameWriteStamp = diag_now;
-      learnSmallRt(surface, diag_now);
+      learnSmallRt(surface, diag_now, "bind");
       ++m_diagRedirectBinds;
       static unsigned redirect_logs;
       if (redirect_logs++ < 8)
@@ -6834,39 +6829,18 @@ MTLD3D9Device::ensureRedirectDs(D3DFORMAT format, const D3DSURFACE_DESC &full_rt
 }
 
 
-// Three-switch PAL4 map diagnostic (2026-12-19): defaults keep the
-// current behaviour; flip ONE switch per run, same save/scene.
-//  A DXMT_D9_LEARN_CAP32=1  learned cap 4 -> 32 (eviction suspect)
-//  B DXMT_D9_LEARN_GATE8=0  bypass >=8-notes/two-frame learn gate
-//  C DXMT_D9_E9_READSRC=0   bypass e9 read-source group (StretchRect
-//                           logical-small source substitution and
-//                           blit-destination never-learns)
-static uint32_t
-learnedCap() {
-  static const uint32_t cap = env::getEnvVar("DXMT_D9_LEARN_CAP32") == "1" ? 32u : 4u;
-  return cap;
-}
-static bool
-learnGate8() {
-  static const bool v = env::getEnvVar("DXMT_D9_LEARN_GATE8") != "0";
-  return v;
-}
-static bool
-e9ReadSrc() {
-  static const bool v = env::getEnvVar("DXMT_D9_E9_READSRC") != "0";
-  return v;
-}
-static void
-logThreeSwitchesOnce() {
-  static const bool once = [] {
-    Logger::warn(str::format(
-        "[three-switch] cap=", learnedCap(), " gate8=", learnGate8() ? 1 : 0,
-        " e9ReadSrc=", e9ReadSrc() ? 1 : 0
-    ));
-    return true;
-  }();
-  (void)once;
-}
+// PAL4 learn discrimination (2026-12-19 A/B): the >=8-notes/two-frame
+// gate alone blocks the scene face (noted only in a transition burst,
+// then merely sampled -- map stays white) yet protects the avatar
+// ping-pong face (clear + a quad or two under a full viewport);
+// bypassing it wholesale restores the map and freezes the avatar.
+// Both faces are 32x32, so size cannot separate them. Fast lanes
+// learn on the first note when the note itself looks like scene
+// rendering: a non-POSITIONT depth-writing draw, a depth clear with
+// a small DS bound, or a same-frame burst of >=16 notes (scene
+// transition wave; avatar updates are 1-2 quads). Everything else
+// keeps the gate. No env switches: this is the shipped logic.
+static constexpr uint32_t kLearnBurstNotes = 16;
 
 bool
 MTLD3D9Device::isLearnedSmallRt(MTLD3D9Surface *rt) {
@@ -6879,8 +6853,7 @@ MTLD3D9Device::isLearnedSmallRt(MTLD3D9Surface *rt) {
 }
 
 void
-MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
-  logThreeSwitchesOnce();
+MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp, const char *reason) {
   if (!rt)
     return;
   for (uint32_t i = 0; i < m_learnedSmallRtCount; ++i) {
@@ -6889,11 +6862,12 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp) {
       return;
     }
   }
-  if (m_learnedSmallRtCount < learnedCap()) {
+  if (m_learnedSmallRtCount < kMaxLearnedSmallRts) {
     static unsigned learn_logs;
     if (learn_logs++ < 32)
       Logger::warn(str::format(
           "[rt-redirect] learn small=", rt->desc().Width, "x", rt->desc().Height,
+          " reason=", reason, " surf=", static_cast<const void *>(rt),
           " learned=", m_learnedSmallRtCount + 1
       ));
     m_learnedSmallRts[m_learnedSmallRtCount].surface = rt;
@@ -6968,7 +6942,7 @@ MTLD3D9Device::applyRedirectClearPending() {
 }
 
 void
-MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small) {
+MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteKind kind) {
   if (!rt)
     return;
   const uint32_t stamp = pal4_diag_frame_counter().load(std::memory_order_relaxed);
@@ -6995,44 +6969,76 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small) {
     // faces must all stay redirectable, not just the most recent.
     m_lastSmallFrameRt0 = rt;
     m_smallFrameWriteStamp = stamp;
-    if (isLearnedSmallRt(rt) || !learnGate8()) {
-      learnSmallRt(rt, stamp);
+    if (isLearnedSmallRt(rt)) {
+      learnSmallRt(rt, stamp, "known");
     } else {
-      // Rotating scene faces each need their own candidate slot.
-      // Confirmation needs kLearnMinFullVpDraws full-viewport notes
-      // across two distinct frames (see LearnCandidate): a scratch
-      // ping-pong face noted only at a transition expires unlearned.
-      LearnCandidate *slot = nullptr;
-      for (auto &candidate : m_learnCandidates)
-        if (candidate.surface.ptr() == rt)
-          slot = &candidate;
-      if (slot && stamp > slot->stamp + 8) {
-        ++m_diagLearnRejectedWeak;
-        slot->surface = nullptr;
-        slot->draws = 0;
-        slot = nullptr;
-      }
-      if (slot) {
-        ++slot->draws;
-        slot->stamp = stamp;
-        if (slot->draws >= kLearnMinFullVpDraws && stamp != slot->first_stamp) {
-          learnSmallRt(rt, stamp);
-          slot->surface = nullptr;
-          slot->draws = 0;
-        }
-      } else {
+      MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
+      const bool small_ds = ds && ds->desc().Width <= 64 && ds->desc().Height <= 64 &&
+                            !isBackBufferSizedRt0(ds);
+      // PosT notes never fast-learn on DS alone: the avatar ping-pong
+      // update is PosT quads and may bind the same small DS; a PosT
+      // scene wave is caught by the burst lane below instead.
+      const bool fast_scene = kind == LearnNoteKind::Scene ||
+                              (kind == LearnNoteKind::ClearDepth && small_ds);
+      if (fast_scene) {
+        ++m_diagLearnFastScene;
         for (auto &candidate : m_learnCandidates)
-          if (!candidate.surface.ptr() || stamp > candidate.stamp + 8) {
-            if (candidate.surface.ptr())
-              ++m_diagLearnRejectedWeak;
+          if (candidate.surface.ptr() == rt)
+            candidate = LearnCandidate{};
+        learnSmallRt(rt, stamp, kind == LearnNoteKind::Scene ? "scene" : "cleardepth");
+      } else {
+        // Rotating scene faces each need their own candidate slot.
+        // Confirmation needs kLearnMinFullVpDraws full-viewport notes
+        // across two distinct frames (see LearnCandidate): a scratch
+        // ping-pong face noted only at a transition expires unlearned.
+        // A same-frame burst of kLearnBurstNotes is a scene transition
+        // wave and learns immediately (avatar updates are 1-2 quads).
+        LearnCandidate *slot = nullptr;
+        for (auto &candidate : m_learnCandidates)
+          if (candidate.surface.ptr() == rt)
             slot = &candidate;
-            break;
+        if (slot && stamp > slot->stamp + 8) {
+          ++m_diagLearnRejectedWeak;
+          *slot = LearnCandidate{};
+          slot = nullptr;
+        }
+        if (!slot) {
+          for (auto &candidate : m_learnCandidates)
+            if (!candidate.surface.ptr() || stamp > candidate.stamp + 8) {
+              if (candidate.surface.ptr())
+                ++m_diagLearnRejectedWeak;
+              slot = &candidate;
+              break;
+            }
+          if (slot) {
+            *slot = LearnCandidate{};
+            slot->surface = rt;
+            slot->first_stamp = stamp;
           }
+        }
         if (slot) {
-          slot->surface = rt;
+          ++slot->draws;
           slot->stamp = stamp;
-          slot->first_stamp = stamp;
-          slot->draws = 1;
+          if (slot->burst_stamp != stamp) {
+            slot->burst_stamp = stamp;
+            slot->burst = 0;
+          }
+          ++slot->burst;
+          if (kind == LearnNoteKind::Scene)
+            ++slot->scene_notes;
+          else if (kind == LearnNoteKind::PosT)
+            ++slot->pos_t_notes;
+          else
+            ++slot->clear_notes;
+          if (slot->burst >= kLearnBurstNotes) {
+            ++m_diagLearnFastBurst;
+            learnSmallRt(rt, stamp, "burst");
+            *slot = LearnCandidate{};
+          } else if (slot->draws >= kLearnMinFullVpDraws && stamp != slot->first_stamp) {
+            ++m_diagLearnGate8;
+            learnSmallRt(rt, stamp, "gate8");
+            *slot = LearnCandidate{};
+          }
         }
       }
     }
@@ -7196,7 +7202,9 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   // frame must not replace the full-size frame record (Present would
   // scale the small surface up to the whole backbuffer -- blur).
   if (Flags & D3DCLEAR_TARGET)
-    noteFrameSurface(m_renderTargets[0].ptr());
+    noteFrameSurface(m_renderTargets[0].ptr(), true,
+                     (Flags & D3DCLEAR_ZBUFFER) ? LearnNoteKind::ClearDepth
+                                                : LearnNoteKind::Neutral);
 
   // Drain any queued draws first so they land on the pre-Clear pass.
   // the chunk's startRenderPass sees loadAction=Load for the matching
@@ -8741,6 +8749,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " learned=", m_learnedSmallRtCount, " hudPosTFull=", m_diagHudPosTFull,
       " hudDepthOn=", m_diagHudDepthOn, " hudScissorClip=", m_diagHudScissorClip,
       " learnRejectedBig=", m_diagLearnRejectedBig, " learnRejectedWeak=", m_diagLearnRejectedWeak, " redirCancels=", m_diagRedirectCancels,
+      " learnFastScene=", m_diagLearnFastScene, " learnFastBurst=", m_diagLearnFastBurst, " learnGate8=", m_diagLearnGate8,
       " sampledLearned=", m_diagSampledLearned,
       " updTex=", m_diagUpdateTexture, " updSurf=", m_diagUpdateSurface,
       " colorFill=", m_diagColorFill, " lastUpdDst=", m_diagLastUpdateDst,
@@ -8758,6 +8767,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
   m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
   m_diagHudPosTFull = m_diagHudDepthOn = m_diagHudScissorClip = m_diagLearnRejectedBig = 0;
   m_diagLearnRejectedWeak = m_diagSampledLearned = 0;
+  m_diagLearnFastScene = m_diagLearnFastBurst = m_diagLearnGate8 = 0;
   m_diagRedirectCancels = 0;
   for (auto &slot : m_diagHudTex) slot = {}; m_diagHudTexOverflow = 0; m_diagLastUpdateDst = nullptr;
   m_diagUpdateTexture = m_diagUpdateSurface = m_diagColorFill = 0;
@@ -9008,7 +9018,13 @@ MTLD3D9Device::QueueBatchedDraw(BatchedDraw &&draw) {
   // surface up to the full backbuffer (large-block blur), and merely
   // skipping the scaled copy froze the picture instead. Ignoring
   // small RTs here keeps the full-size frame as the copy source.
-  noteFrameSurface(m_renderTargets[0].ptr());
+  {
+    const bool pos_t = m_vertexDeclaration.ptr() && m_vertexDeclaration->hasPositionT();
+    const bool depth_write = m_renderStates[D3DRS_ZENABLE] != D3DZB_FALSE &&
+                             m_renderStates[D3DRS_ZWRITEENABLE] != FALSE;
+    noteFrameSurface(m_renderTargets[0].ptr(), true,
+                     (!pos_t && depth_write) ? LearnNoteKind::Scene : LearnNoteKind::PosT);
+  }
   // Regenerate any bound AUTOGENMIPMAP texture's dirty mip chain before this
   // draw is pushed, so the mip-gen op precedes the draws that sample it in the
   // op stream (DXVK PrepareDraw shape). The hot path pays a single relaxed load
