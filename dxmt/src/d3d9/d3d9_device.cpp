@@ -6887,8 +6887,11 @@ MTLD3D9Device::learnSmallRt(MTLD3D9Surface *rt, uint32_t stamp, const char *reas
   if (victim == kMaxLearnedSmallRts)
     return;
   static unsigned evict_logs;
-  if (evict_logs++ < 8)
-    Logger::warn("[rt-redirect] learned set evict oldest");
+  if (evict_logs++ < 32)
+    Logger::warn(str::format(
+        "[rt-redirect] learned set evict victim=",
+        static_cast<const void *>(m_learnedSmallRts[victim].surface.ptr()),
+        " incoming=", static_cast<const void *>(rt), " reason=", reason));
   m_learnedSmallRts[victim].surface = rt;
   m_learnedSmallRts[victim].stamp = stamp;
 }
@@ -6916,6 +6919,8 @@ MTLD3D9Device::applyRedirectClearPending() {
   RedirectClearPending pc = m_redirectClearPending;
   if (!pc.color_valid && !pc.depth_valid && !pc.stencil_valid)
     return;
+  if (pc.source.ptr() && pc.source.ptr() != m_redirectSource.ptr())
+    return; // another face's clear; keep it for its own bind
   m_redirectClearPending = {};
   // A newer staged Clear for the current attachments wins per-field.
   if (pc.color_valid && !m_pendingClear.color_valid) {
@@ -6972,21 +6977,19 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteK
     if (isLearnedSmallRt(rt)) {
       learnSmallRt(rt, stamp, "known");
     } else {
-      MTLD3D9Surface *ds = m_depthStencilSurface.ptr();
-      const bool small_ds = ds && ds->desc().Width <= 64 && ds->desc().Height <= 64 &&
-                            !isBackBufferSizedRt0(ds);
-      // PosT notes never fast-learn on DS alone: the avatar ping-pong
-      // update is PosT quads and may bind the same small DS; a PosT
-      // scene wave is caught by the burst lane below instead.
-      const bool fast_scene = kind == LearnNoteKind::Scene ||
-                              (kind == LearnNoteKind::ClearDepth && small_ds);
-      if (fast_scene) {
-        ++m_diagLearnFastScene;
-        for (auto &candidate : m_learnCandidates)
-          if (candidate.surface.ptr() == rt)
-            candidate = LearnCandidate{};
-        learnSmallRt(rt, stamp, kind == LearnNoteKind::Scene ? "scene" : "cleardepth");
-      } else {
+      // No first-note fast lane: ClearDepth/Scene first-learn proved
+      // to learn the avatar face too (e074997: every learn was
+      // cleardepth, map good, avatar frozen), while gate8-only left
+      // the map white. The discriminating signal is note volume in
+      // one frame: the scene face takes hundreds of full-viewport
+      // notes per frame, the avatar face a clear plus a quad or
+      // two. Burst learns the scene face inside its first frame;
+      // gate8 remains the cross-frame fallback. Learn only takes
+      // effect at the next SetRenderTarget(0) bind, so there is no
+      // mid-frame physical switch.
+      {
+        if (kind == LearnNoteKind::ClearDepth)
+          ++m_diagLearnPendingClearDepth;
         // Rotating scene faces each need their own candidate slot.
         // Confirmation needs kLearnMinFullVpDraws full-viewport notes
         // across two distinct frames (see LearnCandidate): a scratch
@@ -7024,6 +7027,8 @@ MTLD3D9Device::noteFrameSurface(MTLD3D9Surface *rt, bool learn_small, LearnNoteK
             slot->burst = 0;
           }
           ++slot->burst;
+          if (slot->burst > slot->burst_peak)
+            slot->burst_peak = slot->burst;
           if (kind == LearnNoteKind::Scene)
             ++slot->scene_notes;
           else if (kind == LearnNoteKind::PosT)
@@ -7163,9 +7168,25 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     MTLD3D9Surface *rt0 = m_renderTargets[0].ptr();
     const bool rt_small_learned =
         rt0 && !isBackBufferSizedRt0(rt0) && isLearnedSmallRt(rt0);
+    // Also record for an unlearned small face: its first Clear
+    // precedes the burst learn later in the same frame, and without
+    // replay the full frame/redirect DS keep stale colour/depth.
+    // Source identity (checked on replay) keeps another face's
+    // recorded clear from landing on this face's redirect.
+    const bool rt_small_candidate =
+        rt0 && !isBackBufferSizedRt0(rt0) && rt0->desc().Width <= 64 &&
+        rt0->desc().Height <= 64;
     const bool ds_small = ds && !isBackBufferSizedRt0(ds);
-    if (rt_small_learned || (m_redirectRtActive && ds_small)) {
-      if ((Flags & D3DCLEAR_TARGET) && rt_small_learned) {
+    if (rt_small_learned || rt_small_candidate || (m_redirectRtActive && ds_small)) {
+      {
+        MTLD3D9Surface *clear_source =
+            (rt0 && !isBackBufferSizedRt0(rt0)) ? rt0 : m_redirectSource.ptr();
+        if (clear_source && m_redirectClearPending.source.ptr() != clear_source)
+          m_redirectClearPending = {}; // per-field values belong to one face
+        if (clear_source)
+          m_redirectClearPending.source = clear_source;
+      }
+      if ((Flags & D3DCLEAR_TARGET) && (rt_small_learned || rt_small_candidate)) {
         m_redirectClearPending.color_valid = true;
         m_redirectClearPending.color[0] = ((Color >> 16) & 0xFF) / 255.0;
         m_redirectClearPending.color[1] = ((Color >> 8) & 0xFF) / 255.0;
@@ -8749,7 +8770,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " learned=", m_learnedSmallRtCount, " hudPosTFull=", m_diagHudPosTFull,
       " hudDepthOn=", m_diagHudDepthOn, " hudScissorClip=", m_diagHudScissorClip,
       " learnRejectedBig=", m_diagLearnRejectedBig, " learnRejectedWeak=", m_diagLearnRejectedWeak, " redirCancels=", m_diagRedirectCancels,
-      " learnFastScene=", m_diagLearnFastScene, " learnFastBurst=", m_diagLearnFastBurst, " learnGate8=", m_diagLearnGate8,
+      " learnPendingClearDepth=", m_diagLearnPendingClearDepth, " learnFastScene=", m_diagLearnFastScene, " learnFastBurst=", m_diagLearnFastBurst, " learnGate8=", m_diagLearnGate8,
       " sampledLearned=", m_diagSampledLearned,
       " updTex=", m_diagUpdateTexture, " updSurf=", m_diagUpdateSurface,
       " colorFill=", m_diagColorFill, " lastUpdDst=", m_diagLastUpdateDst,
@@ -8758,6 +8779,18 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " setRtPendingClr=", m_diagSetRtWithPendingClear,
       " hudTexOverflow=", m_diagHudTexOverflow
   ));
+  for (uint32_t i = 0; i < m_learnedSmallRtCount; ++i)
+    Logger::warn(str::format("[diag-learned] present=", present_count, " surf=",
+        static_cast<const void *>(m_learnedSmallRts[i].surface.ptr()),
+        " stamp=", m_learnedSmallRts[i].stamp));
+  for (auto &cand : m_learnCandidates)
+    if (cand.surface.ptr())
+      Logger::warn(str::format("[diag-cand] present=", present_count, " surf=",
+          static_cast<const void *>(cand.surface.ptr()),
+          " draws=", cand.draws, " burstPeak=", cand.burst_peak,
+          " scene=", cand.scene_notes, " posT=", cand.pos_t_notes,
+          " clear=", cand.clear_notes, " first=", cand.first_stamp,
+          " last=", cand.stamp));
   for (auto &slot : m_diagHudTex)
     if (slot.count)
       Logger::warn(str::format("[diag-hudtex] present=", present_count, " tex=", slot.tex,
@@ -8767,7 +8800,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
   m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
   m_diagHudPosTFull = m_diagHudDepthOn = m_diagHudScissorClip = m_diagLearnRejectedBig = 0;
   m_diagLearnRejectedWeak = m_diagSampledLearned = 0;
-  m_diagLearnFastScene = m_diagLearnFastBurst = m_diagLearnGate8 = 0;
+  m_diagLearnFastScene = m_diagLearnFastBurst = m_diagLearnGate8 = 0; m_diagLearnPendingClearDepth = 0;
   m_diagRedirectCancels = 0;
   for (auto &slot : m_diagHudTex) slot = {}; m_diagHudTexOverflow = 0; m_diagLastUpdateDst = nullptr;
   m_diagUpdateTexture = m_diagUpdateSurface = m_diagColorFill = 0;
