@@ -951,6 +951,131 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     assert(encoder_index == encoder_count);
   }
 
+  // Madeira diagnostic (C+C text residue, 2026-12-19): the staged-Clear
+  // census came back clean (no overwrite / drain-mismatch / clip) yet
+  // the residue persists, so the fault is at or below this layer.
+  // Sample flushes and dump the encoder sequence with attachment
+  // identity (allocation slot + view key + Metal texture slot),
+  // load/store actions and sizes, once before the optimizer and once
+  // after: a clear that folds, merges or lands on a different texture
+  // than the render that samples the layer is visible by comparing
+  // the two lines, and any flush over the small-flush threshold --
+  // where the coalescer actually runs -- is always counted and
+  // sampled. Remove with the rest of the diagnostic census.
+  static std::atomic<uint64_t> diag_flush_seq{0};
+  static std::atomic<uint64_t> diag_big_flushes{0};
+  static std::atomic<unsigned> diag_max_encoders{0};
+  const uint64_t diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool diag_coalescer = encoder_count > 64;
+  uint64_t diag_big = 0;
+  if (diag_coalescer)
+    diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+  unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
+  while (encoder_count > diag_prev_max &&
+         !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
+  }
+  const bool diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
+                           (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
+  auto diag_dump = [&](const char *tag) {
+    if (!diag_sample)
+      return;
+    const void *alloc_slots[32] = {};
+    uint64_t tex_slots[32] = {};
+    auto alloc_id = [&](const void *p) {
+      for (unsigned i = 0; i < 32; i++) {
+        if (alloc_slots[i] == p)
+          return (int)i;
+        if (!alloc_slots[i]) {
+          alloc_slots[i] = p;
+          return (int)i;
+        }
+      }
+      return -1;
+    };
+    auto tex_id = [&](uint64_t h) {
+      for (unsigned i = 0; i < 32; i++) {
+        if (tex_slots[i] == h)
+          return (int)i;
+        if (!tex_slots[i]) {
+          tex_slots[i] = h;
+          return (int)i;
+        }
+      }
+      return -1;
+    };
+    unsigned n_render = 0, n_clear = 0, n_null = 0, n_other = 0;
+    for (unsigned i = 0; i < encoder_count; i++) {
+      switch (encoders[i]->type) {
+      case EncoderType::Render: ++n_render; break;
+      case EncoderType::Clear: ++n_clear; break;
+      case EncoderType::Null: ++n_null; break;
+      default: ++n_other; break;
+      }
+    }
+    std::string seq;
+    const unsigned shown = encoder_count < 96 ? encoder_count : 96;
+    for (unsigned i = 0; i < shown; i++) {
+      auto *e = encoders[i];
+      switch (e->type) {
+      case EncoderType::Render: {
+        auto *r = static_cast<RenderEncoderData *>(e);
+        seq += str::format(" R", i, ":", r->render_target_width, "x", r->render_target_height);
+        for (unsigned c = 0; c < r->render_target_count && c < 8; c++) {
+          auto &a = r->colors[c];
+          if (!a.attachment)
+            continue;
+          seq += str::format(
+              "[a", alloc_id(a.attachment->allocation), " k", a.attachment->key, " t",
+              tex_id(a.attachment.texture().handle), " L", (unsigned)a.load_action, " S",
+              (unsigned)a.store_action, " lv", a.level, " sl", a.slice, "]"
+          );
+        }
+        if (r->depth.attachment)
+          seq += str::format(
+              "[d a", alloc_id(r->depth.attachment->allocation), " k", r->depth.attachment->key, " t",
+              tex_id(r->depth.attachment.texture().handle), " L", (unsigned)r->depth.load_action, " S",
+              (unsigned)r->depth.store_action, "]"
+          );
+        break;
+      }
+      case EncoderType::Clear: {
+        auto *cl = static_cast<ClearEncoderData *>(e);
+        if (cl->attachment)
+          seq += str::format(
+              " C", i, ":", cl->width, "x", cl->height, "[a", alloc_id(cl->attachment->allocation), " k",
+              cl->attachment->key, " t", tex_id(cl->attachment.texture().handle), " dsv", cl->clear_dsv, " a=",
+              cl->clear_dsv ? 0.0 : cl->color.a, "]"
+          );
+        else
+          seq += str::format(" C", i, ":noatt");
+        break;
+      }
+      case EncoderType::Null:
+        seq += str::format(" N", i);
+        break;
+      case EncoderType::Blit:
+        seq += str::format(" B", i);
+        break;
+      case EncoderType::Present:
+        seq += str::format(" P", i);
+        break;
+      case EncoderType::Compute:
+        seq += str::format(" X", i);
+        break;
+      default:
+        seq += str::format(" O", i, ":", (unsigned)e->type);
+        break;
+      }
+    }
+    Logger::warn(str::format(
+        "[enc-probe] ", tag, " seq=", diag_seq, " encoders=", encoder_count, " coalescer=", diag_coalescer ? 1 : 0,
+        " bigFlushes=", diag_big, " maxEncoders=", diag_max_encoders.load(std::memory_order_relaxed),
+        " render=", n_render, " clear=", n_clear, " null=", n_null, " other=", n_other,
+        shown < encoder_count ? " truncated" : "", seq
+    ));
+  };
+  diag_dump("pre");
+
   // Madeira: a small flush (a 2D frame: a handful of clears and
   // layer passes, e.g. CROSS†CHANNEL's ~26 encoders) gains nothing
   // from the coalescer below -- every clear already has its own
@@ -982,6 +1107,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
     }
   }
+
+  diag_dump("post");
 
   std::unique_ptr<VisibilityResultReadback> visibility_readback {};
 
