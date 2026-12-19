@@ -1856,6 +1856,7 @@ private:
     uint32_t draws = 0;       // full-viewport notes so far
     uint32_t burst_stamp = 0; // frame of the current note burst
     uint32_t burst = 0;       // notes within burst_stamp
+    uint32_t burst_peak = 0;  // diagnostic: max same-frame notes
     uint32_t scene_notes = 0, pos_t_notes = 0, clear_notes = 0;
   };
   LearnCandidate m_learnCandidates[8];
@@ -1885,6 +1886,9 @@ private:
   // stale depth/colour survives. Record it and replay it onto the
   // full attachments when the redirect next binds.
   struct RedirectClearPending {
+    // Identity of the small face whose Clear was recorded; replay
+    // only onto that face's redirect, never another face's.
+    Com<class MTLD3D9Surface, false> source;
     bool color_valid = false;
     double color[4] = {};
     bool depth_valid = false;
@@ -1922,6 +1926,7 @@ private:
   uint32_t m_diagLearnRejectedBig = 0;
   uint32_t m_diagLearnRejectedWeak = 0, m_diagSampledLearned = 0;
   uint32_t m_diagLearnFastScene = 0, m_diagLearnFastBurst = 0, m_diagLearnGate8 = 0;
+  uint32_t m_diagLearnPendingClearDepth = 0;
   uint32_t m_diagRedirectCancels = 0;
   // One-shot diagnostic census (avatar freeze + C+C residue): HUD
   // POSITIONT tex0 identity slots, texture-update calls, and staged
