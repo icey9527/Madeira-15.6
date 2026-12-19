@@ -976,13 +976,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   }
   const bool diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
                            (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
+  // Slot tables live outside the lambda so the pre and post dumps of
+  // one flush share one identity mapping (a-slot/t-slot numbers are
+  // comparable across the two lines).
+  const void *diag_alloc_slots[64] = {};
+  uint64_t diag_tex_slots[64] = {};
   auto diag_dump = [&](const char *tag) {
     if (!diag_sample)
       return;
-    const void *alloc_slots[32] = {};
-    uint64_t tex_slots[32] = {};
+    auto &alloc_slots = diag_alloc_slots;
+    auto &tex_slots = diag_tex_slots;
     auto alloc_id = [&](const void *p) {
-      for (unsigned i = 0; i < 32; i++) {
+      for (unsigned i = 0; i < 64; i++) {
         if (alloc_slots[i] == p)
           return (int)i;
         if (!alloc_slots[i]) {
@@ -993,7 +998,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       return -1;
     };
     auto tex_id = [&](uint64_t h) {
-      for (unsigned i = 0; i < 32; i++) {
+      for (unsigned i = 0; i < 64; i++) {
         if (tex_slots[i] == h)
           return (int)i;
         if (!tex_slots[i]) {
@@ -1053,9 +1058,51 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       case EncoderType::Null:
         seq += str::format(" N", i);
         break;
-      case EncoderType::Blit:
+      case EncoderType::Blit: {
+        // Print each blit command's kind and src/dst texture identity
+        // in the same t-slot space as the render/clear attachments:
+        // whether a blit between two same-RT renders touches the RT,
+        // the texture those renders sample, or neither is exactly
+        // what decides if merging across it was ever safe.
+        auto *b = static_cast<BlitEncoderData *>(e);
         seq += str::format(" B", i);
+        unsigned n_cmd = 0;
+        for (auto *cmd = static_cast<wmtcmd_base *>(b->cmd_head.next.get()); cmd && n_cmd < 4;
+             cmd = static_cast<wmtcmd_base *>(cmd->next.get()), ++n_cmd) {
+          switch (cmd->type) {
+          case WMTBlitCommandCopyFromTextureToTexture: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_texture_to_texture *>(cmd);
+            seq += str::format("(tt t", tex_id(c->src), ">t", tex_id(c->dst), " ", c->src_size.width, "x",
+                               c->src_size.height, ")");
+            break;
+          }
+          case WMTBlitCommandCopyFromBufferToTexture: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_texture *>(cmd);
+            seq += str::format("(bt >t", tex_id(c->dst), " ", c->size.width, "x", c->size.height, ")");
+            break;
+          }
+          case WMTBlitCommandCopyFromTextureToBuffer: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_texture_to_buffer *>(cmd);
+            seq += str::format("(tb t", tex_id(c->src), "> ", c->size.width, "x", c->size.height, ")");
+            break;
+          }
+          case WMTBlitCommandGenerateMipmaps: {
+            auto *c = reinterpret_cast<wmtcmd_blit_generate_mipmaps *>(cmd);
+            seq += str::format("(mip t", tex_id(c->texture), ")");
+            break;
+          }
+          case WMTBlitCommandOptimizeContentsForGPUAccess: {
+            auto *c = reinterpret_cast<wmtcmd_blit_optimize_contents *>(cmd);
+            seq += str::format("(opt t", tex_id(c->texture), ")");
+            break;
+          }
+          default:
+            seq += str::format("(k", cmd->type, ")");
+            break;
+          }
+        }
         break;
+      }
       case EncoderType::Present:
         seq += str::format(" P", i);
         break;
@@ -1078,15 +1125,39 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   // Madeira: a small flush (a 2D frame: a handful of clears and
   // layer passes, e.g. CROSS†CHANNEL's ~26 encoders) gains nothing
-  // from the coalescer below -- every clear already has its own
-  // pass and every layer switch already splits the encoder -- but
-  // it is exactly the shape where a fold/merge mistake leaves the
-  // previous frame's text under the new one (residue overlap that
-  // survived the clear-store exclusion). Skip the optimizer whole
-  // for small flushes: clears stay standalone loadAction=Clear
-  // passes, renders stay in arrival order, nothing is folded,
-  // merged or store-discarded. Large flushes (3D scenes) keep the
-  // coalescer and its savings.
+  // from render merging or store-discard -- every layer switch
+  // already splits the encoder -- but it is exactly the shape
+  // where a merge mistake leaves the previous frame's text under
+  // the new one (residue overlap that survived the clear-store
+  // exclusion). So small flushes run no merge and no store-drop;
+  // the only optimizer step they keep is Clear->Render folding
+  // (below), and even that stops at the same barriers as the full
+  // optimizer. Large flushes (3D scenes) keep the full coalescer.
+  //
+  // Barrier test shared by both scans: never merge, fold or
+  // store-drop across a Blit / StretchBlit / Resolve / Compute /
+  // Present encoder (see the large-flush scan for why the
+  // dependency sets cannot be trusted across one).
+  auto optimizer_barrier = [](EncoderType type) {
+    switch (type) {
+    case EncoderType::Blit:
+    case EncoderType::StretchBlit:
+    case EncoderType::Resolve:
+    case EncoderType::Compute:
+    case EncoderType::Present:
+      return true;
+    default:
+      return false;
+    }
+  };
+  auto note_barrier_stop = [&]() {
+    static std::atomic<uint64_t> barrier_stops{0};
+    const auto total = barrier_stops.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (total <= 4 || !(total % 4096))
+      Logger::warn(str::format(
+          "[clr-opt] optimizer barrier stops=", total, " encoders=", encoder_count
+      ));
+  };
   if (encoder_count > 1 && encoder_count <= 64) {
     static std::atomic<uint64_t> small_flushes{0};
     const auto total = small_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1094,6 +1165,43 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       Logger::warn(str::format(
           "[clr-opt] small-flush optimizer bypass flushes=", total, " encoders=", encoder_count
       ));
+    // PAL4 map-background regression (2026-12-19): the bypass also
+    // stopped Clear->Render folding, so every staged clear became a
+    // standalone ClearPass. PAL4's flushes are 3-13 encoders, so its
+    // scene clear (flags=7, colour 0) stopped folding into the scene
+    // pass the same package the background went white/transparent
+    // while every redirect counter stayed identical; the bypass did
+    // not cure the C+C residue it was added for (a121386 probe), and
+    // the eaten-clear guard in checkEncoderRelation already keeps a
+    // non-Load clear standalone. Restore only the fold for small
+    // flushes -- render merging and store-discard stay off, which is
+    // the part that can reorder or drop layer passes.
+    // DXMT_SMALL_FLUSH_CLEAR_FOLD=0 restores the full bypass.
+    static const bool fold_clears = madeiraSwitch("DXMT_SMALL_FLUSH_CLEAR_FOLD");
+    if (fold_clears) {
+      unsigned j, i;
+      for (j = encoder_count - 2; j != ~0u; j--) {
+        if (encoders[j]->type != EncoderType::Clear)
+          continue;
+        // Same scan as the full optimizer, restricted to Clear
+        // formers: a colour clear must be able to fold past the
+        // depth clear drainPendingClear emits right after it.
+        // The barrier rule applies here too: a clear must not
+        // fold into a render on the far side of an upload blit,
+        // or the clear would land after the upload it preceded.
+        for (i = j + 1; i < encoder_count; i++) {
+          if (encoders[i]->type == EncoderType::Null)
+            continue;
+          if (optimizer_barrier(encoders[i]->type)) {
+            note_barrier_stop();
+            break;
+          }
+          if (checkEncoderRelation(encoders[j], encoders[i]) ==
+              DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
+            break;
+        }
+      }
+    }
   } else if (encoder_count > 1) {
     unsigned j, i;
     for (j = encoder_count - 2; j != ~0u; j--) {
@@ -1102,6 +1210,36 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       for (i = j + 1; i < std::min(encoder_count, j + kEncoderOptimizerThreshold); i++) {
         if (encoders[i]->type == EncoderType::Null)
           continue;
+        // Madeira (C+C text residue): never merge, fold or store-drop
+        // across a Blit / StretchBlit / Resolve / Compute / Present
+        // encoder. The dependency sets are the only thing that made
+        // crossing one look safe, and they are incomplete exactly
+        // there: a buffer-to-texture upload registers no read on its
+        // ring-buffer source, readback blits register nothing at all,
+        // and const/upload ring buffers bound by raw handle are in no
+        // set. The measured harmful shape is a glyph layer drawn as
+        // Blit,Render,Blit,Render,... into one RT: every render
+        // merged into the last one, so all uploads ran before all
+        // glyph draws under one loadAction=Clear pass and the old
+        // text stayed under the new. Render/Clear/Null crossings keep
+        // the dep-checked coalescing (adjacent clear fold, A-B-A
+        // render merge, clear store-drop), which is where a 3D
+        // flush's savings are; an upload interleaved between draws
+        // now simply keeps its arrival position.
+        if (optimizer_barrier(encoders[i]->type)) {
+          // One exception: a Resolve directly after its Render is
+          // the resolve fold itself (storeAction=...AndResolve),
+          // not a crossing -- allow that single relation check,
+          // then stop; nothing beyond the Resolve is scanned.
+          if (encoders[i]->type == EncoderType::Resolve &&
+              encoders[j]->type == EncoderType::Render) {
+            checkEncoderRelation(encoders[j], encoders[i]);
+          } else if (encoders[j]->type == EncoderType::Render ||
+                     encoders[j]->type == EncoderType::Clear) {
+            note_barrier_stop();
+          }
+          break; // stop scanning past the barrier
+        }
         if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
           break;
       }
@@ -1390,6 +1528,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           info.render_target_height = data->height;
         }
         info.render_target_array_length = data->array_length;
+        // InitializeRenderPassInfo memsets this to 0 and Metal's
+        // defaultRasterSampleCount must be a valid sample count;
+        // a standalone clear pass (no fold) otherwise encodes with
+        // an invalid raster sample count.
+        info.default_raster_sample_count = 1;
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         encoder.endEncoding();
@@ -1858,6 +2001,14 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
+  // The surviving pass keeps r1's extent and raster sample count;
+  // merging a differently-sized or differently-sampled r0 into it
+  // would draw r0's commands at r1's pass geometry.
+  if (r0->render_target_width != r1->render_target_width ||
+      r0->render_target_height != r1->render_target_height)
+    return false;
+  if (r0->default_raster_sample_count != r1->default_raster_sample_count)
+    return false;
   /**
   In case two encoder has different argument buffer
   It can be further optimized by inserting extra setBuffer() calls
@@ -1911,6 +2062,18 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     if (a0.store_action != WMTStoreActionStore)
       return false;
     if (a1.load_action != WMTLoadActionLoad)
+      return false;
+    // The merge copies only load_action/clear_color into a1, so a1's
+    // store and resolve target are what the merged pass actually
+    // does: a DontCare store would discard both renders, and a
+    // resolve attachment present on only one side would resolve
+    // (or fail to resolve) the wrong contents.
+    if (a1.store_action != WMTStoreActionStore)
+      return false;
+    if (a0.resolve_attachment != a1.resolve_attachment)
+      return false;
+    if (a0.resolve_level != a1.resolve_level || a0.resolve_slice != a1.resolve_slice ||
+        a0.resolve_depth_plane != a1.resolve_depth_plane)
       return false;
   }
   return true;

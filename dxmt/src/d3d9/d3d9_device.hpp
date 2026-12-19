@@ -1813,7 +1813,7 @@ private:
   Com<class MTLD3D9Surface, false> m_redirectDs;
   bool m_redirectRtActive = false;
   class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format, const D3DSURFACE_DESC &full_rt_desc);
-  void cancelRedirect();
+  void cancelRedirect(const char *reason);
   // PAL4 texture rotation: several distinct small scene surfaces
   // rotate through the frame (log: 4 scene faces + legit small
   // faces), so a single learned pointer is overwritten by the next
@@ -1916,6 +1916,7 @@ private:
   uint32_t m_diagHudPosTFull = 0, m_diagHudDepthOn = 0, m_diagHudScissorClip = 0;
   uint32_t m_diagLearnRejectedBig = 0;
   uint32_t m_diagLearnRejectedWeak = 0, m_diagSampledLearned = 0;
+  uint32_t m_diagRedirectCancels = 0;
   // One-shot diagnostic census (avatar freeze + C+C residue): HUD
   // POSITIONT tex0 identity slots, texture-update calls, and staged
   // Clear target identity. Windowed with pal4-diag; remove after use.

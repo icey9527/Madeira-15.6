@@ -6435,7 +6435,7 @@ MTLD3D9Device::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRend
   // physical RT is already small, so keep the suspension; the resume
   // guard re-checks MRT and unbinding retries it below.
   if (RenderTargetIndex != 0 && surface && m_redirectRtActive)
-    cancelRedirect();
+    cancelRedirect("mrt");
   if (RenderTargetIndex != 0 && m_renderTargets[RenderTargetIndex].ptr() == surface)
     return D3D_OK;
 
@@ -6604,7 +6604,7 @@ MTLD3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *pNewZStencil) {
       } else {
         // No full-size DS substitute: fall back to the logical
         // small RT/DS pair instead of depthless full-frame draws.
-        cancelRedirect();
+        cancelRedirect("ds");
       }
     }
   } else if (m_redirectRtActive || m_redirectSuspended) {
@@ -6713,8 +6713,25 @@ MTLD3D9Device::restoreLastDrawnRt0(
 }
 
 void
-MTLD3D9Device::cancelRedirect() {
+MTLD3D9Device::cancelRedirect(const char *reason) {
   if (!m_redirectRtActive && !m_redirectSuspended)
+    return;
+  // PAL4 map-background regression (2026-12-19): these cancel paths
+  // landed in e9c5d76 with no counter or log, so a per-frame cancel
+  // was invisible in every census. Count and log them; a cancel
+  // mid-scene sends the rest of the scene into the small RT.
+  // DXMT_D9_REDIRECT_CANCEL=0 restores the pre-e9c5d76 behaviour
+  // (no cancel) as a same-package A/B.
+  static const bool cancel_enabled =
+      env::getEnvVar("DXMT_D9_REDIRECT_CANCEL") != "0";
+  ++m_diagRedirectCancels;
+  static unsigned cancel_logs;
+  if (cancel_logs++ < 16)
+    Logger::warn(str::format(
+        "[rt-redirect] cancel reason=", reason, " enabled=", cancel_enabled ? 1 : 0,
+        " active=", m_redirectRtActive ? 1 : 0, " suspended=", m_redirectSuspended ? 1 : 0
+    ));
+  if (!cancel_enabled)
     return;
   if (m_redirectRtActive && m_redirectSource.ptr()) {
     MTLD3D9Surface *ds = m_redirectLogicalDs.ptr() ? m_redirectLogicalDs.ptr()
@@ -6735,7 +6752,7 @@ MTLD3D9Device::revalidateRedirect() {
       if (tex.ptr() && full_tex.ptr() && tex.ptr()->dxmtTexture() == full_tex) {
         // Sampler feedback against the substituted frame RT bound
         // after the redirect: drop back to the logical small RT.
-        cancelRedirect();
+        cancelRedirect("feedback");
         return;
       }
   }
@@ -7092,13 +7109,14 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
   // the redirect next binds. Partial-rect clears are not migrated
   // (no coordinate mapping); a Clear already on the full
   // attachments supersedes any recorded one.
+  // No scissor-full-cover condition here: the suspend scissor sync
+  // shrinks m_scissorRect to the small face, so a full clear issued
+  // while suspended would fail the gate and its depth aspect would
+  // never migrate to the redirect DS (stale depth kills the far
+  // background first). The app's viewport is the intent signal.
   if (Count == 0 && m_implicitSwapChain && m_implicitSwapChain->backBuffer() && m_viewport.X == 0 &&
       m_viewport.Y == 0 && m_viewport.Width == m_implicitSwapChain->backBuffer()->desc().Width &&
-      m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height &&
-      (!m_renderStates[D3DRS_SCISSORTESTENABLE] ||
-       (m_scissorRect.left <= 0 && m_scissorRect.top <= 0 &&
-        m_scissorRect.right >= static_cast<LONG>(m_viewport.Width) &&
-        m_scissorRect.bottom >= static_cast<LONG>(m_viewport.Height)))) {
+      m_viewport.Height == m_implicitSwapChain->backBuffer()->desc().Height) {
     MTLD3D9Surface *rt0 = m_renderTargets[0].ptr();
     const bool rt_small_learned =
         rt0 && !isBackBufferSizedRt0(rt0) && isLearnedSmallRt(rt0);
@@ -8685,7 +8703,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
       " redirDraws=", m_diagRedirectDraws, " dsMismatchDraws=", m_diagDsMismatchDraws,
       " learned=", m_learnedSmallRtCount, " hudPosTFull=", m_diagHudPosTFull,
       " hudDepthOn=", m_diagHudDepthOn, " hudScissorClip=", m_diagHudScissorClip,
-      " learnRejectedBig=", m_diagLearnRejectedBig, " learnRejectedWeak=", m_diagLearnRejectedWeak,
+      " learnRejectedBig=", m_diagLearnRejectedBig, " learnRejectedWeak=", m_diagLearnRejectedWeak, " redirCancels=", m_diagRedirectCancels,
       " sampledLearned=", m_diagSampledLearned,
       " updTex=", m_diagUpdateTexture, " updSurf=", m_diagUpdateSurface,
       " colorFill=", m_diagColorFill, " lastUpdDst=", m_diagLastUpdateDst,
@@ -8703,6 +8721,7 @@ MTLD3D9Device::pal4DiagFrameSummary(uint32_t present_count, uint32_t mode) {
   m_diagSuspendedFullVpDraws = m_diagRedirectDraws = m_diagDsMismatchDraws = 0;
   m_diagHudPosTFull = m_diagHudDepthOn = m_diagHudScissorClip = m_diagLearnRejectedBig = 0;
   m_diagLearnRejectedWeak = m_diagSampledLearned = 0;
+  m_diagRedirectCancels = 0;
   for (auto &slot : m_diagHudTex) slot = {}; m_diagHudTexOverflow = 0; m_diagLastUpdateDst = nullptr;
   m_diagUpdateTexture = m_diagUpdateSurface = m_diagColorFill = 0;
   m_diagClearStaged = m_diagClearOverwrite = m_diagClearDrainMismatch = 0;
