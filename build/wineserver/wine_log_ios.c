@@ -24,6 +24,8 @@ void wineserver_log_set_file(const char *path)
     pthread_mutex_lock(&g_wineserver_log_mutex);
     if (g_wineserver_log_file) fclose(g_wineserver_log_file);
     g_wineserver_log_file = fopen(path, "a");
+    /* Buffered; ws_log flushes on a 250 ms bound instead of per line. */
+    if (g_wineserver_log_file) setvbuf(g_wineserver_log_file, NULL, _IOFBF, 65536);
     pthread_mutex_unlock(&g_wineserver_log_mutex);
 }
 
@@ -52,7 +54,12 @@ void ws_log(const char *fmt, ...)
         localtime_r(&tv.tv_sec, &tm);
         fprintf(g_wineserver_log_file, "[%02d:%02d:%02d.%03d] %s\n",
                 tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec/1000), buf);
-        fflush(g_wineserver_log_file);
+        static struct timeval last_flush;
+        if (tv.tv_sec != last_flush.tv_sec ||
+            tv.tv_usec - last_flush.tv_usec >= 250000) {
+            fflush(g_wineserver_log_file);
+            last_flush = tv;
+        }
     }
     pthread_mutex_unlock(&g_wineserver_log_mutex);
 }

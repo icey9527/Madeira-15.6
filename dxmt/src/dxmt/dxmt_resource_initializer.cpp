@@ -1,4 +1,5 @@
 #include <memory>
+#include <atomic>
 #include "Metal.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_format.hpp"
@@ -606,6 +607,40 @@ ResourceInitializer::initWithData(
             height_sub, " level=", level, " slice=", slice, " -> ", out_texel, "B/texel ",
             out_bytes, "B");
       n++;
+      /* #77 stage 1 (statistics only, no behaviour change): aggregate what
+       * the CPU BC decode actually costs on the initializer (immutable /
+       * first-upload) path, so the ASTC decision rests on bytes, not counts.
+       * Off unless MADEIRA_BC_STATS=1; when off this is one cached bool test
+       * per decoded subresource. Dynamic UpdateSubresource traffic is NOT
+       * counted here -- d3d11_context_impl's [bc-stream] tally covers the
+       * streamed path; read the two together. */
+      static const bool bc_stats = env::getEnvVar("MADEIRA_BC_STATS") == "1";
+      if (bc_stats) {
+        static std::atomic<uint64_t> cnt[16], dec_bytes[16], bc_bytes[16];
+        static std::atomic<uint64_t> mip_subs{0}, array_subs{0}, total{0};
+        const uint64_t blocks = (uint64_t)((width_sub + 3) / 4) * ((height_sub + 3) / 4) * depth_sub;
+        const uint64_t blk = (bc_kind == 1 || bc_kind == 4 || bc_kind == 14) ? 8 : 16;
+        cnt[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
+        dec_bytes[bc_kind & 15].fetch_add(out_bytes, std::memory_order_relaxed);
+        bc_bytes[bc_kind & 15].fetch_add(blocks * blk, std::memory_order_relaxed);
+        if (level) mip_subs.fetch_add(1, std::memory_order_relaxed);
+        if (slice || texture->arrayLength() > 1)
+          array_subs.fetch_add(1, std::memory_order_relaxed);
+        if ((total.fetch_add(1, std::memory_order_relaxed) & 0xff) == 0xff) {
+          uint64_t c = 0, d = 0, b = 0;
+          for (int i = 0; i < 16; i++) {
+            c += cnt[i].load(std::memory_order_relaxed);
+            d += dec_bytes[i].load(std::memory_order_relaxed);
+            b += bc_bytes[i].load(std::memory_order_relaxed);
+          }
+          ERR("[bc-stats] #77 init-path subs=", c, " mip>0=", mip_subs.load(),
+              " array/cube=", array_subs.load(), " decoded=", d, "B bc=", b,
+              "B ratio_x100=", b ? (d * 100 / b) : (uint64_t)0,
+              " BC1=", cnt[1].load(), " BC2=", cnt[2].load(), " BC3=", cnt[3].load(),
+              " BC4u=", cnt[4].load(), " BC5u=", cnt[5].load(), " BC7=", cnt[7].load(),
+              " BC4s=", cnt[14].load(), " BC5s=", cnt[15].load());
+        }
+      }
     } else {
       ERR("[bc-decode] ml654 OOM decoding ", width_sub, "x", height_sub, " — upload skipped");
     }
