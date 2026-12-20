@@ -26103,7 +26103,7 @@ static BOOL ios_subfloor_window_held( ULONG_PTR low, ULONG_PTR real )
  * oversize-reserve = 1 (Game details > Large memory reservations). Off, such a
  * reserve fails as before: a program that falls back to a smaller one when it
  * fails would otherwise get a "successful" reserve whose top cannot be committed. */
-#define IOS_OVERSIZE_MIN   0x1000000000ULL   /* 64 GB */
+#define IOS_OVERSIZE_MIN   0xc00000000ULL    /* 48 GB (UE5 unhinted reserve on 63 GB iPadOS 15.6 map; still above 16/32 GB PartitionAlloc pools) */
 #define IOS_OVERSIZE_ALIGN 0x4000000UL       /* 64 MB */
 
 static long long ios_oversize_real_mb( void )
