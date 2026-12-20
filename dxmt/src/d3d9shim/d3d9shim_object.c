@@ -533,6 +533,8 @@ obj_destroy(struct d3d9shim_impl *impl)
         for (i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; i++)
             drop_child(&impl->o.device.render_targets[i]);
         drop_child(&impl->o.device.depth_stencil);
+        if (impl->extra)
+            drop_child(&impl->extra->implicit_ds);
         for (i = 0; i < D3D9SHIM_MAX_TEXTURE_SLOTS; i++)
             drop_child(&impl->o.device.textures[i]);
         for (i = 0; i < D3D9_MAX_VERTEX_STREAMS; i++)
@@ -1111,6 +1113,22 @@ d3d9shim_device_render_target(struct d3d9shim_device *dev, DWORD idx)
     p.self = dev->hdr.native;
     p.idx = idx;
     handle = resolve_child(D3D9OP_Device9Ex_GetRenderTarget, &p, sizeof(p));
+    if (idx == 0 && handle) {
+        /* Keep the implicit swapchain back buffer pinned in back_buffers[0]:
+         * D3D9 guarantees it outlives GetRenderTarget(0) / Release() /
+         * SetRenderTarget(0, rt). Without this, RenderWare's cached back-buffer
+         * pointer (PAL4 0x94c930) is freed and reused on the next HeapAlloc,
+         * crashing rxD3D9RasterLock at 0x0076b229. */
+        struct d3d9shim_object *bb =
+            d3d9shim_device_back_buffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO);
+
+        if (bb && bb->native == handle) {
+            d3d9shim_obj_addref_private(bb);
+            dev->render_targets[idx] = bb;
+            table_unlock();
+            return bb;
+        }
+    }
     dev->render_targets[idx] = adopt_child(&dev->hdr, D3D9SHIM_KIND_SURFACE,
                                            handle, D3D9SHIM_F_IMPLICIT);
     if (dev->render_targets[idx])
@@ -1140,8 +1158,18 @@ d3d9shim_device_depth_stencil(struct d3d9shim_device *dev)
     handle = resolve_child(D3D9OP_Device9Ex_GetDepthStencilSurface, &p, sizeof(p));
     dev->depth_stencil = adopt_child(&dev->hdr, D3D9SHIM_KIND_SURFACE, handle,
                                      D3D9SHIM_F_IMPLICIT);
-    if (dev->depth_stencil)
+    if (dev->depth_stencil) {
+        struct d3d9shim_device_extra *extra = D3D9SHIM_IMPL(&dev->hdr)->extra;
+
         set_usage(dev->depth_stencil, D3DUSAGE_DEPTHSTENCIL);
+        /* Pin the initial auto depth-stencil surface until Reset/destroy so
+         * GetDepthStencilSurface() / Release() / SetDepthStencilSurface()
+         * cannot free it while the app keeps the implicit pointer. */
+        if (extra && !extra->implicit_ds) {
+            extra->implicit_ds = dev->depth_stencil;
+            d3d9shim_obj_addref_private(extra->implicit_ds);
+        }
+    }
     table_unlock();
     return dev->depth_stencil;
 }
@@ -1397,6 +1425,11 @@ d3d9shim_device_invalidate_children(struct d3d9shim_device *dev)
     if (!dev)
         return;
     table_lock();
+    for (i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; i++)
+        drop_child(&dev->render_targets[i]);
+    drop_child(&dev->depth_stencil);
+    if (D3D9SHIM_IMPL(&dev->hdr)->extra)
+        drop_child(&D3D9SHIM_IMPL(&dev->hdr)->extra->implicit_ds);
     for (i = 0; i < D3D9SHIM_MAX_SWAPCHAINS; i++) {
         struct d3d9shim_object *sc = dev->swapchains[i];
 
@@ -1408,9 +1441,6 @@ d3d9shim_device_invalidate_children(struct d3d9shim_device *dev)
         drop_child(&dev->swapchains[i]);
     }
     dev->swapchain_count = 0;
-    for (i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; i++)
-        drop_child(&dev->render_targets[i]);
-    drop_child(&dev->depth_stencil);
     table_unlock();
 }
 

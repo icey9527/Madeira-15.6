@@ -151,6 +151,9 @@ struct d3d9shim_device_extra {
     UINT           backbuffer_height;
     int            windowed;
     int            is_ex;
+
+    /* implicit auto depth-stencil pinned on the device until Reset/destroy */
+    struct d3d9shim_object *implicit_ds;
 };
 
 /* ---- d3d9shim_object.c ------------------------------------------------- */
