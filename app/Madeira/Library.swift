@@ -546,28 +546,6 @@ struct LibraryEntry: Codable, Identifiable {
               let pe = try? h.read(upToCount: 6), pe.count == 6, Array(pe.prefix(4)) == [0x50, 0x45, 0, 0] else { return nil }
         return Int(pe[4]) | Int(pe[5]) << 8
     }
-    /// ml2320: an Epic game's x64 program starts as the child of a process with the Epic client's
-    /// name (build/epic-parent), as it does under the Epic client on Windows. A publisher's launcher
-    /// that did not find that process treated the Epic copy as not owned and offered it for sale.
-    /// nil for any other entry, a batch, a 32-bit program, a build without the program, or with
-    /// env.MADEIRA_EPIC_LAUNCHER_PARENT=0.
-    var epicParent: String? {
-        guard epicAppName != nil, !isBatch, servicesScript == nil,
-              MadeiraConfig.get("env.MADEIRA_EPIC_LAUNCHER_PARENT") != "0",
-              Bundle.main.url(forResource: "EpicGamesLauncher", withExtension: "exe", subdirectory: "arm64ec-windows") != nil,
-              let url = Self.hostURL(ofWindowsPath: launchWindowsPath), Self.peMachine(url) == 0x8664 else { return nil }
-        return "C:\\windows\\system32\\EpicGamesLauncher.exe"
-    }
-    /// The PE machine of an executable (0x14c: 32-bit x86, 0x8664: x64), nil when unreadable.
-    static func peMachine(_ url: URL) -> Int? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? h.close() }
-        guard let dos = try? h.read(upToCount: 64), dos.count == 64, dos[0] == 0x4d, dos[1] == 0x5a else { return nil }
-        let offset = (0..<4).reduce(UInt64(0)) { $0 | (UInt64(dos[60 + $1]) << ($1 * 8)) }
-        guard offset >= 64, offset < 16 * 1024 * 1024, (try? h.seek(toOffset: offset)) != nil,
-              let pe = try? h.read(upToCount: 6), pe.count == 6, Array(pe.prefix(4)) == [0x50, 0x45, 0, 0] else { return nil }
-        return Int(pe[4]) | Int(pe[5]) << 8
-    }
     /// The details page's "command that runs" line: the program's file name and
     /// its arguments, as upstream shows a direct start; ml1163: what starts it
     /// otherwise (explorer.exe or cmd.exe with its whole command), and with the
@@ -2554,33 +2532,6 @@ struct LibraryArtwork: View {
             } else {
                 loadedCover = nil
             }
-        }
-    }
-}
-
-/// Which glow is drawn. `original` is the original grid's gradient glow; `new` is the zoomable grid's Metal glow (LibraryGlowView);
-/// `off` is MADEIRA_LIBRARY_AMBIENT=0.
-enum AmbientGlowMode: String, CaseIterable { case original, new, off }
-
-/// The glow follows the "New library grid" setting: on, the Metal glow; off, the original one. MADEIRA_LIBRARY_AMBIENT=0
-/// turns the light off in either case.
-final class AmbientGlowSettings: ObservableObject {
-    static let shared = AmbientGlowSettings()
-    static let changed = Notification.Name("AmbientGlowSettings.changed")
-    /// The library's ambient light: a glow behind every grid card that has reported its frame (only the cards the lazy grids have built). MADEIRA_LIBRARY_AMBIENT=0 turns it off.
-    private static let ambient = MadeiraConfig.flag("MADEIRA_LIBRARY_AMBIENT")
-    var mode: AmbientGlowMode {
-        return !Self.ambient ? .off : LibraryGridArm.enabled ? .new : .original
-    }
-    private var observer: NSObjectProtocol?
-    private init() {
-        var last = LibraryGridArm.enabled
-        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            let now = LibraryGridArm.enabled
-            guard now != last else { return }
-            last = now
-            self?.objectWillChange.send()
-            NotificationCenter.default.post(name: Self.changed, object: nil)
         }
     }
 }
@@ -4891,69 +4842,6 @@ struct LibraryDetail: View {
             }
             if command == "accept", path.isEmpty { start() }
         }
-        .sheet(isPresented: $shareSetup) { GameSetupShareSheet(entry: entry) }
-        .sheet(item: $setupToApply) { pending in
-            GameSetupApplySheet(setup: pending.setup, gameTitle: entry.title,
-                                otherGame: pending.setup.match(steamAppID: entry.steamAppID, program: GameSetup.programName(entry)) == 0) { controls, ini in
-                do {
-                    try pending.setup.apply(to: &entry, controls: controls, iniFiles: ini)
-                    model.save(entry)
-                    reloadBCD()
-                } catch {
-                    setupError = "This setup could not be applied: \(error.localizedDescription)"
-                }
-            }
-        }
-        .alert("Shared setup", isPresented: Binding(get: { setupError != nil }, set: { if !$0 { setupError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(setupError ?? "") }
-        .sheet(isPresented: $findCover) { SteamSearchView(query: entry.title) { match in entry.steamID = match.id; entry.title = match.name; entry.coverFile = nil } }
-        .fileImporter(isPresented: $importCover, allowedContentTypes: [.image]) { result in
-            do {
-                let url = try result.get(); let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-                let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
-                guard (attrs.fileSize ?? Int.max) <= 20_000_000 else { throw LibraryError.message(L("Choose an image smaller than 20 MB.")) }
-                let data = try Data(contentsOf: url)
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1200, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary),
-                      let jpeg = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.85) else { throw LibraryError.message(L("This image could not be opened.")) }
-                let dir = LibraryModel.documents.appendingPathComponent("madeira-art", isDirectory: true)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let name = entry.id.uuidString + ".jpg"; try jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)
-                LibraryCoverCache.Source.coverFileChanged(named: name); entry.coverFile = name
-            } catch { self.error = error.localizedDescription }
-        }
-        .confirmationDialog("Remove this library entry? Your executable and saves stay in drive_c.", isPresented: $remove, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { leaving = true; model.remove(entry.id); dismiss() }
-        }
-        .onDisappear { if !leaving { model.save(entry) } }
-        .onReceive(LibraryController.shared.commands) { command in
-            guard !leaving, !findCover, !importCover, !remove, !confirmReset else { return }
-            if command == "back" {
-                if path.isEmpty { model.save(entry); dismiss() } else { path.removeLast() }
-            }
-            if command == "accept", path.isEmpty { start() }
-        }
-    }
-}
-
-/// madeira-bcd: a game's own options as the fork stores them (LibraryDetail):
-/// LibraryPrefs' switches and the GameProfiles.swift file's lines.
-struct BCDGameValues {
-    var avx = false, nvidia = false, olderNvidia = false, wineVCRT = false, japanese = false
-    var gpuCard = ""
-    var realSuspend: Bool? = nil, unityIL2CPP = false
-    var configText = ""
-    init() {}
-    init(windowsPath: String) {
-        avx = LibraryPrefs.avx(windowsPath)
-        nvidia = LibraryPrefs.nvidia(windowsPath)
-        olderNvidia = LibraryPrefs.olderNvidia(windowsPath)
-        gpuCard = LibraryPrefs.gpuCard(windowsPath) ?? ""
-        wineVCRT = LibraryPrefs.wineVCRT(windowsPath)
-        japanese = LibraryPrefs.japanese(windowsPath)
-        realSuspend = LibraryPrefs.realSuspend(windowsPath)
-        configText = GameProfile(windowsPath: windowsPath).text
     }
 }
 
