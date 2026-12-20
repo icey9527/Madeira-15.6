@@ -50,9 +50,19 @@ Presenter::changeLayerProperties(
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
   if (should_invalidated)
-    pso_valid.clear(); // defer changes
-  else
-    layer_.setProps(layer_props_);
+    pso_valid.clear(); // PSO rebuild stays deferred to synchronizeLayerProperties
+  // Apply the layer props NOW, even when the PSO rebuild is deferred.
+  // Callers (d3d9 applyLayerExtent) read the layer back right after this
+  // to learn the drawable extent they are really presenting into; when
+  // setProps was deferred with the PSO, that readback returned the stale
+  // seed extent (800x600), the caller adopted it as a host pin and wrote
+  // it back over the requested 1024x768 -- pinning the drawable at the
+  // seed size for the whole session (PAL4). setProps is synchronous
+  // (dispatch_sync to main in winemetal), so a readback after this line
+  // is the layer's real extent. synchronizeLayerProperties re-applies
+  // the same props when it rebuilds the PSO, before any present encodes
+  // with the new format, so applying early cannot race a present.
+  layer_.setProps(layer_props_);
   return should_invalidated;
 }
 

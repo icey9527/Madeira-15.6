@@ -12,6 +12,7 @@
 #include "d3d9_enc_state.hpp"
 #include "d3d9_mem.hpp"
 #include "d3d9_multithread.hpp"
+#include "d3d9_pal4_diag.hpp"
 #include "d3d9_state_block_changes.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_command.hpp"
@@ -396,6 +397,52 @@ public:
   // Currently bound render target 0, for the swapchain Present copy of a
   // bound RT0 that is not the backbuffer into bb0.
   IDirect3DSurface9 *boundRt0();
+  // RT0 most recently drawn to / colour-cleared / blitted into
+  // (nullptr if none). Present copies THIS into bb0: an app may
+  // restore bb0 as RT0 (or bind something else) after drawing its
+  // frame into its own RT, so the binding at Present time is not
+  // proof of where the frame lives. The record PERSISTS across
+  // Presents: PAL4 gameplay frames draw only into small RTs
+  // (32x32/64x64) between full-size frame updates, and consuming the
+  // record at Present left src=none with a small RT bound, freezing
+  // the loading frame. It is dropped only when the app draws/clears
+  // bb0 itself (it took over the backbuffer) or on Reset.
+  // Only a backbuffer-sized RT0 is ever recorded (see
+  // isBackBufferSizedRt0): PAL4 draws its frame into a full-size RT
+  // and then touches small RTs (32x32/64x64) later in the same frame,
+  // and recording those made Present StretchRect a tiny surface up to
+  // the whole backbuffer -- the large-block blur. Ignoring them keeps
+  // the full-size frame as the record.
+  IDirect3DSurface9 *lastDrawnRt0();
+  void clearLastDrawnRt0();
+  // Restore a record saved before Present's own replay copy: that copy
+  // goes through the public StretchRect with dst=bb0, whose
+  // noteFrameSurface(bb0) would otherwise clear the record as if the
+  // app itself had taken over the backbuffer -- PAL4 gameplay then
+  // presents src=none (only small RTs drawn) and freezes. Only the
+  // Present replay restores; a genuine app draw/clear/blit into bb0
+  // still drops the record.
+  void restoreLastDrawnRt0(IDirect3DSurface9 *rt, uint32_t full_stamp);
+  // True when rt matches the implicit backbuffer's extent exactly --
+  // the only RT0 shape the Present rt-copy records/copies.
+  bool isBackBufferSizedRt0(class MTLD3D9Surface *rt);
+  // Record rt as the frame surface if it is a backbuffer-sized
+  // non-backbuffer surface; small RTs never replace the record.
+  void noteFrameSurface(class MTLD3D9Surface *rt);
+  // PAL4 919c5e7: gameplay draws the whole scene into a 32x32 RT with a
+  // 1024x768 viewport; the full-size record goes stale and Present
+  // replays the loading frame. Track write stamps (diag present count)
+  // for the full record and for the last small RT drawn under a
+  // backbuffer-sized viewport, so Present can fall back to scaling the
+  // small RT (blurry but live) only while the full RT is stale.
+  IDirect3DSurface9 *lastSmallFrameRt0();
+  uint32_t fullFrameWriteStamp();
+  uint32_t smallFrameWriteStamp();
+  // Uncapped SetRenderTarget(0) size census for the pal4-diag window:
+  // the old [setrt] log capped at 256 during loading, hiding gameplay.
+  uint32_t setRtFullCount();
+  uint32_t setRtSmallCount();
+  uint32_t setRtFailCount();
   HRESULT STDMETHODCALLTYPE StretchRect(
       IDirect3DSurface9 *pSourceSurface, const RECT *pSourceRect, IDirect3DSurface9 *pDestSurface,
       const RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter
@@ -924,6 +971,10 @@ public:
     // The 40-Com<>-slot AddRefPrivate / heap-alloc cost the COW model
     // paid per cluster boundary is gone; wined3d CS / d3d11 EmitOP shape.
     enum Type : uint8_t { kNonIndexed, kIndexed } type;
+    // PAL4 diagnostic variant stamped at queue time (d3d9_pal4_diag.hpp).
+    // Resolve/Pack and both caches key on it: a mode change must not reuse
+    // the previous mode's PSO/viewport/constants for an unchanged pod.
+    uint8_t diag_mode = 0;
     UINT vertex_or_index_count = 0;
     UINT start_vertex_or_index = 0;
     INT base_vertex = 0;
@@ -1228,6 +1279,7 @@ private:
     //     for a non-POSITIONT draw; a POSITIONT draw packs the raw plane, and
     //     the vertex declaration that decides this is not on the pod snapshot.
     uint32_t ffp_texcoord_width_key = 0;
+    uint8_t diag_mode = 0xff;
     bool ds_bound = false;
     bool pos_transformed = false;
     std::array<D9ResolvedDraw::ResolvedConstUpload, 10> uploads = {};
@@ -1252,6 +1304,7 @@ private:
     D3DFORMAT up_ib_format = D3DFMT_UNKNOWN;
     D3DPRIMITIVETYPE primitive_type = D3DPT_TRIANGLELIST;
     BatchedDraw::Type draw_type = BatchedDraw::kNonIndexed;
+    uint8_t diag_mode = 0xff;
     // Cached resolved fields (cluster-stable subset of BatchedDraw).
     obj_handle_t resolved_pso = 0;
     D3D9PsoCompileTask *resolved_pso_task = nullptr;
@@ -1722,6 +1775,84 @@ private:
   // to the implicit backbuffer at ctor/Reset; SetRenderTarget(0, NULL)
   // is rejected per wined3d's contract.
   Com<class MTLD3D9Surface, false> m_renderTargets[D3D_MAX_SIMULTANEOUS_RENDERTARGETS];
+  // Last backbuffer-sized RT0 actually drawn to (QueueBatchedDraw),
+  // colour-cleared (Clear with D3DCLEAR_TARGET) or blitted into
+  // (StretchRect dst); smaller RTs never replace it and Present does
+  // not consume it. Dropped when bb0 itself is drawn/cleared.
+  // Private-ref pinning like m_renderTargets, so the surface stays
+  // alive even if the app unbinds and releases it before Present.
+  // Cleared on Reset alongside the RT slots.
+  Com<class MTLD3D9Surface, false> m_lastDrawnRt0;
+  Com<class MTLD3D9Surface, false> m_lastSmallFrameRt0;
+  // PAL4 clear-frame redirect: once a small RT is learned as the live
+  // scene surface (drawn under a backbuffer-sized viewport while the
+  // full-size record goes stale), binding it again substitutes the
+  // full-size record RT so the scene rasterizes at full resolution
+  // instead of Present scaling a 32x32 frame up. m_redirectDs is the
+  // matching full-size depth-stencil (the encoder drops a DS smaller
+  // than the RT, which would lose depth testing); m_redirectRtActive
+  // marks the substituted binding so a following small-DS bind is
+  // substituted too. Cleared on Reset.
+  Com<class MTLD3D9Surface, false> m_redirectDs;
+  bool m_redirectRtActive = false;
+  class MTLD3D9Surface *ensureRedirectDs(D3DFORMAT format);
+  // PAL4 texture rotation: several distinct small scene surfaces
+  // rotate through the frame (log: 4 scene faces + legit small
+  // faces), so a single learned pointer is overwritten by the next
+  // face and the previous face's next bind misses the redirect --
+  // that layer lands in the 32x32 RT and is lost, leaving stale
+  // colour/depth in the full frame (white ground, pink blocks,
+  // see-through walls, menu texture residue). Learned identity is
+  // therefore a persistent set (strong refs, so a released surface
+  // cannot be address-reused into a false hit); the stamp is only
+  // LRU order, never an expiry gate -- a menu pause must not make
+  // the first post-menu frame miss. Only surfaces drawn/cleared
+  // under a backbuffer-sized viewport are learned, so legit small
+  // passes (vp == surface size) never enter the set.
+  struct LearnedSmallRt {
+    Com<class MTLD3D9Surface, false> surface;
+    uint32_t stamp = 0;
+  };
+  static constexpr uint32_t kMaxLearnedSmallRts = 32;
+  LearnedSmallRt m_learnedSmallRts[kMaxLearnedSmallRts];
+  uint32_t m_learnedSmallRtCount = 0;
+  bool isLearnedSmallRt(class MTLD3D9Surface *rt);
+  void learnSmallRt(class MTLD3D9Surface *rt, uint32_t stamp);
+  // While a redirect is bound, m_redirectSource is the logical
+  // (game-visible) small RT and m_redirectLogicalDs the logical
+  // small DS. A SetViewport to the source's own extent means a
+  // legit small pass on that surface (ping-pong blur): suspend the
+  // redirect back to the original surfaces so the small texture
+  // actually updates, and re-redirect when a full-size viewport
+  // returns. Any game SetRenderTarget(0) ends the suspension.
+  Com<class MTLD3D9Surface, false> m_redirectSource;
+  Com<class MTLD3D9Surface, false> m_redirectLogicalDs;
+  bool m_redirectSuspended = false;
+  void swapRedirectPhysical(class MTLD3D9Surface *rt, class MTLD3D9Surface *ds);
+  // Re-evaluate suspend/resume against the current viewport. Called
+  // from SetViewport (even on an unchanged value) and from
+  // StateBlock::Apply, which restores m_viewport directly and would
+  // otherwise leave the physical RT/DS mismatched with the viewport
+  // (scene draws into the small RT, or small-pass draws clipped into
+  // the full frame's corner).
+  void evaluateRedirectViewport();
+  // A full-viewport, full-cover Clear issued while the learned
+  // small RT / small DS are physically bound (redirect blocked or
+  // first learn) never reaches the full frame / redirect DS, so
+  // stale depth/colour survives. Record it and replay it onto the
+  // full attachments when the redirect next binds.
+  struct RedirectClearPending {
+    bool color_valid = false;
+    double color[4] = {};
+    bool depth_valid = false;
+    float depth = 1.0f;
+    bool stencil_valid = false;
+    uint8_t stencil = 0;
+  };
+  RedirectClearPending m_redirectClearPending;
+  void applyRedirectClearPending();
+  uint32_t m_fullFrameWriteStamp = 0, m_smallFrameWriteStamp = 0;
+  uint32_t m_setRtFull = 0, m_setRtSmall = 0, m_setRtFail = 0;
   // Bound depth-stencil surface. NULL is allowed (depth-disabled
   // rendering). Same private-ref pinning shape as the RT array.
   Com<class MTLD3D9Surface, false> m_depthStencilSurface;
