@@ -63,6 +63,7 @@
 #endif
 
 #ifdef WINE_IOS
+#include <dirent.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -1686,6 +1687,266 @@ static int sc_browser_cmdline( const WCHAR *cl, int cl_len, int jitless, const c
 /**********************************************************************
  *           NtCreateUserProcess  (NTDLL.@)
  */
+#ifdef WINE_IOS
+static int madeira_endswith_ci( const char *s, size_t slen, const char *suf )
+{
+    size_t n = strlen( suf );
+    if (slen < n) return 0;
+    return strncasecmp( s + slen - n, suf, n ) == 0;
+}
+
+static int madeira_is_x64_pe( const char *path )
+{
+    unsigned char buf[64];
+    int fd = open( path, O_RDONLY );
+    uint32_t pe_off;
+    unsigned char pe[6];
+    if (fd < 0) return 0;
+    if (read( fd, buf, sizeof(buf) ) != sizeof(buf) || buf[0] != 'M' || buf[1] != 'Z')
+    {
+        close( fd );
+        return 0;
+    }
+    pe_off = (uint32_t)buf[60] | ((uint32_t)buf[61] << 8) |
+             ((uint32_t)buf[62] << 16) | ((uint32_t)buf[63] << 24);
+    if (pe_off < 64 || pe_off > 16 * 1024 * 1024 ||
+        lseek( fd, (off_t)pe_off, SEEK_SET ) != (off_t)pe_off ||
+        read( fd, pe, sizeof(pe) ) != sizeof(pe) ||
+        pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0)
+    {
+        close( fd );
+        return 0;
+    }
+    close( fd );
+    return ((uint16_t)pe[4] | ((uint16_t)pe[5] << 8)) == 0x8664;
+}
+
+/* Bypass UE4/UE5 BootstrapPackagedGame stubs (<8 MB <Game>.exe) by redirecting
+ * to <Project>/Binaries/Win64/<Name>-Win64-Shipping.exe (x64) even when launched
+ * from Steam / Madeira Dock. env.MADEIRA_UE_SKIP_BOOTSTRAP=0 disables. */
+static int madeira_try_ue_shipping_redirect( UNICODE_STRING *path, RTL_USER_PROCESS_PARAMETERS *params,
+                                             UNICODE_STRING *nt_name, char **unix_name,
+                                             HANDLE *file_handle, struct pe_image_info *pe_info,
+                                             int *unixdir )
+{
+    const char *sw = getenv( "MADEIRA_UE_SKIP_BOOTSTRAP" );
+    const char *u = *unix_name, *slash;
+    struct stat st;
+    size_t ulen, dir_len, exe_len, stem_len;
+    char *dir_path, match_sub[256], match_exe[256], single_sub[256], single_exe[256];
+    int match_count = 0, exact = 0, diag = (sw && sw[0] == '2' && !sw[1]);
+    DIR *d;
+    struct dirent *de;
+
+    if (sw && sw[0] == '0' && !sw[1]) return 0;
+    if (!u || !path || !path->Buffer || !params || !params->ImagePathName.Buffer) return 0;
+    ulen = strlen( u );
+    if (!madeira_endswith_ci( u, ulen, ".exe" )) return 0;
+    if (madeira_endswith_ci( u, ulen, "-win64-shipping.exe" )) return 0;
+    if (stat( u, &st ) != 0 || !S_ISREG( st.st_mode ) || st.st_size <= 0 || st.st_size >= 8 * 1024 * 1024)
+    {
+        if (diag) dprintf( 2, "[ue-skip] %s: stat/size=%lld\n", u, (long long)(stat( u, &st ) == 0 ? st.st_size : -1) );
+        return 0;
+    }
+    slash = strrchr( u, '/' );
+    if (!slash) return 0;
+    dir_len = (size_t)(slash - u);
+    exe_len = strlen( slash + 1 );
+    if (exe_len <= 4) return 0;
+    stem_len = exe_len - 4;
+
+    dir_path = malloc( dir_len + 1 );
+    if (!dir_path) return 0;
+    memcpy( dir_path, u, dir_len );
+    dir_path[dir_len] = 0;
+    d = opendir( dir_path );
+    if (!d) { free( dir_path ); return 0; }
+
+    match_sub[0] = match_exe[0] = single_sub[0] = single_exe[0] = 0;
+    while ((de = readdir( d )) != NULL)
+    {
+        char win64[1024];
+        DIR *wd;
+        struct dirent *fe;
+        if (de->d_name[0] == '.') continue;
+        if (strlen( de->d_name ) >= sizeof(match_sub)) continue;
+        snprintf( win64, sizeof(win64), "%s/%s/Binaries/Win64", dir_path, de->d_name );
+        wd = opendir( win64 );
+        if (!wd) continue;
+        while ((fe = readdir( wd )) != NULL)
+        {
+            size_t flen = strlen( fe->d_name );
+            char cand[1280];
+            if (!madeira_endswith_ci( fe->d_name, flen, "-win64-shipping.exe" )) continue;
+            if (flen >= sizeof(match_exe)) continue;
+            snprintf( cand, sizeof(cand), "%s/%s", win64, fe->d_name );
+            if (!madeira_is_x64_pe( cand ))
+            {
+                dprintf( 2, "[ue-skip] %s: non-x64 candidate %s\n", u, cand );
+                continue;
+            }
+            if (flen - 19 == stem_len && strncasecmp( fe->d_name, slash + 1, stem_len ) == 0)
+            {
+                snprintf( match_sub, sizeof(match_sub), "%s", de->d_name );
+                snprintf( match_exe, sizeof(match_exe), "%s", fe->d_name );
+                exact = 1;
+                break;
+            }
+            if (match_count == 0)
+            {
+                snprintf( single_sub, sizeof(single_sub), "%s", de->d_name );
+                snprintf( single_exe, sizeof(single_exe), "%s", fe->d_name );
+            }
+            match_count++;
+        }
+        closedir( wd );
+        if (exact) break;
+    }
+    closedir( d );
+
+    if (!exact && match_count != 1)
+    {
+        if (match_count > 1 || diag)
+            dprintf( 2, "[ue-skip] %s: exact=%d match_count=%d\n", u, exact, match_count );
+        free( dir_path );
+        return 0;
+    }
+    {
+        const char *sub = exact ? match_sub : single_sub;
+        const char *exe = exact ? match_exe : single_exe;
+        char rel_win[600];
+        size_t rel_len, path_chars = path->Length / sizeof(WCHAR), base_chars = path_chars;
+        size_t img_chars = params->ImagePathName.Length / sizeof(WCHAR), img_base = img_chars;
+        WCHAR *new_path_buf, *new_img_buf;
+        UNICODE_STRING new_nt = {0};
+        char *new_unix = NULL;
+        HANDLE new_handle = 0;
+        struct pe_image_info new_info;
+        OBJECT_ATTRIBUTES new_attr;
+        NTSTATUS st2;
+        size_t k;
+
+        snprintf( rel_win, sizeof(rel_win), "%s\\Binaries\\Win64\\%s", sub, exe );
+        rel_len = strlen( rel_win );
+
+        while (base_chars > 0 && path->Buffer[base_chars - 1] != '\\' && path->Buffer[base_chars - 1] != '/')
+            base_chars--;
+        while (img_base > 0 && params->ImagePathName.Buffer[img_base - 1] != '\\' &&
+               params->ImagePathName.Buffer[img_base - 1] != '/')
+            img_base--;
+
+        new_path_buf = malloc( (base_chars + rel_len + 1) * sizeof(WCHAR) );
+        new_img_buf = malloc( (img_base + rel_len + 1) * sizeof(WCHAR) );
+        if (!new_path_buf || !new_img_buf) { free( new_path_buf ); free( new_img_buf ); free( dir_path ); return 0; }
+
+        for (k = 0; k < base_chars; k++) new_path_buf[k] = path->Buffer[k];
+        for (k = 0; k < rel_len; k++) new_path_buf[base_chars + k] = (WCHAR)(unsigned char)rel_win[k];
+        new_path_buf[base_chars + rel_len] = 0;
+
+        for (k = 0; k < img_base; k++) new_img_buf[k] = params->ImagePathName.Buffer[k];
+        for (k = 0; k < rel_len; k++) new_img_buf[img_base + k] = (WCHAR)(unsigned char)rel_win[k];
+        new_img_buf[img_base + rel_len] = 0;
+
+        {
+            UNICODE_STRING try_path;
+            try_path.Buffer = new_path_buf;
+            try_path.Length = (USHORT)((base_chars + rel_len) * sizeof(WCHAR));
+            try_path.MaximumLength = try_path.Length + sizeof(WCHAR);
+            InitializeObjectAttributes( &new_attr, &try_path, OBJ_CASE_INSENSITIVE, 0, 0 );
+            st2 = get_pe_file_info( &new_attr, &new_nt, &new_unix, &new_handle, &new_info );
+            if (st2)
+            {
+                dprintf( 2, "[ue-skip] %s: get_pe_file_info(%s) failed status=%08x\n", u, rel_win, (unsigned)st2 );
+                free( new_path_buf );
+                free( new_img_buf );
+                free( dir_path );
+                return 0;
+            }
+        }
+
+        NtClose( *file_handle );
+        free( *unix_name );
+        free( nt_name->Buffer );
+        *file_handle = new_handle;
+        *unix_name = new_unix;
+        *nt_name = new_nt;
+        *pe_info = new_info;
+        path->Buffer = new_path_buf;
+        path->Length = (USHORT)((base_chars + rel_len) * sizeof(WCHAR));
+        path->MaximumLength = path->Length + sizeof(WCHAR);
+        params->ImagePathName.Buffer = new_img_buf;
+        params->ImagePathName.Length = (USHORT)((img_base + rel_len) * sizeof(WCHAR));
+        params->ImagePathName.MaximumLength = params->ImagePathName.Length + sizeof(WCHAR);
+
+        /* Rewrite argv[0] in CommandLine to the shipping exe and preserve trailing args. */
+        {
+            const WCHAR *cl = params->CommandLine.Buffer;
+            size_t cl_len = cl ? params->CommandLine.Length / sizeof(WCHAR) : 0;
+            size_t tail_start = 0;
+            size_t ship_chars = params->ImagePathName.Length / sizeof(WCHAR);
+            size_t ship_stem = strlen( exe ) - 19;
+            size_t sub_len = strlen( sub );
+            int add_proj = (ship_stem != sub_len || strncasecmp( exe, sub, sub_len ) != 0);
+            if (cl_len > 0)
+            {
+                if (cl[0] == '"')
+                {
+                    tail_start = 1;
+                    while (tail_start < cl_len && cl[tail_start] != '"') tail_start++;
+                    if (tail_start < cl_len) tail_start++;
+                }
+                else
+                {
+                    while (tail_start < cl_len && cl[tail_start] != ' ' && cl[tail_start] != '\t') tail_start++;
+                }
+            }
+            {
+                size_t tail_len = cl_len - tail_start;
+                WCHAR *new_cl = malloc( (ship_chars + 2 + tail_len + (add_proj ? sub_len + 1 : 0) + 1) * sizeof(WCHAR) );
+                if (new_cl)
+                {
+                    size_t o = 0;
+                    new_cl[o++] = '"';
+                    for (k = 0; k < ship_chars; k++) new_cl[o++] = params->ImagePathName.Buffer[k];
+                    new_cl[o++] = '"';
+                    for (k = 0; k < tail_len; k++) new_cl[o++] = cl[tail_start + k];
+                    if (add_proj)
+                    {
+                        new_cl[o++] = ' ';
+                        for (k = 0; k < sub_len; k++) new_cl[o++] = (WCHAR)(unsigned char)sub[k];
+                    }
+                    new_cl[o] = 0;
+                    params->CommandLine.Buffer = new_cl;
+                    params->CommandLine.Length = (USHORT)(o * sizeof(WCHAR));
+                    params->CommandLine.MaximumLength = params->CommandLine.Length + sizeof(WCHAR);
+                }
+            }
+        }
+        /* Update unixdir fd to <dir_path>/<sub>/Binaries/Win64 so relative content lookups work. */
+        if (unixdir)
+        {
+            size_t nd_len = strlen( dir_path ) + 1 + strlen( sub ) + sizeof("/Binaries/Win64") + 1;
+            char *nd = malloc( nd_len );
+            if (nd)
+            {
+                int newfd;
+                snprintf( nd, nd_len, "%s/%s/Binaries/Win64", dir_path, sub );
+                newfd = open( nd, O_RDONLY );
+                if (newfd >= 0)
+                {
+                    if (*unixdir >= 0) close( *unixdir );
+                    *unixdir = newfd;
+                }
+                free( nd );
+            }
+        }
+        free( dir_path );
+        dprintf( 2, "[ue-bypass] redirected bootstrapper to %s\n", *unix_name );
+        return 1;
+    }
+}
+#endif
+
 NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
                                      ACCESS_MASK process_access, ACCESS_MASK thread_access,
                                      OBJECT_ATTRIBUTES *process_attr, OBJECT_ATTRIBUTES *thread_attr,
@@ -2647,6 +2908,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         }
         goto done;
     }
+#ifdef WINE_IOS
+    madeira_try_ue_shipping_redirect( &path, params, &nt_name, &unix_name, &file_handle, &pe_info, &unixdir );
+#endif
     if (!machine)
     {
         /* Owner-aware (X3): the SPAWNER's identity decides hybrid-image

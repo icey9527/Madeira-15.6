@@ -10,8 +10,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #include "../thread.hpp"
 #include "../util_string.hpp"
@@ -34,6 +36,19 @@ using PFN_wineLogOutput = int(__cdecl *)(const char *);
  *
  * Logger for one DLL. Creates a text file and
  * writes all log messages to that file.
+ *
+ * MADEIRA: emitMsg only formats and enqueues; a worker thread owns the
+ * sinks (__wine_dbg_output / stderr / the log file) and writes in
+ * batches, flushing only once the queue drains. The old path took a
+ * mutex and made a synchronous write to the O_APPEND log file on the
+ * calling (game) thread for every line -- PAL4 alone emitted ~1.5
+ * warn lines per frame, on top of Wine's own debug output. The queue
+ * is bounded (see log.cpp): if the sink ever falls that far behind,
+ * new chunks are dropped and counted rather than stalling the game,
+ * and the worker reports the drop count once it catches up. Error
+ * lines wait for their chunk to drain so a crash right after an
+ * error does not lose it. If the worker cannot start, logging falls
+ * back to the old synchronous path.
  */
 class Logger {
 
@@ -50,24 +65,23 @@ public:
 
   static LogLevel logLevel() { return s_instance.m_minLevel; }
 
+  /* MADEIRA: lets the macros below skip str::format entirely for a
+   * disabled level instead of formatting and then discarding. */
+  static bool enabled(LogLevel level) {
+    return level >= s_instance.m_minLevel;
+  }
+
 private:
   static Logger s_instance;
 
+  /* The queue, sinks and worker live in a heap Impl that is
+   * deliberately leaked (see log.cpp): the worker is detached, so
+   * nothing it touches may be destroyed by static teardown. */
+  struct Impl;
+  Impl *m_impl;
+
   const LogLevel m_minLevel;
   const std::string m_fileName;
-
-  dxmt::mutex m_mutex;
-  std::ofstream m_fileStream;
-
-  bool m_initialized = false;
-  PFN_wineLogOutput m_wineLogOutput = nullptr;
-  /* ml752: set only when a file log is actually opened. `if (m_fileStream)`
-   * evaluates std::ofstream's operator bool, and ofstream VIRTUALLY inherits
-   * basic_ios -- so that load reads a vbase offset from the vtable at a
-   * NEGATIVE offset. With a null vtable it faults at exactly -24, which is the
-   * crash that replaced the real "failed to create D3D11 device" message on a
-   * virtual Metal device. A plain bool cannot fault. */
-  bool m_fileStreamOpen = false;
 
   void emitMsg(LogLevel level, const std::string &message);
 
@@ -79,16 +93,35 @@ private:
 } // namespace dxmt
 
 
-#define TRACE(...) Logger::trace(str::format(__VA_ARGS__))
+#define TRACE(...)                                                             \
+  do {                                                                         \
+    if (Logger::enabled(LogLevel::Trace))                                      \
+      Logger::trace(str::format(__VA_ARGS__));                                 \
+  } while (0)
 
-#define DEBUG(...) Logger::debug(str::format(__VA_ARGS__))
+#define DEBUG(...)                                                             \
+  do {                                                                         \
+    if (Logger::enabled(LogLevel::Debug))                                      \
+      Logger::debug(str::format(__VA_ARGS__));                                 \
+  } while (0)
 
-#define WARN(...) Logger::warn(str::format(__VA_ARGS__))
+#define WARN(...)                                                              \
+  do {                                                                         \
+    if (Logger::enabled(LogLevel::Warn))                                       \
+      Logger::warn(str::format(__VA_ARGS__));                                  \
+  } while (0)
 
-#define ERR(...) Logger::err(str::format(__VA_ARGS__))
+#define ERR(...)                                                               \
+  do {                                                                         \
+    if (Logger::enabled(LogLevel::Error))                                      \
+      Logger::err(str::format(__VA_ARGS__));                                   \
+  } while (0)
 
 #define ERR_ONCE(...)                                                          \
-  static bool s_errorShown = false;                                            \
-  if (!std::exchange(s_errorShown, true)) {                                    \
-    Logger::err(str::format(__VA_ARGS__));                                     \
-  }
+  do {                                                                         \
+    static bool s_errorShown = false;                                          \
+    if (Logger::enabled(LogLevel::Error) &&                                    \
+        !std::exchange(s_errorShown, true)) {                                  \
+      Logger::err(str::format(__VA_ARGS__));                                   \
+    }                                                                          \
+  } while (0)

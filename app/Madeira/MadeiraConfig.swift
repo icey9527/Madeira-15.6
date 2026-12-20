@@ -49,9 +49,30 @@ enum MadeiraConfig {
         cache.lock.lock()
         defer { cache.lock.unlock() }
         if let hit = cache.value, cache.stamp == stamp { return hit }
-        let parsed = stamp.isEmpty ? [:] : ((try? String(contentsOf: u, encoding: .utf8)).map(parse) ?? [:])
+        let parsed = stamp.isEmpty ? [:] : (readText(u).map(parse) ?? [:])
         cache.value = parsed; cache.stamp = stamp; cache.exists = !stamp.isEmpty
         return parsed
+    }
+
+    /// Reads a config file as UTF-8 (stripping BOM), UTF-16LE/BE with BOM, or
+    /// Windows-1252/Latin-1 fallback so non-UTF-8 comments don't drop the file.
+    private static func readText(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            let body = Data(data.dropFirst(3))
+            return String(data: body, encoding: .utf8)
+                ?? String(data: body, encoding: .windowsCP1252)
+                ?? String(data: body, encoding: .isoLatin1)
+        }
+        if data.starts(with: [0xFF, 0xFE]) {
+            return String(data: Data(data.dropFirst(2)), encoding: .utf16LittleEndian)
+        }
+        if data.starts(with: [0xFE, 0xFF]) {
+            return String(data: Data(data.dropFirst(2)), encoding: .utf16BigEndian)
+        }
+        return String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .windowsCP1252)
+            ?? String(data: data, encoding: .isoLatin1)
     }
 
     private final class Cache: @unchecked Sendable {
@@ -84,7 +105,7 @@ enum MadeiraConfig {
     static func get(_ key: String) -> String? {
         if presentCached { return all()[key] }
         guard let d = documents,
-              let txt = try? String(contentsOf: d.appendingPathComponent("madeira-\(key).txt"), encoding: .utf8)
+              let txt = readText(d.appendingPathComponent("madeira-\(key).txt"))
         else { return nil }
         return txt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -105,7 +126,7 @@ enum MadeiraConfig {
     /// with the same parser GameProfile uses.
     static func gameValue(_ key: String) -> String? {
         guard let p = getenv("MADEIRA_CFG_GAME"), case let path = String(cString: p), !path.isEmpty,
-              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+              let text = readText(URL(fileURLWithPath: path)) else { return nil }
         return parse(text)[key].flatMap { $0.isEmpty ? nil : $0 }
     }
 
@@ -131,7 +152,7 @@ enum MadeiraConfig {
         let pairs = parse(text ?? "")
         guard let u = gameURL else { return [:] }
         if let profileURL {
-            let profileText = (try? String(contentsOf: profileURL, encoding: .utf8)) ?? ""
+            let profileText = readText(profileURL) ?? ""
             let profilePairs = parse(profileText)
             if pairs.isEmpty || text == nil {
                 try? FileManager.default.removeItem(at: u)
@@ -188,7 +209,7 @@ enum MadeiraConfig {
     static func set(_ key: String, _ value: String?) -> Bool {
         guard let u = url else { return false }
         if !present { migrateLegacy(log: { _ in }) }
-        let text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
+        let text = readText(u) ?? ""
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
         if lines.last == "" { lines.removeLast() }
         lines.removeAll { line in
@@ -224,17 +245,17 @@ enum MadeiraConfig {
                      ""]
         var migrated: [String] = []
         for key in legacyKeys {
-            guard let txt = try? String(contentsOf: d.appendingPathComponent("madeira-\(key).txt"), encoding: .utf8) else { continue }
+            guard let txt = readText(d.appendingPathComponent("madeira-\(key).txt")) else { continue }
             let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
             lines.append("\(key) = \(v)")
             migrated.append(key)
         }
-        if let txt = try? String(contentsOf: d.appendingPathComponent("madeira-dxmt.txt"), encoding: .utf8) {
+        if let txt = readText(d.appendingPathComponent("madeira-dxmt.txt")) {
             let parts = txt.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" })
                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
             if !parts.isEmpty { lines.append("dxmt = " + parts.joined(separator: ";")); migrated.append("dxmt") }
         }
-        if let txt = try? String(contentsOf: d.appendingPathComponent("madeira-env.txt"), encoding: .utf8) {
+        if let txt = readText(d.appendingPathComponent("madeira-env.txt")) {
             for raw in txt.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }

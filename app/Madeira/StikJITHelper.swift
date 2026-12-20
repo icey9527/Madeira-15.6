@@ -16,13 +16,13 @@ enum StikJITHelper {
         var errorDescription: String? {
             switch self {
             case .scriptMissing:
-                return "Madeira's JIT script is missing from this installation. Reinstall Madeira."
+                return L("Madeira's JIT script is missing from this installation. Reinstall Madeira.")
             case .invalidRequest:
-                return "Madeira could not create the StikDebug request."
+                return L("Madeira could not create the StikDebug request.")
             case .unavailable:
-                return "StikDebug is not installed. Install it, or configure Built-in StikJIT."
+                return L("StikDebug is not installed. Install it, or configure Built-in StikJIT.")
             case .timedOut:
-                return "StikDebug did not attach to Madeira within 90 seconds. Check its pairing file and LocalDevVPN, then try again."
+                return L("StikDebug did not attach to Madeira within 90 seconds. Check its pairing file and LocalDevVPN, then try again.")
             }
         }
     }
@@ -34,11 +34,23 @@ enum StikJITHelper {
         return try? Data(contentsOf: url)
     }
 
-    /// Check whether StikDebug is installed. `stikdebug` is its canonical scheme;
-    /// the older `stikjit` alias remains declared for compatibility.
+    /// Check whether StikDebug is installed (iOS 17.4+ only). `stikdebug` is its
+    /// canonical scheme; the older `stikjit` alias remains declared for compatibility.
     static var isAvailable: Bool {
-        guard let url = URL(string: "stikdebug://enable-jit") else { return false }
+        guard #available(iOS 17.4, *),
+              let url = URL(string: "stikdebug://enable-jit") else { return false }
         return UIApplication.shared.canOpenURL(url)
+    }
+
+    /// Ask TrollStore to relaunch Madeira with JIT enabled via apple-magnifier://.
+    @discardableResult
+    static func openTrollStoreWithJIT() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              let escaped = bundleID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "apple-magnifier://enable-jit?bundle-id=\(escaped)"),
+              UIApplication.shared.canOpenURL(url) else { return false }
+        UIApplication.shared.open(url)
+        return true
     }
 
     /// Open StikDebug with our JIT script embedded in the URL.
@@ -114,9 +126,9 @@ enum StikJITHelper {
     /// Why the last allocatePool() returned nil, in words for the person playing
     /// (the library shows it); nil after a success.
     private(set) static var poolFailure: String?
-    static let noDebuggerMessage = "JIT is switched on, but StikDebug is not attached to Madeira, so the JIT memory cannot "
-        + "be set up. This happens when JIT is enabled from StikDebug's own app list. Tap Enable JIT: StikDebug then "
-        + "reopens Madeira with Madeira's script, ready to play."
+    static var noDebuggerMessage: String {
+        L("JIT is switched on, but StikDebug is not attached to Madeira, so the JIT memory cannot be set up. This happens when JIT is enabled from StikDebug's own app list. Tap Enable JIT: StikDebug then reopens Madeira with Madeira's script, ready to play.")
+    }
 
     /// This app run's pool exists. The debugger detaches right after the pool is
     /// made, by design, so from then on "no debugger attached" is the normal state.
@@ -332,7 +344,7 @@ enum StikJITHelper {
         if usesTrollStore {
             LogStore.shared.log("Allocating \(poolSize / 1024 / 1024)MB JIT pool via TrollStore...")
             guard SigningStatus.current.debugged else {
-                poolFailure = "Close Madeira and use Open with JIT in TrollStore, then try again."
+                poolFailure = L("Close Madeira and use Open with JIT in TrollStore, then try again.")
                 return nil
             }
         } else {
@@ -873,10 +885,10 @@ enum StikJITHelper {
         guard let rxPtr = rxPtrOpt else {
             if usesTrollStore {
                 let message = requestUnanswered
-                    ? "TrollStore could not allocate executable memory. Close Madeira, use Open with JIT in TrollStore, and try again."
-                    : "TrollStore's JIT memory landed at an address Madeira cannot use. Close Madeira and try again."
+                    ? L("TrollStore could not allocate executable memory. Close Madeira, use Open with JIT in TrollStore, and try again.")
+                    : L("TrollStore's JIT memory landed at an address Madeira cannot use. Close Madeira and try again.")
                 let detail = lastJITError
-                poolFailure = detail.isEmpty ? message : "TrollStore JIT failed: " + detail
+                poolFailure = detail.isEmpty ? message : String(localized: "TrollStore JIT failed: \(detail)")
                 LogStore.shared.log(poolFailure ?? message, level: .error)
                 return nil
             }
@@ -890,8 +902,8 @@ enum StikJITHelper {
                 return nil
             }
             poolFailure = requestUnanswered
-                ? "The debugger could not allocate the JIT memory. Restart Madeira, enable JIT and try again."
-                : "The JIT memory landed at an address Madeira cannot use. Restart Madeira, enable JIT and try again."
+                ? L("The debugger could not allocate the JIT memory. Restart Madeira, enable JIT and try again.")
+                : L("The JIT memory landed at an address Madeira cannot use. Restart Madeira, enable JIT and try again.")
             LogStore.shared.log("BAD POOL: no valid placement after retries. Killing in 10s — please relaunch.", level: .error)
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 10) {
                 LogStore.shared.log("BAD POOL — exiting now. Relaunch the app.", level: .error)
@@ -1273,8 +1285,7 @@ enum StikJITHelper {
 
         guard kr1 == KERN_SUCCESS else {
             LogStore.shared.log("vm_remap failed: \(kr1)", level: .error)
-            poolFailure = "Madeira could not map its JIT memory (vm_remap error \(kr1)). Restart Madeira and try again; "
-                + "if it keeps happening, send the diagnostic log."
+            poolFailure = String(localized: "Madeira could not map its JIT memory (vm_remap error \(Int(kr1))). Restart Madeira and try again; if it keeps happening, send the diagnostic log.")
             return nil
         }
 
@@ -1292,8 +1303,7 @@ enum StikJITHelper {
         guard kr2 == KERN_SUCCESS else {
             LogStore.shared.log("vm_protect(RW) failed: \(kr2)", level: .error)
             vm_deallocate(mach_task_self_, rwAddr, vm_size_t(poolSize))
-            poolFailure = "Madeira could not make its JIT memory writable (vm_protect error \(kr2)). Restart Madeira and try again; "
-                + "if it keeps happening, send the diagnostic log."
+            poolFailure = String(localized: "Madeira could not make its JIT memory writable (vm_protect error \(Int(kr2))). Restart Madeira and try again; if it keeps happening, send the diagnostic log.")
             return nil
         }
 

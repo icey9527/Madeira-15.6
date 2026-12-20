@@ -87,8 +87,8 @@ struct ItchGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if itch.signedIn && !itch.refreshing && others.isEmpty && search.isEmpty {
-                    Text(itch.libraryUpdated == nil ? "Pull down to load your itch.io library."
-                         : "No Windows games yet. Games you buy or claim on itch.io show here, and so do the games in your itch.io collections. For a free game, use Find a game.")
+                    Text(itch.libraryUpdated == nil ? L("Pull down to load your itch.io library.")
+                         : L("No Windows games yet. Games you buy or claim on itch.io show here, and so do the games in your itch.io collections. For a free game, use Find a game."))
                         .foregroundStyle(.secondary)
                 }
                 if itch.signedIn {
@@ -118,7 +118,7 @@ struct ItchGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -249,15 +249,15 @@ struct ItchGameCell: View {
         if let download {
             badge(ItchDownloadStatus.state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: itch.updateAvailable(item.id) ? "Update" : item.installed?.setup != nil ? "Installer" : nil)
+            LibraryBadges(entry: entry, note: itch.updateAvailable(item.id) ? L("Update") : item.installed?.setup != nil ? L("Installer") : nil)
                 .foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge("Not installed")
+            badge(L("Not installed"))
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -288,10 +288,10 @@ struct ItchDownloadStatus: View {
 
     static func state(_ download: ItchLibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .unpacking ? "Unpacking" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .unpacking ? L("Unpacking") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
@@ -305,19 +305,19 @@ struct ItchDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting for the other itch.io download to finish…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting for the other itch.io download to finish…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return "Finding the game's Windows download…"
-            case .unpacking: return p.totalBytes > 0 ? "Unpacking… \(Int(p.fraction * 100))%" : "Unpacking…"
+            case .preparing: return L("Finding the game's Windows download…")
+            case .unpacking: return p.totalBytes > 0 ? String(format: L("Unpacking… %@"), "\(Int(p.fraction * 100))%") : L("Unpacking…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(itchBytes(p.doneBytes)) of \(itchBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), itchBytes(p.doneBytes), itchBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(itchBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -424,12 +424,12 @@ struct ItchGameSheet: View {
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: installed.setup != nil ? "shippingbox.fill" : "play.fill")
-                    Text(installed.setup != nil ? "Run installer" : "Open").fontWeight(.semibold)
+                    Text(installed.setup != nil ? L("Run installer") : L("Open")).fontWeight(.semibold)
                 }.frame(minWidth: 100, minHeight: 30)
             }.buttonStyle(.borderedProminent)
         } else if item.owned != nil {
             Button { itch.install(gameID) } label: {
-                steamActionLabel(itch.hasPartialDownload(gameID) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(itch.hasPartialDownload(gameID) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!itch.signedIn)
         }
     }
@@ -477,8 +477,8 @@ struct ItchEntrySection: View {
             Text("itch.io")
         } footer: {
             Text(record?.setup != nil
-                 ? "Play runs this game's installer in the Wine desktop. Once it has installed the game, Madeira switches Play to the game's own program."
-                 : "The game starts its own program in Wine. If Madeira picked the wrong program, change it in Launch.")
+                 ? L("Play runs this game's installer in the Wine desktop. Once it has installed the game, Madeira switches Play to the game's own program.")
+                 : L("The game starts its own program in Wine. If Madeira picked the wrong program, change it in Launch."))
         }
         .task(id: id) { await itch.loadChoice(id, force: true) }
         .confirmationDialog("Uninstall \(entry.title)? Its downloaded files are deleted from this device. Saves stored elsewhere are kept.",
@@ -513,7 +513,7 @@ struct ItchFindView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.search).onSubmit(run)
                     Button { run() } label: {
-                        HStack { Label(ItchLibrary.isLink(text) ? "Open this link" : "Search itch.io", systemImage: "magnifyingglass"); if busy { Spacer(); ProgressView() } }
+                        HStack { Label(ItchLibrary.isLink(text) ? L("Open this link") : L("Search itch.io"), systemImage: "magnifyingglass"); if busy { Spacer(); ProgressView() } }
                     }.disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } footer: {
                     Text("Free games (and pay-what-you-want ones) install without buying. A paid game needs buying on itch.io first; it then shows in the library by itself, as do the games in your itch.io collections.")
@@ -542,7 +542,7 @@ struct ItchFindView: View {
             }.frame(width: 63, height: 50).clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 3) {
                 Text(game.title).font(.headline).lineLimit(2)
-                Text([game.author, inLibrary != nil ? "In your library" : free ? "Free" : "Paid"]
+                Text([game.author, inLibrary != nil ? L("In your library") : free ? L("Free") : L("Paid")]
                         .compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -585,7 +585,7 @@ struct ItchSettingsSection: View {
     var body: some View {
         Section {
             if itch.signedIn {
-                LabeledContent15("Signed in as", value: itch.accountName ?? "itch.io account")
+                LabeledContent15("Signed in as", value: itch.accountName ?? L("itch.io account"))
                 Button("Sign out of itch.io", role: .destructive) { confirmSignOut = true }
             } else {
                 Button { showSignIn = true } label: { Label("Sign in to itch.io", systemImage: "person.crop.circle.badge.plus") }

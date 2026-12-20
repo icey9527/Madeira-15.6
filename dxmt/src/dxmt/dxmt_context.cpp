@@ -1,4 +1,7 @@
 #include "dxmt_context.hpp"
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+#include <cstring>
+#endif
 #include "Metal.hpp"
 #include "dxmt_command_queue.hpp"
 #include "dxmt_format.hpp"
@@ -102,6 +105,48 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
   }
 }
 
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Ordinary>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Tessellation>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Tessellation>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Hull, PipelineKind::Tessellation>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Domain, PipelineKind::Tessellation>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Compute, PipelineKind::Ordinary>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Geometry>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Geometry, PipelineKind::Geometry>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Geometry>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    uint64_t argument_buffer_offset, const uint32_t *short_cb
+);
+#else
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
@@ -142,10 +187,15 @@ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixe
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
+#endif
 
 template <PipelineStage stage, PipelineKind kind>
 void
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset, const uint32_t *short_cb) {
+#else
 ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
+#endif
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
 
   constexpr bool PreRasterStage = stage == PipelineStage::Vertex || stage == PipelineStage::Domain ||
@@ -167,6 +217,31 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       auto [argbuf_alloc, argbuf_offset] = access<PreRasterStage>(argbuf, cbuf.offset, valid_length, DXMT_ENCODER_RESOURCE_ACESS_READ);
       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
       makeResident<stage, kind>(argbuf.ptr());
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+      /* madeira-bcd: short constant buffers -- bind a zero-padded copy. D3D reads
+       * past the end of a constant buffer as 0; Metal would read the next bytes. */
+      if (short_cb && arg.SM50BindingSlot < 14 && short_cb[2 * arg.SM50BindingSlot]) {
+        uint32_t pad_off = short_cb[2 * arg.SM50BindingSlot] - 1, pad_bytes = short_cb[2 * arg.SM50BindingSlot + 1];
+        /* The CPU mapping is the buffer's storage on iOS (unified memory; a
+         * GpuManaged buffer is CpuPlaced and Managed does not exist there). */
+        auto src = (const char *)argbuf_alloc->mappedMemory(0);
+        static unsigned madeira_cb_copied, madeira_cb_nomap;
+        if (!src) {
+          if (++madeira_cb_nomap <= 4 || (madeira_cb_nomap & 0xffff) == 0)
+            WARN("[cb-short] madeira-bcd encode: no CPU mapping, copy skipped (#", madeira_cb_nomap, ")");
+        } else if (++madeira_cb_copied <= 4 || (madeira_cb_copied & 0xfffff) == 0) {
+          WARN("[cb-short] madeira-bcd encode: zero-padded copy bound (#", madeira_cb_copied, ", ", pad_bytes, " bytes)");
+        }
+        if (src) {
+          char *dst = getMappedArgumentBuffer<char, stage == PipelineStage::Compute>(pad_off);
+          size_t have = valid_length < pad_bytes ? valid_length : pad_bytes;
+          memcpy(dst, src + argbuf_offset + cbuf.offset, have);
+          memset(dst + have, 0, pad_bytes - have);
+          encoded_buffer[arg.StructurePtrOffset] = getArgumentBufferGpuAddress<stage == PipelineStage::Compute>(
+              getFinalArgumentBufferOffset<stage == PipelineStage::Compute>(pad_off));
+        }
+      }
+#endif
       break;
     }
     default:
@@ -711,7 +786,12 @@ ArgumentEncodingContext::startRenderPass(
   encoder_info->dsv_planar_flags = dsv_planar_flags;
   encoder_info->dsv_readonly_flags = dsv_readonly_flags;
   encoder_info->render_target_count = render_target_count;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+  auto [gpu_buffer_contents, gpu_buffer_, offset, gpu_address_] = queue_.AllocateArgumentBufferGpu(seq_id_, encoder_argbuf_size);
+  encoder_info->allocated_argbuf_gpu_address = gpu_address_;
+#else
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
+#endif
   encoder_info->allocated_argbuf = gpu_buffer_;
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
@@ -733,7 +813,12 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   encoder_info->cmd_head.type = WMTComputeCommandNop;
   encoder_info->cmd_head.next.set(0);
   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
+#if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
+  auto [gpu_buffer_contents, gpu_buffer_, offset, gpu_address_] = queue_.AllocateArgumentBufferGpu(seq_id_, encoder_argbuf_size);
+  encoder_info->allocated_argbuf_gpu_address = gpu_address_;
+#else
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
+#endif
   encoder_info->allocated_argbuf = gpu_buffer_;
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
@@ -866,6 +951,178 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     assert(encoder_index == encoder_count);
   }
 
+  // Madeira diagnostic (C+C text residue, 2026-12-19): the staged-Clear
+  // census came back clean (no overwrite / drain-mismatch / clip) yet
+  // the residue persists, so the fault is at or below this layer.
+  // Sample flushes and dump the encoder sequence with attachment
+  // identity (allocation slot + view key + Metal texture slot),
+  // load/store actions and sizes, once before the optimizer and once
+  // after: a clear that folds, merges or lands on a different texture
+  // than the render that samples the layer is visible by comparing
+  // the two lines, and any flush over the small-flush threshold --
+  // where the coalescer actually runs -- is always counted and
+  // sampled. Remove with the rest of the diagnostic census.
+  static std::atomic<uint64_t> diag_flush_seq{0};
+  static std::atomic<uint64_t> diag_big_flushes{0};
+  static std::atomic<unsigned> diag_max_encoders{0};
+  const uint64_t diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool diag_coalescer = encoder_count > 64;
+  uint64_t diag_big = 0;
+  if (diag_coalescer)
+    diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+  unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
+  while (encoder_count > diag_prev_max &&
+         !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
+  }
+  const bool diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
+                           (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
+  // Slot tables live outside the lambda so the pre and post dumps of
+  // one flush share one identity mapping (a-slot/t-slot numbers are
+  // comparable across the two lines).
+  const void *diag_alloc_slots[64] = {};
+  uint64_t diag_tex_slots[64] = {};
+  auto diag_dump = [&](const char *tag) {
+    if (!diag_sample)
+      return;
+    auto &alloc_slots = diag_alloc_slots;
+    auto &tex_slots = diag_tex_slots;
+    auto alloc_id = [&](const void *p) {
+      for (unsigned i = 0; i < 64; i++) {
+        if (alloc_slots[i] == p)
+          return (int)i;
+        if (!alloc_slots[i]) {
+          alloc_slots[i] = p;
+          return (int)i;
+        }
+      }
+      return -1;
+    };
+    auto tex_id = [&](uint64_t h) {
+      for (unsigned i = 0; i < 64; i++) {
+        if (tex_slots[i] == h)
+          return (int)i;
+        if (!tex_slots[i]) {
+          tex_slots[i] = h;
+          return (int)i;
+        }
+      }
+      return -1;
+    };
+    unsigned n_render = 0, n_clear = 0, n_null = 0, n_other = 0;
+    for (unsigned i = 0; i < encoder_count; i++) {
+      switch (encoders[i]->type) {
+      case EncoderType::Render: ++n_render; break;
+      case EncoderType::Clear: ++n_clear; break;
+      case EncoderType::Null: ++n_null; break;
+      default: ++n_other; break;
+      }
+    }
+    std::string seq;
+    const unsigned shown = encoder_count < 96 ? encoder_count : 96;
+    for (unsigned i = 0; i < shown; i++) {
+      auto *e = encoders[i];
+      switch (e->type) {
+      case EncoderType::Render: {
+        auto *r = static_cast<RenderEncoderData *>(e);
+        seq += str::format(" R", i, ":", r->render_target_width, "x", r->render_target_height);
+        for (unsigned c = 0; c < r->render_target_count && c < 8; c++) {
+          auto &a = r->colors[c];
+          if (!a.attachment)
+            continue;
+          seq += str::format(
+              "[a", alloc_id(a.attachment->allocation), " k", a.attachment->key, " t",
+              tex_id(a.attachment.texture().handle), " L", (unsigned)a.load_action, " S",
+              (unsigned)a.store_action, " lv", a.level, " sl", a.slice, "]"
+          );
+        }
+        if (r->depth.attachment)
+          seq += str::format(
+              "[d a", alloc_id(r->depth.attachment->allocation), " k", r->depth.attachment->key, " t",
+              tex_id(r->depth.attachment.texture().handle), " L", (unsigned)r->depth.load_action, " S",
+              (unsigned)r->depth.store_action, "]"
+          );
+        break;
+      }
+      case EncoderType::Clear: {
+        auto *cl = static_cast<ClearEncoderData *>(e);
+        if (cl->attachment)
+          seq += str::format(
+              " C", i, ":", cl->width, "x", cl->height, "[a", alloc_id(cl->attachment->allocation), " k",
+              cl->attachment->key, " t", tex_id(cl->attachment.texture().handle), " dsv", cl->clear_dsv, " a=",
+              cl->clear_dsv ? 0.0 : cl->color.a, "]"
+          );
+        else
+          seq += str::format(" C", i, ":noatt");
+        break;
+      }
+      case EncoderType::Null:
+        seq += str::format(" N", i);
+        break;
+      case EncoderType::Blit: {
+        // Print each blit command's kind and src/dst texture identity
+        // in the same t-slot space as the render/clear attachments:
+        // whether a blit between two same-RT renders touches the RT,
+        // the texture those renders sample, or neither is exactly
+        // what decides if merging across it was ever safe.
+        auto *b = static_cast<BlitEncoderData *>(e);
+        seq += str::format(" B", i);
+        unsigned n_cmd = 0;
+        for (auto *cmd = static_cast<wmtcmd_base *>(b->cmd_head.next.get()); cmd && n_cmd < 4;
+             cmd = static_cast<wmtcmd_base *>(cmd->next.get()), ++n_cmd) {
+          switch (cmd->type) {
+          case WMTBlitCommandCopyFromTextureToTexture: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_texture_to_texture *>(cmd);
+            seq += str::format("(tt t", tex_id(c->src), ">t", tex_id(c->dst), " ", c->src_size.width, "x",
+                               c->src_size.height, ")");
+            break;
+          }
+          case WMTBlitCommandCopyFromBufferToTexture: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_texture *>(cmd);
+            seq += str::format("(bt >t", tex_id(c->dst), " ", c->size.width, "x", c->size.height, ")");
+            break;
+          }
+          case WMTBlitCommandCopyFromTextureToBuffer: {
+            auto *c = reinterpret_cast<wmtcmd_blit_copy_from_texture_to_buffer *>(cmd);
+            seq += str::format("(tb t", tex_id(c->src), "> ", c->size.width, "x", c->size.height, ")");
+            break;
+          }
+          case WMTBlitCommandGenerateMipmaps: {
+            auto *c = reinterpret_cast<wmtcmd_blit_generate_mipmaps *>(cmd);
+            seq += str::format("(mip t", tex_id(c->texture), ")");
+            break;
+          }
+          case WMTBlitCommandOptimizeContentsForGPUAccess: {
+            auto *c = reinterpret_cast<wmtcmd_blit_optimize_contents *>(cmd);
+            seq += str::format("(opt t", tex_id(c->texture), ")");
+            break;
+          }
+          default:
+            seq += str::format("(k", cmd->type, ")");
+            break;
+          }
+        }
+        break;
+      }
+      case EncoderType::Present:
+        seq += str::format(" P", i);
+        break;
+      case EncoderType::Compute:
+        seq += str::format(" X", i);
+        break;
+      default:
+        seq += str::format(" O", i, ":", (unsigned)e->type);
+        break;
+      }
+    }
+    Logger::warn(str::format(
+        "[enc-probe] ", tag, " seq=", diag_seq, " encoders=", encoder_count, " coalescer=", diag_coalescer ? 1 : 0,
+        " bigFlushes=", diag_big, " maxEncoders=", diag_max_encoders.load(std::memory_order_relaxed),
+        " render=", n_render, " clear=", n_clear, " null=", n_null, " other=", n_other,
+        shown < encoder_count ? " truncated" : "", seq
+    ));
+  };
+  diag_dump("pre");
+
   if (encoder_count > 1) {
     unsigned j, i;
     for (j = encoder_count - 2; j != ~0u; j--) {
@@ -879,6 +1136,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
     }
   }
+
+  diag_dump("post");
 
   std::unique_ptr<VisibilityResultReadback> visibility_readback {};
 
@@ -1156,8 +1415,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           info.colors[0].texture = data->attachment.texture();
           info.colors[0].load_action = WMTLoadActionClear;
           info.colors[0].store_action = WMTStoreActionStore;
+          info.render_target_width = data->width;
+          info.render_target_height = data->height;
         }
         info.render_target_array_length = data->array_length;
+        // InitializeRenderPassInfo memsets this to 0 and Metal's
+        // defaultRasterSampleCount must be a valid sample count;
+        // a standalone clear pass (no fold) otherwise encodes with
+        // an invalid raster sample count.
+        info.default_raster_sample_count = 1;
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         encoder.endEncoding();
@@ -1415,14 +1681,21 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         break;
 
       if (clear->clear_dsv) {
+        // Only consume a clear aspect that actually folds. The old
+        // shape cleared the bit (and destroyed the encoder below)
+        // even when the attachment load was not Load, silently
+        // eating the clear: the attachment kept its stale depth /
+        // stencil and no standalone clear pass ever ran. An
+        // unfolded aspect stays on the clear encoder, which then
+        // encodes as its own clear pass in arrival order.
         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
             depth_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
+            clear->clear_dsv &= ~1;
           }
-          clear->clear_dsv &= ~1;
         }
         if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
           if (stencil_attachment->load_action == WMTLoadActionLoad) {
@@ -1430,8 +1703,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             stencil_attachment->load_action = WMTLoadActionClear;
             stencil_attachment->store_action = WMTStoreActionStore;
             render->tex_write.merge(clear->tex_write);
+            clear->clear_dsv &= ~2;
           }
-          clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
           currentFrameStatistics().clear_pass_optimized++;
@@ -1442,17 +1715,28 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
       } else {
         if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+          // Same eaten-clear guard as the depth/stencil arm: only
+          // destroy the clear encoder when it really folded into
+          // the load action. A non-Load attachment (an earlier
+          // folded clear, a DontCare load) must not swallow this
+          // clear; leaving the encoder in place encodes it as a
+          // standalone clear pass ahead of the render.
           if (attachment->load_action == WMTLoadActionLoad) {
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
             if (attachment->store_action != WMTStoreActionDontCare)
               render->tex_write.merge(clear->tex_write);
-          }
 
-          currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+            currentFrameStatistics().clear_pass_optimized++;
+            clear->~ClearEncoderData();
+            clear->next = nullptr;
+            clear->type = EncoderType::Null;
+            return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+          }
+          static std::atomic<uint64_t> unfolded{0};
+          const auto total = unfolded.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (total <= 4 || !(total % 4096))
+            Logger::warn(str::format("[clr-opt] clear kept standalone (load not Load) n=", total));
           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       }
@@ -1608,6 +1892,14 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
+  // The surviving pass keeps r1's extent and raster sample count;
+  // merging a differently-sized or differently-sampled r0 into it
+  // would draw r0's commands at r1's pass geometry.
+  if (r0->render_target_width != r1->render_target_width ||
+      r0->render_target_height != r1->render_target_height)
+    return false;
+  if (r0->default_raster_sample_count != r1->default_raster_sample_count)
+    return false;
   /**
   In case two encoder has different argument buffer
   It can be further optimized by inserting extra setBuffer() calls
@@ -1617,6 +1909,10 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
+      return false;
+    // Same texture, different subresource is a different pass:
+    // merging would draw both into r1's level/slice.
+    if (r0->depth.level != r1->depth.level || r0->depth.slice != r1->depth.slice)
       return false;
     if (r0->dsv_readonly_flags & 1) {
       if (r1->depth.load_action == WMTLoadActionClear)
@@ -1630,6 +1926,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   }
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
+      return false;
+    if (r0->stencil.level != r1->stencil.level || r0->stencil.slice != r1->stencil.slice)
       return false;
     if (r0->dsv_readonly_flags & 2) {
       if (r1->stencil.load_action == WMTLoadActionClear)
@@ -1646,6 +1944,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     auto &a1 = r1->colors[i];
     if (a0.attachment != a1.attachment)
       return false;
+    if (a0.level != a1.level || a0.slice != a1.slice)
+      return false;
     if (a0.depth_plane != a1.depth_plane)
       return false;
     if (!a0.attachment)
@@ -1653,6 +1953,18 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     if (a0.store_action != WMTStoreActionStore)
       return false;
     if (a1.load_action != WMTLoadActionLoad)
+      return false;
+    // The merge copies only load_action/clear_color into a1, so a1's
+    // store and resolve target are what the merged pass actually
+    // does: a DontCare store would discard both renders, and a
+    // resolve attachment present on only one side would resolve
+    // (or fail to resolve) the wrong contents.
+    if (a1.store_action != WMTStoreActionStore)
+      return false;
+    if (a0.resolve_attachment != a1.resolve_attachment)
+      return false;
+    if (a0.resolve_level != a1.resolve_level || a0.resolve_slice != a1.resolve_slice ||
+        a0.resolve_depth_plane != a1.resolve_depth_plane)
       return false;
   }
   return true;

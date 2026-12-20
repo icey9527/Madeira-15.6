@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "d3d9_swapchain.hpp"
 #include "d3d9_guest_alloc.hpp"
 #include <version.h>
@@ -225,6 +226,16 @@ layerDrawableExtent(
     wsi::getWindowSize(hWindow, &win_w, &win_h);
   out_w = win_w > 0 ? (double)win_w * current.contents_scale : (double)params.BackBufferWidth;
   out_h = win_h > 0 ? (double)win_h * current.contents_scale : (double)params.BackBufferHeight;
+  // Never present-DOWNSCALE below the backbuffer (PAL4: 1024x768 frame
+  // into an 800x600 drawable, then the compositor upscales the result --
+  // detail is destroyed twice). Floor each axis at the backbuffer extent
+  // so the present is at worst 1:1 and Core Animation does the single
+  // final scale to the view. A window larger than the backbuffer still
+  // wins per axis, keeping windowed upscaling in the present pass.
+  if (out_w < (double)params.BackBufferWidth)
+    out_w = (double)params.BackBufferWidth;
+  if (out_h < (double)params.BackBufferHeight)
+    out_h = (double)params.BackBufferHeight;
   // Deduped to one line per distinct extent decision. This runs per Present, so
   // the dedupe is what makes it affordable, and it is also what makes it worth
   // reading: a stable configuration emits a line per mode change, while an
@@ -294,8 +305,21 @@ applyLayerExtent(
       layerColorSpace(params.BackBufferFormat), out_w, out_h, /*sample_count=*/1
   );
 
+  // changeLayerProperties applies setProps synchronously, so this
+  // readback is the layer's real extent, not the pre-request seed. If it
+  // still differs, ask once more before believing it: a one-shot stale
+  // readback must never be adopted and written back over the request
+  // (that adoption is what pinned PAL4 at the 800x600 seed). Only a
+  // size the layer keeps after the retry is a genuine host pin.
   WMTLayerProps realized{};
   layer.getProps(realized);
+  if ((double)realized.drawable_width != out_w || (double)realized.drawable_height != out_h) {
+    presenter->changeLayerProperties(
+        D3DFormatToMetal(params.BackBufferFormat, D3D9FormatUsage::RenderTarget),
+        layerColorSpace(params.BackBufferFormat), out_w, out_h, /*sample_count=*/1
+    );
+    layer.getProps(realized);
+  }
   const double got_w = (double)realized.drawable_width;
   const double got_h = (double)realized.drawable_height;
   if (got_w <= 0.0 || got_h <= 0.0)
@@ -469,6 +493,7 @@ MTLD3D9SwapChain::buildBackBuffer() {
   // content-rotation scratch is extent/format-bound the same way; drop it so
   // the first multi-backbuffer Present rebuilds it against the new backbuffer.
   m_frontCanvas = nullptr;
+  m_frontSnapshot = nullptr;
   m_rotationScratch = nullptr;
   const UINT count = std::max<UINT>(1u, m_params.BackBufferCount);
 
@@ -591,6 +616,7 @@ MTLD3D9SwapChain::ResetForDeviceReset(const D3DPRESENT_PARAMETERS &params, HWND 
     old_bb->detachContainer();
   m_backBuffers.clear();
   m_frontCanvas = nullptr;
+  m_frontSnapshot = nullptr;
   // Same extent/format binding as m_frontCanvas: drop the rotation scratch so a
   // post-Reset multi-backbuffer Present re-materialises it at the new extent.
   m_rotationScratch = nullptr;
@@ -885,9 +911,18 @@ MTLD3D9SwapChain::Present(
   // them through its front-buffer blit, DXVK through its present region).
   const uint32_t bb_w = m_params.BackBufferWidth;
   const uint32_t bb_h = m_params.BackBufferHeight;
+  if (m_presentationCount == 0) {
+    Logger::warn(str::format(
+        "d9 swap params: count=", m_backBuffers.size(),
+        " swapEffect=", (uint32_t)m_params.SwapEffect,
+        " msaaType=", (uint32_t)m_params.MultiSampleType,
+        " size=", bb_w, "x", bb_h
+    ));
+  }
   bool canvas_seed = false;
-  if (m_params.SwapEffect == D3DSWAPEFFECT_COPY && (pSourceRect || pDestRect) && m_frontCanvas == nullptr &&
-      m_resolveTarget == nullptr) {
+  if (m_params.SwapEffect == D3DSWAPEFFECT_COPY &&
+      (pSourceRect || pDestRect || m_backBuffers.size() == 1) &&
+      m_frontCanvas == nullptr && m_resolveTarget == nullptr) {
     WMTTextureInfo cinfo = {};
     D3DSURFACE_DESC cdesc;
     backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);
@@ -895,6 +930,16 @@ MTLD3D9SwapChain::Present(
     // Seed the whole canvas from the current backbuffer so the area the
     // first rect leaves uncovered shows the frame the app already drew.
     canvas_seed = m_frontCanvas != nullptr;
+  }
+  if (m_backBuffers.size() == 1 && m_params.SwapEffect != D3DSWAPEFFECT_COPY && m_frontCanvas == nullptr &&
+      m_frontSnapshot == nullptr) {
+    const char *snap_env = std::getenv("MADEIRA_D3D9_FRONT_SNAPSHOT");
+    if (m_frontSnapshotArmed || (snap_env && snap_env[0] == '1')) {
+      WMTTextureInfo cinfo = {};
+      D3DSURFACE_DESC cdesc;
+      backBufferDescriptors(m_params, /*sampleCount=*/1, cinfo, cdesc);
+      m_frontSnapshot = buildResolveTarget(m_device, cinfo);
+    }
   }
   // Clamp the rects to the backbuffer/canvas extent; wined3d clips the
   // same way rather than rejecting. Null means the full extent.
@@ -923,6 +968,72 @@ MTLD3D9SwapChain::Present(
   // consumed, so a frame that clears and presents still gets the wipe.
   m_device->FlushDrawBatch();
   m_device->flushOpenWork();
+  // PAL4 draws into its own RT0 and never copies to bb0; Present reads
+  // bb0. Copy the frame's RT0 into bb0 before present. The source is
+  // the last RT0 actually drawn to / colour-cleared this frame, NOT
+  // whatever is bound now: after entering gameplay PAL4's picture froze
+  // on the loading screen while presents kept running, consistent with
+  // bb0 being restored (or another surface bound, or the RT resized)
+  // between the draw and Present, which the old bound-and-same-size
+  // gate silently skipped. Only when nothing was drawn/cleared this
+  // frame do we fall back to the bound RT0 (for frames composed purely
+  // by blits). Either way the source must match the backbuffer size
+  // exactly -- never scaled: PAL4 touches small RTs (32x32/64x64)
+  // after drawing its full-size frame, and copying one of those up to
+  // the whole backbuffer was the large-block blur. The recording side
+  // already ignores small RTs (isBackBufferSizedRt0), so the drawn
+  // record stays the full-size frame; the size check here also covers
+  // the bound fallback and any additional chain whose backbuffer
+  // differs from the implicit one the record was gated against.
+  if (!m_backBuffers.empty()) {
+    IDirect3DSurface9 *drawn_rt0 = m_device->lastDrawnRt0();
+    IDirect3DSurface9 *bound_rt0 = m_device->boundRt0();
+    IDirect3DSurface9 *bb0 = m_backBuffers[0].ptr();
+    auto full_size_desc = [bb_w, bb_h](IDirect3DSurface9 *rt, D3DSURFACE_DESC &desc) {
+      return rt && SUCCEEDED(rt->GetDesc(&desc)) && desc.Width == bb_w && desc.Height == bb_h;
+    };
+    D3DSURFACE_DESC drawn_desc = {}, bound_desc = {};
+    const bool drawn_full = full_size_desc(drawn_rt0, drawn_desc);
+    const bool bound_full = full_size_desc(bound_rt0, bound_desc);
+    IDirect3DSurface9 *src_rt0 = drawn_full ? drawn_rt0 : (bound_full ? bound_rt0 : nullptr);
+    // PAL4 gameplay: scene drawn into a small RT under a full viewport,
+    // full record stale (loading frame). Scale the live small RT up
+    // (linear) instead of replaying the stale full frame; as soon as
+    // the full RT is written again it takes over.
+    IDirect3DSurface9 *small_rt0 = m_device->lastSmallFrameRt0();
+    const uint32_t diag_now = pal4_diag_frame_counter().load(std::memory_order_relaxed);
+    const bool full_stale = diag_now > m_device->fullFrameWriteStamp() + 2;
+    const bool small_live = small_rt0 && small_rt0 != bb0 &&
+                            diag_now <= m_device->smallFrameWriteStamp() + 2;
+    const bool use_small = full_stale && small_live;
+    if (use_small)
+      src_rt0 = small_rt0;
+    const bool src_is_drawn = src_rt0 != nullptr && src_rt0 == drawn_rt0;
+    D3DSURFACE_DESC rt_desc = src_is_drawn ? drawn_desc : bound_desc;
+    if (use_small)
+      src_rt0->GetDesc(&rt_desc);
+    const bool have_desc = src_rt0 != nullptr;
+    const bool do_copy = have_desc && src_rt0 != bb0;
+    if (do_copy) {
+      // Save/restore the frame record around our own replay copy: the
+      // public StretchRect notes dst=bb0 as an app takeover and clears
+      // the record, so the next gameplay Present (only small RTs
+      // drawn, nothing re-records) found src=none and froze on the
+      // loading frame. Restoring keeps the record persistent; a
+      // genuine app draw/clear/blit into bb0 still drops it.
+      IDirect3DSurface9 *saved_drawn_rt0 = drawn_rt0;
+      const uint32_t saved_full_stamp = m_device->fullFrameWriteStamp();
+      (void)m_device->StretchRect(src_rt0, nullptr, bb0, nullptr,
+                                  use_small ? D3DTEXF_LINEAR : D3DTEXF_NONE);
+      m_device->restoreLastDrawnRt0(saved_drawn_rt0, saved_full_stamp);
+      m_device->FlushDrawBatch();
+      m_device->flushOpenWork();
+    }
+    // The record persists across Presents (see lastDrawnRt0): PAL4
+    // gameplay presents with only small RTs drawn/bound between
+    // full-size frame updates, and consuming it froze the picture.
+  }
+  pal4_diag_advance_frame();
   // Present hDestWindowOverride: retarget this frame to the override
   // window's presenter (created on first use), leaving the device
   // window's chain state untouched. wined3d hands the override window to
@@ -1006,6 +1117,8 @@ MTLD3D9SwapChain::Present(
   // function returns. d3d11_swapchain.cpp is the literal model.
   auto state = active_presenter->synchronizeLayerProperties();
 
+  // Final present geometry, once per 180-Present diag window (plus the
+  // first Present): the layer's REAL drawableSize after every extent
   // d3d11_swapchain.cpp is the literal model: chunk->emitcc with
   // ctx.present(backbuffer Rc<>, presenter, vsync_duration, metadata).
   // The chunk runs on the encode thread: ArgumentEncodingContext's
@@ -1058,6 +1171,7 @@ MTLD3D9SwapChain::Present(
   auto bb_dxmt = m_backBuffers[0]->dxmtTexture();
   Rc<dxmt::Texture> resolve_target = m_resolveTarget;
   Rc<dxmt::Texture> canvas = m_frontCanvas;
+  Rc<dxmt::Texture> front_snapshot = m_frontSnapshot;
   if (d9PresentDbgEnabled()) {
     const char *path = (bb_dxmt->sampleCount() > 1 && resolve_target != nullptr) ? "resolve"
                        : (canvas != nullptr)                                     ? "canvas"
@@ -1104,7 +1218,8 @@ MTLD3D9SwapChain::Present(
   }
   Rc<Presenter> presenter = std::move(active_presenter);
   chunk->emitcc([backbuffer = std::move(bb_dxmt), resolve_target = std::move(resolve_target),
-                 canvas = std::move(canvas), canvas_seed, canvas_rect_blit, rect_src_origin, rect_src_size,
+                 canvas = std::move(canvas), front_snapshot = std::move(front_snapshot), canvas_seed,
+                 canvas_rect_blit, rect_src_origin, rect_src_size,
                  rect_dst_origin, rect_dst_size, presenter = std::move(presenter), vsync_duration, bb_w, bb_h,
                  rotation_textures = std::move(rotation_textures), rotation_scratch = std::move(rotation_scratch),
                  state = std::move(state)](ArgumentEncodingContext &ctx) mutable {
@@ -1122,6 +1237,13 @@ MTLD3D9SwapChain::Present(
           backbuffer, backbuffer->fullView, resolve_target, resolve_target->fullView, ResolveTextureMode::Average,
           WMTScissorRect{0, 0, bb_w, bb_h}, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
       );
+      if (front_snapshot != nullptr) {
+        ctx.stretch_blit_cmd.blit(
+            resolve_target, resolve_target->fullView, front_snapshot, front_snapshot->fullView,
+            StretchBlitContext::Filter::Point, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1},
+            WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
+        );
+      }
       ctx.present(resolve_target, presenter, vsync_duration, state.metadata);
     } else if (canvas != nullptr) {
       // COPY front canvas: composite this present's contribution, then blit
@@ -1141,6 +1263,13 @@ MTLD3D9SwapChain::Present(
         );
       ctx.present(canvas, presenter, vsync_duration, state.metadata);
     } else {
+      if (front_snapshot != nullptr) {
+        ctx.stretch_blit_cmd.blit(
+            backbuffer, backbuffer->fullView, front_snapshot, front_snapshot->fullView,
+            StretchBlitContext::Filter::Point, WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1},
+            WMTOrigin{0, 0, 0}, WMTSize{bb_w, bb_h, 1}
+        );
+      }
       ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
     }
     // Advance the flip chain's backbuffer CONTENT one slot, after this present has

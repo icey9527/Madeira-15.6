@@ -54,6 +54,10 @@ void wine_log_set_file(const char *path)
     pthread_mutex_lock(&g_wine_log_mutex);
     if (g_wine_log_file) fclose(g_wine_log_file);
     g_wine_log_file = fopen(path, "a");
+    /* Buffered with a time-bounded flush in wine_log_write: the old
+     * fflush after every line made each diagnostic a synchronous
+     * write syscall (plus flash wear) on whichever thread logged. */
+    if (g_wine_log_file) setvbuf(g_wine_log_file, NULL, _IOFBF, 65536);
     pthread_mutex_unlock(&g_wine_log_mutex);
 }
 
@@ -80,7 +84,15 @@ static void wine_log_write(const char *fmt, ...)
         localtime_r(&tv.tv_sec, &tm);
         fprintf(g_wine_log_file, "[%02d:%02d:%02d.%03d] %s\n",
                 tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec/1000), buf);
-        fflush(g_wine_log_file);
+        /* Flush at most ~4x/s; the buffer also flushes itself when
+         * full. A pulled log can lag the last <250 ms of lines --
+         * the dprintf copy above is already in the same file. */
+        static struct timeval last_flush;
+        if (tv.tv_sec != last_flush.tv_sec ||
+            tv.tv_usec - last_flush.tv_usec >= 250000) {
+            fflush(g_wine_log_file);
+            last_flush = tv;
+        }
     }
     pthread_mutex_unlock(&g_wine_log_mutex);
 }
@@ -6801,6 +6813,50 @@ void server_init_process_done(void)
 
     assert( !status );
 #ifdef WINE_IOS
+    /* #82 diagnostic ONLY (no behaviour change): the child-installer skip
+     * (ce0e004 + 989433b) was removed by b8e65e8 on 2026-12-13 with no
+     * reason recorded, so it must not be restored blind. Log when a known
+     * runtime installer process actually starts, with the current
+     * MADEIRA_DOCK_INSTALLERS value, so the next PUKEY log proves whether
+     * the installer reaches init_process_done and under which setting.
+     * One line per installer process; nothing is terminated or skipped.
+     * The image name comes from this process's PEB (the main_argc/main_argv
+     * globals of upstream loader.c do not exist in this tree). */
+    {
+        TEB *teb_self = NtCurrentTeb();
+        RTL_USER_PROCESS_PARAMETERS *pp =
+            teb_self && teb_self->Peb ? teb_self->Peb->ProcessParameters : NULL;
+        const WCHAR *path = pp ? pp->ImagePathName.Buffer : NULL;
+        if (path)
+        {
+            static const char *const installers[] = {
+                "vcredist", "vc_redist", "ueprereqsetup", "dxsetup.exe"
+            };
+            size_t len = pp->ImagePathName.Length / sizeof(WCHAR), base = 0, k;
+            char name[64];
+            for (k = 0; k < len; k++) if (path[k] == '\\' || path[k] == '/') base = k + 1;
+            for (k = 0; base + k < len && k < sizeof(name) - 1; k++)
+            {
+                WCHAR c = path[base + k];
+                name[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (c < 128 ? (char)c : '?');
+            }
+            name[k] = 0;
+            for (k = 0; k < sizeof(installers) / sizeof(installers[0]); k++)
+            {
+                size_t m = strlen( installers[k] );
+                /* prefix match for the versioned names, exact for dxsetup.exe (last entry) */
+                if (!strncmp( name, installers[k], m ) &&
+                    (k + 1 < sizeof(installers) / sizeof(installers[0]) || !name[m]))
+                {
+                    const char *dock_inst = getenv( "MADEIRA_DOCK_INSTALLERS" );
+                    dprintf( STDERR_FILENO,
+                             "[dock-installers] #82 installer process started: %s (MADEIRA_DOCK_INSTALLERS=%s, diagnostic only, not skipped)\n",
+                             name, dock_inst ? dock_inst : "(unset)" );
+                    break;
+                }
+            }
+        }
+    }
     /* A child created with CREATE_SUSPENDED waits in init_syscall_frame's
      * wait_suspend() until its parent resumes it, as on Windows. Chromium's
      * sandbox broker (GMod's CEF helpers) sets the target up while it is paused

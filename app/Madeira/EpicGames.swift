@@ -85,8 +85,8 @@ struct EpicGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if epic.signedIn && !epic.refreshing && others.isEmpty && search.isEmpty {
-                    Text(epic.libraryUpdated == nil ? "Pull down to load your Epic Games library."
-                         : "No Windows games were found in this Epic Games library.").foregroundStyle(.secondary)
+                    Text(epic.libraryUpdated == nil ? L("Pull down to load your Epic Games library.")
+                         : L("No Windows games were found in this Epic Games library.")).foregroundStyle(.secondary)
                 }
                 if epic.signedIn && !others.isEmpty {
                     Button {
@@ -100,7 +100,7 @@ struct EpicGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -246,23 +246,23 @@ struct EpicGameCell: View {
         if let download {
             badge(state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: epic.updateAvailable(item.id) ? "Update" : nil).foregroundStyle(.secondary)
+            LibraryBadges(entry: entry, note: epic.updateAvailable(item.id) ? L("Update") : nil).foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge("Not installed")
+            badge(L("Not installed"))
         }
     }
 
     private func state(_ download: EpicLibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .verifying ? "Checking files" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .verifying ? L("Checking files") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -302,20 +302,20 @@ struct EpicDownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting to start…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting to start…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return "Preparing download…"
-            case .verifying: return "Checking installed files… \(Int(p.fraction * 100))%"
-            case .finishing: return "Finishing…"
+            case .preparing: return L("Preparing download…")
+            case .verifying: return String(format: L("Checking installed files… %@"), "\(Int(p.fraction * 100))%")
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(epicBytes(p.doneBytes)) of \(epicBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), epicBytes(p.doneBytes), epicBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(epicBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -373,7 +373,7 @@ struct EpicGameSheet: View {
             .task(id: epic.downloads[appName]?.state) {
                 freeSpace = EpicDownloader.freeSpace(at: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             }
-            .confirmationDialog(epic.installed[appName] == nil ? "Cancel this download? Downloaded files are deleted." : "Stop this download?",
+            .confirmationDialog(epic.installed[appName] == nil ? L("Cancel this download? Downloaded files are deleted.") : L("Stop this download?"),
                                 isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) { epic.cancel(appName) }
                 Button("Keep downloading", role: .cancel) {}
@@ -400,7 +400,7 @@ struct EpicGameSheet: View {
             }.buttonStyle(.borderedProminent)
         } else if item.owned != nil {
             Button { epic.install(appName) } label: {
-                steamActionLabel(epic.hasPartialDownload(appName) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(epic.hasPartialDownload(appName) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!epic.signedIn)
         }
     }
@@ -485,7 +485,7 @@ struct EpicSettingsSection: View {
     var body: some View {
         Section {
             if epic.signedIn {
-                LabeledContent15("Signed in as", value: epic.accountName ?? "Epic Games account")
+                LabeledContent15("Signed in as", value: epic.accountName ?? L("Epic Games account"))
                 EpicCloudSettingRows()
                 Button("Sign out of Epic Games", role: .destructive) { confirmSignOut = true }
             } else {
@@ -522,7 +522,7 @@ struct EpicSignInView: View {
             Group {
                 if epic.signedIn {
                     Form {
-                        LabeledContent15("Signed in as", value: epic.accountName ?? "Epic Games account")
+                        LabeledContent15("Signed in as", value: epic.accountName ?? L("Epic Games account"))
                         Button("Sign out", role: .destructive) { epic.signOut() }
                     }
                 } else {
@@ -568,7 +568,7 @@ struct EpicSignInView: View {
         guard !busy else { return }
         guard let code = EpicAPI.authorizationCode(in: text) else {
             failure = EpicAPI.correctiveAction(in: text).map(EpicAPI.correctiveMessage)
-                ?? "This is not an Epic sign-in code. Copy the text Epic shows after you sign in."
+                ?? L("This is not an Epic sign-in code. Copy the text Epic shows after you sign in.")
             return
         }
         busy = true

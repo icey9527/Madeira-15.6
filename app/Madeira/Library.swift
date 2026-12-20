@@ -379,7 +379,7 @@ struct LibraryEntry: Codable, Identifiable {
     /// ml1163: a .bat or .cmd target runs through cmd.exe. For "The game" (a Steam
     /// game started as its own program) the target is that program.
     var isBatch: Bool {
-        let path = launchRelativePath.lowercased()
+        let path = baseLaunchRelativePath.lowercased()
         return path.hasSuffix(".bat") || path.hasSuffix(".cmd")
     }
     /// ml1163's launch options apply to what the library starts itself: a game you
@@ -395,6 +395,14 @@ struct LibraryEntry: Codable, Identifiable {
         let own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
         guard epicAppName != nil, let transient = Self.transientArguments(for: id), !transient.isEmpty else { return own }
         return own.isEmpty ? transient : transient + " " + own
+    }
+    private func launchProgramArguments(ueProjectArg: String?) -> String {
+        var own = programArguments
+        if let project = ueProjectArg,
+           !own.split(whereSeparator: \.isWhitespace).contains(where: { $0.caseInsensitiveCompare(project) == .orderedSame }) {
+            own = own.isEmpty ? project : project + " " + own
+        }
+        return own
     }
     /// Arguments for the launch being prepared only (an Epic game's one-use sign-in
     /// code): never part of the saved entry. ContentView sets them before the launch;
@@ -429,7 +437,7 @@ struct LibraryEntry: Codable, Identifiable {
     var launchDirectory: String {
         let chosen = (workingDirectory ?? "").trimmingCharacters(in: .whitespaces)
         if !chosen.isEmpty { return chosen }
-        return steamWorkingWindowsPath ?? Self.folder(of: launchWindowsPath)
+        return steamWorkingWindowsPath ?? Self.folder(of: resolvedLaunchTarget.windowsPath)
     }
     /// C:\a\b\x.exe -> C:\a\b (C:\ for a file in the root).
     static func folder(of windowsPath: String) -> String {
@@ -471,9 +479,10 @@ struct LibraryEntry: Codable, Identifiable {
             for _ in 0..<expansions { text = text.replacingOccurrences(of: "%", with: "%%") }
             return text
         }
+        let targetInfo = resolvedLaunchTarget
         let expansions = isBatch ? 2 : 1   // the program's line: CALL for a .bat
-        let extra = batchText(programArguments.trimmingCharacters(in: .whitespaces), expansions: expansions)
-        let target = quoted(batchText(launchWindowsPath, expansions: expansions))
+        let extra = batchText(launchProgramArguments(ueProjectArg: targetInfo.projectArg).trimmingCharacters(in: .whitespaces), expansions: expansions)
+        let target = quoted(batchText(targetInfo.windowsPath, expansions: expansions))
         let run = isBatch ? "call \(target)" : "start \"\" \(target)"
         let lines: [String] = [
             "@echo off",
@@ -500,8 +509,9 @@ struct LibraryEntry: Codable, Identifiable {
     /// "<parent>" "<program>" args, in the Wine desktop or directly.
     private func launchCommand(parent: String?) -> (exe: String, args: String) {
         func quoted(_ s: String) -> String { "\"\(s)\"" }
-        var path = launchWindowsPath
-        var extra = programArguments.trimmingCharacters(in: .whitespaces)
+        let targetInfo = resolvedLaunchTarget
+        var path = targetInfo.windowsPath
+        var extra = launchProgramArguments(ueProjectArg: targetInfo.projectArg).trimmingCharacters(in: .whitespaces)
         var batch = isBatch
         if servicesScript != nil { path = servicesScriptPath; extra = ""; batch = true }
         func withExtra(_ s: String) -> String { extra.isEmpty ? s : s + " " + extra }
@@ -512,7 +522,29 @@ struct LibraryEntry: Codable, Identifiable {
         }
         if batch { return ("C:\\windows\\system32\\cmd.exe", withExtra("/c \(quoted(path))")) }
         if let parent { return (parent, withExtra(quoted(path))) }
-        return (path, programArguments)   // upstream's direct launch, arguments verbatim
+        return (path, launchProgramArguments(ueProjectArg: targetInfo.projectArg))   // upstream's direct launch, arguments verbatim
+    }
+    /// ml2320: an Epic game's x64 program starts as the child of a process with the Epic client's
+    /// name (build/epic-parent), as it does under the Epic client on Windows. A publisher's launcher
+    /// that did not find that process treated the Epic copy as not owned and offered it for sale.
+    /// nil for any other entry, a batch, a 32-bit program, a build without the program, or with
+    /// env.MADEIRA_EPIC_LAUNCHER_PARENT=0.
+    var epicParent: String? {
+        guard epicAppName != nil, !isBatch, servicesScript == nil,
+              MadeiraConfig.get("env.MADEIRA_EPIC_LAUNCHER_PARENT") != "0",
+              Bundle.main.url(forResource: "EpicGamesLauncher", withExtension: "exe", subdirectory: "arm64ec-windows") != nil,
+              let url = Self.hostURL(ofWindowsPath: resolvedLaunchTarget.windowsPath), Self.peMachine(url) == 0x8664 else { return nil }
+        return "C:\\windows\\system32\\EpicGamesLauncher.exe"
+    }
+    /// The PE machine of an executable (0x14c: 32-bit x86, 0x8664: x64), nil when unreadable.
+    static func peMachine(_ url: URL) -> Int? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        guard let dos = try? h.read(upToCount: 64), dos.count == 64, dos[0] == 0x4d, dos[1] == 0x5a else { return nil }
+        let offset = (0..<4).reduce(UInt64(0)) { $0 | (UInt64(dos[60 + $1]) << ($1 * 8)) }
+        guard offset >= 64, offset < 16 * 1024 * 1024, (try? h.seek(toOffset: offset)) != nil,
+              let pe = try? h.read(upToCount: 6), pe.count == 6, Array(pe.prefix(4)) == [0x50, 0x45, 0, 0] else { return nil }
+        return Int(pe[4]) | Int(pe[5]) << 8
     }
     /// ml2320: an Epic game's x64 program starts as the child of a process with the Epic client's
     /// name (build/epic-parent), as it does under the Epic client on Windows. A publisher's launcher
@@ -553,7 +585,7 @@ struct LibraryEntry: Codable, Identifiable {
     var startsSteamGameDirectly: Bool { steamAppID != nil && steamStart == "game" }
     /// What a launch starts, relative to drive_c: "The game"'s program inside the
     /// install folder, else `relativePath`.
-    var launchRelativePath: String {
+    private var baseLaunchRelativePath: String {
         if let app = epicAppName, epicAntiCheatOff != false, let program = Self.epicAntiCheatOffProgram[app] {
             // The program next to the one Epic names (Rocket League: Launcher.exe -> RocketLeague.exe).
             let folder = relativePath.split(separator: "/").dropLast().joined(separator: "/")
@@ -562,6 +594,73 @@ struct LibraryEntry: Codable, Identifiable {
         guard startsSteamGameDirectly, let program = steamProgram, !program.isEmpty else { return relativePath }
         return relativePath + "/" + program
     }
+    private static var ueRedirectCache: [String: (relativePath: String, projectArg: String?)?] = [:]
+
+    /// UE4/UE5 packaged games ship a small outer BootstrapPackagedGame stub (<Game>.exe) that
+    /// checks VC++ redistributables (often ARM64 on Windows-on-ARM builds) before spawning
+    /// <Project>/Binaries/Win64/<Name>-Win64-Shipping.exe. Launching the x64 shipping binary
+    /// directly bypasses the bootstrapper dialog and keeps the session in ARM64EC mode.
+    /// env.MADEIRA_UE_SKIP_BOOTSTRAP = 0 disables this redirect.
+    private var ueShippingRedirect: (relativePath: String, projectArg: String?)? {
+        guard desktop != true, MadeiraConfig.get("env.MADEIRA_UE_SKIP_BOOTSTRAP") != "0" else { return nil }
+        let baseRel = baseLaunchRelativePath
+        let cacheKey = "\(id.uuidString)|\(baseRel)"
+        if let cached = Self.ueRedirectCache[cacheKey] { return cached }
+        let lower = baseRel.lowercased()
+        guard lower.hasSuffix(".exe"), !lower.hasSuffix("-win64-shipping.exe") else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
+        let exeURL = Self.hostDrive.appendingPathComponent(baseRel)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: exeURL.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0, size < 8 * 1024 * 1024 else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
+        let rootURL = exeURL.deletingLastPathComponent()
+        let parentRel = baseRel.split(separator: "/").dropLast().joined(separator: "/")
+        let exeStem = exeURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        guard let subs = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
+        var matches: [(sub: String, exe: URL, stem: String)] = []
+        for subURL in subs {
+            guard (try? subURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let win64 = subURL.appendingPathComponent("Binaries/Win64", isDirectory: true)
+            guard let files = try? fm.contentsOfDirectory(at: win64, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for file in files {
+                let name = file.lastPathComponent
+                guard name.lowercased().hasSuffix("-win64-shipping.exe"), Self.peMachine(file) == 0x8664 else { continue }
+                let stem = String(name.dropLast("-Win64-Shipping.exe".count))
+                matches.append((subURL.lastPathComponent, file, stem))
+            }
+        }
+        guard !matches.isEmpty else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
+        let chosen: (sub: String, exe: URL, stem: String)? =
+            matches.first { $0.stem.caseInsensitiveCompare(exeStem) == .orderedSame } ?? (matches.count == 1 ? matches[0] : nil)
+        guard let hit = chosen else {
+            Self.ueRedirectCache[cacheKey] = Optional<(relativePath: String, projectArg: String?)>.none
+            return nil
+        }
+        let relSuffix = "\(hit.sub)/Binaries/Win64/\(hit.exe.lastPathComponent)"
+        let rel = parentRel.isEmpty ? relSuffix : "\(parentRel)/\(relSuffix)"
+        let projectArg = hit.stem.caseInsensitiveCompare(hit.sub) == .orderedSame ? nil : hit.sub
+        let result = (rel, projectArg)
+        Self.ueRedirectCache[cacheKey] = result
+        return result
+    }
+    private var resolvedLaunchTarget: (windowsPath: String, projectArg: String?) {
+        if let hit = ueShippingRedirect {
+            return ("C:\\" + hit.relativePath.replacingOccurrences(of: "/", with: "\\"), hit.projectArg)
+        }
+        return (launchWindowsPath, nil)
+    }
+    var launchRelativePath: String { baseLaunchRelativePath }
     var launchWindowsPath: String { "C:\\" + launchRelativePath.replacingOccurrences(of: "/", with: "\\") }
     /// "The game"'s working folder as a Windows path, or nil for the program's own folder.
     var steamWorkingWindowsPath: String? {
@@ -1394,24 +1493,15 @@ final class LibraryModel: ObservableObject {
     @discardableResult
     private func persist(_ next: [LibraryEntry], wait: Bool = false, metadata: Set<UUID>? = nil) -> Bool {
         guard !readOnly else { return false }
-        // The background writer and the change log belong to the new grid; with it off, the library is written as it always was.
-        if !LibraryGridArm.enabled {
-            LibraryFileWriter.drain()   // a snapshot queued while the setting was on lands before this one
-            do {
-                try LibraryFileWriter.encode(next, to: file)
-                entries = next
-                return true
-            } catch { self.error = "Could not save the library: " + error.localizedDescription; return false }
-        }
         if wait {
             do { try LibraryFileWriter.shared.writeNow(next, to: file) } catch {
                 self.error = "Could not save the library: " + error.localizedDescription; return false
             }
-            record(metadata == nil ? .edit : .metadata, metadata ?? [])
+            if LibraryGridArm.enabled { record(metadata == nil ? .edit : .metadata, metadata ?? []) }
             entries = next
             return true
         }
-        record(metadata == nil ? .edit : .metadata, metadata ?? [])
+        if LibraryGridArm.enabled { record(metadata == nil ? .edit : .metadata, metadata ?? []) }
         entries = next
         LibraryFileWriter.shared.write(next, to: file) { [weak self] error in
             self?.error = "Could not save the library: " + error.localizedDescription
@@ -2137,13 +2227,30 @@ final class LibraryJITState: ObservableObject {
     static let shared = LibraryJITState()
     @Published private(set) var enabled = StikJITHelper.ready
     private var timer: Timer?
+    private var activeObserver: NSObjectProtocol?
     private init() {
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        RunLoop.main.add(timer, forMode: .common)   // keeps ticking while a list scrolls
+        activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        }
+        armTimerIfNeeded()
+    }
+    private func armTimerIfNeeded() {
+        guard !enabled, timer == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard UIApplication.shared.applicationState == .active, LibraryModel.shared.current == nil else { return }
+            self?.refresh()
+        }
+        RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
     func refresh() {
         let now = StikJITHelper.ready
+        if now {
+            timer?.invalidate()
+            timer = nil
+        } else {
+            armTimerIfNeeded()
+        }
         guard now != enabled else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { enabled = now }
     }
@@ -2403,19 +2510,35 @@ enum SteamCatalog {
     static func hero(_ id: Int) -> URL? { URL(string: "https://cdn.cloudflare.steamstatic.com/steam/apps/\(id)/library_hero.jpg") }
 }
 
+@MainActor
+private enum LibraryArtworkCache {
+    private static let cache = NSCache<NSString, UIImage>()
+    static func cached(_ name: String) -> UIImage? { cache.object(forKey: name as NSString) }
+    static func invalidate(_ name: String) { cache.removeObject(forKey: name as NSString) }
+    static func load(_ name: String) async -> UIImage? {
+        if let hit = cached(name) { return hit }
+        let path = LibraryModel.documents.appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
+        let img = await Task.detached(priority: .utility) { UIImage(contentsOfFile: path) }.value
+        if let img { cache.setObject(img, forKey: name as NSString) }
+        return img
+    }
+}
+
 struct LibraryArtwork: View {
     let entry: LibraryEntry
     var backdrop = false
+    @State private var loadedCover: UIImage?
     var body: some View {
+        let cachedCover = entry.coverFile.flatMap { LibraryArtworkCache.cached($0) }
+        let displayedCover = cachedCover ?? loadedCover
         GeometryReader { geometry in
         ZStack {
             Color(uiColor: .secondarySystemFill)
             Image(systemName: entry.desktop == true ? "desktopcomputer" : "gamecontroller.fill").font(.largeTitle).foregroundStyle(.secondary)
-            if let name = entry.coverFile,
-               let image = UIImage(contentsOfFile: LibraryModel.documents.appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path) {
+            if entry.coverFile != nil, let image = displayedCover {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
-            } else if let id = entry.steamID ?? entry.steamAppID {   // a store match, else the Steam game itself
+            } else if entry.coverFile == nil, let id = entry.steamID ?? entry.steamAppID {   // a store match, else the Steam game itself
                 AsyncImage(url: backdrop ? SteamCatalog.hero(id) : SteamCatalog.cover(id)) { image in
                     image.resizable().scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
@@ -2424,6 +2547,40 @@ struct LibraryArtwork: View {
         }
         .frame(width: geometry.size.width, height: geometry.size.height)
         .clipped().accessibilityHidden(true)
+        }
+        .task(id: entry.coverFile) {
+            if let name = entry.coverFile, LibraryArtworkCache.cached(name) == nil {
+                loadedCover = await LibraryArtworkCache.load(name)
+            } else {
+                loadedCover = nil
+            }
+        }
+    }
+}
+
+/// Which glow is drawn. `original` is the original grid's gradient glow; `new` is the zoomable grid's Metal glow (LibraryGlowView);
+/// `off` is MADEIRA_LIBRARY_AMBIENT=0.
+enum AmbientGlowMode: String, CaseIterable { case original, new, off }
+
+/// The glow follows the "New library grid" setting: on, the Metal glow; off, the original one. MADEIRA_LIBRARY_AMBIENT=0
+/// turns the light off in either case.
+final class AmbientGlowSettings: ObservableObject {
+    static let shared = AmbientGlowSettings()
+    static let changed = Notification.Name("AmbientGlowSettings.changed")
+    /// The library's ambient light: a glow behind every grid card that has reported its frame (only the cards the lazy grids have built). MADEIRA_LIBRARY_AMBIENT=0 turns it off.
+    private static let ambient = MadeiraConfig.flag("MADEIRA_LIBRARY_AMBIENT")
+    var mode: AmbientGlowMode {
+        return !Self.ambient ? .off : LibraryGridArm.enabled ? .new : .original
+    }
+    private var observer: NSObjectProtocol?
+    private init() {
+        var last = LibraryGridArm.enabled
+        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            let now = LibraryGridArm.enabled
+            guard now != last else { return }
+            last = now
+            self?.objectWillChange.send()
+            NotificationCenter.default.post(name: Self.changed, object: nil)
         }
     }
 }
@@ -2706,7 +2863,7 @@ struct AmbientGlow: View {
 /// What a card's glow is made of: the same artwork the card shows.
 enum AmbientArt {
     case steam(Int)
-    case library(LibraryEntry)
+    case library(coverFile: String?, steamID: Int?, steamAppID: Int?)
 }
 
 /// A grid card's artwork frame and what its glow is made of, reported up to the
@@ -2780,19 +2937,22 @@ enum AmbientArtwork {
             for url in SteamGamesRules.artwork(appID: appID, owned: { SteamOwnedLibrary.shared.game($0) }) {
                 if let found = await fetch(url) { image = found; break }
             }
-        case .library(let entry):
-            if let name = entry.coverFile {
-                image = UIImage(contentsOfFile: LibraryModel.documents
-                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
-            } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
+        case .library(let coverFile, let steamID, let steamAppID):
+            if let name = coverFile {
+                let path = LibraryModel.documents
+                    .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
+                image = await Task.detached(priority: .utility) { UIImage(contentsOfFile: path) }.value
+            } else if let id = steamID ?? steamAppID, let url = SteamCatalog.cover(id) {
                 image = await fetch(url)
             }
         }
         guard let image, image.size.width > 0 else { return nil }
         let size = CGSize(width: 96, height: (96 * image.size.height / image.size.width).rounded())
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        let small = await Task.detached(priority: .utility) {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        }.value
         cache.setObject(small, forKey: item.id as NSString)
         return small
     }
@@ -2922,7 +3082,7 @@ struct LibraryBadges: View {
     /// read from the program before it ran and were often wrong.
     static func formatTexts(_ entry: LibraryEntry, note: String?) -> [String] {
         var texts: [String] = []
-        if entry.isBatch { texts.append("Batch") }   // ml1163
+        if entry.isBatch { texts.append(L("Batch")) }   // ml1163
         if let note { texts.append(note) }
         return texts
     }
@@ -2930,7 +3090,7 @@ struct LibraryBadges: View {
         entry.folderBytes.map { String(format: $0 < 1_000_000_000 ? "%.2f GB" : "%.1f GB", Double($0) / 1_000_000_000) }
     }
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+        Text(verbatim: text).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
@@ -2940,10 +3100,10 @@ struct LibraryBadges: View {
 /// developer interface's badges), and "Ready to play" beside them once both are there.
 /// Checked every 2 s.
 struct LibraryStatus: View {
-    @State private var jit = false
+    @ObservedObject private var jitState = LibraryJITState.shared
     @State private var memory = false
-    let ticks = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
+        let jit = jitState.enabled
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 badge("JIT", jit)
@@ -2959,7 +3119,13 @@ struct LibraryStatus: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear { update() }.onReceive(ticks) { _ in update() }
+        .onAppear {
+            jitState.refresh()
+            memory = EntitlementStatus.check().increasedMemory
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            memory = EntitlementStatus.check().increasedMemory
+        }
     }
     private func badge(_ label: String, _ enabled: Bool) -> some View {
         HStack(spacing: 4) {
@@ -2972,7 +3138,6 @@ struct LibraryStatus: View {
         .background((enabled ? Color.green : Color.red).opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .ignore).accessibilityLabel("\(label)：\(enabled ? "enabled" : "unavailable")")
     }
-    private func update() { jit = StikJITHelper.ready; memory = EntitlementStatus.check().increasedMemory }
 }
 
 /// A section title with a count; with `collapsed` set, tapping the title
@@ -3204,8 +3369,8 @@ enum LibraryGrouping {
                 groups[index].games.append(game)
             }
         case "installed":
-            groups = [Group(id: "installed", title: "Installed", games: games.filter(\.installed)),
-                      Group(id: "notInstalled", title: "Not installed", games: games.filter { !$0.installed })]
+            groups = [Group(id: "installed", title: L("Installed"), games: games.filter(\.installed)),
+                      Group(id: "notInstalled", title: L("Not installed"), games: games.filter { !$0.installed })]
         default:
             groups = [Group(id: "all", title: nil, games: games)]
         }
@@ -3905,13 +4070,13 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         LibraryArtwork(entry: entry).aspectRatio(2.0 / 3.0, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 12))
                             .modifier(LibraryCardArtworkPress { pressed, bounds in
-                                AmbientGlowItem(id: "entry-\(entry.id)", seed: entry.id.hashValue, art: .library(entry), pressed: pressed, bounds: bounds)
+                                AmbientGlowItem(id: "entry-\(entry.id)", seed: entry.id.hashValue, art: .library(coverFile: entry.coverFile, steamID: entry.steamID, steamAppID: entry.steamAppID), pressed: pressed, bounds: bounds)
                             })
                         Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                         LibraryBadges(entry: entry).foregroundStyle(.secondary)
                     }.padding(4)
                 }
-            }.foregroundStyle(.primary)
+            }.foregroundStyle(.primary).contentShape(Rectangle())
         }.libraryCardButtonStyle(grid: !list)
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(focused == entry.id && controller.connected ? Color.accentColor : .clear, lineWidth: 2))
             .id(entry.id)
@@ -3932,7 +4097,12 @@ private struct LibrarySheets: ViewModifier {
             .sheet(isPresented: $browser) {
                 AppNavigationView { ExecutableBrowser(folder: LibraryModel.drive) { entry in
                     // madeira-bcd: the page shows the entry as stored, with its recommended settings.
-                    model.save(entry); browser = false; selected = model.entries.first { $0.id == entry.id } ?? entry
+                    model.save(entry)
+                    browser = false
+                    let target = model.entries.first { $0.id == entry.id } ?? entry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        selected = target
+                    }
                 } }
             }
             .sheet(item: $selected) { entry in
@@ -4087,7 +4257,7 @@ struct LibraryDetail: View {
     /// "None", or how many keys this game's own config sets.
     static func configSummary(_ config: String?) -> String {
         let count = MadeiraConfig.parse(config ?? "").count
-        return count == 0 ? "None" : count == 1 ? "1 setting" : "\(count) settings"
+        return count == 0 ? L("None") : count == 1 ? L("1 setting") : String(localized: "\(count) settings")
     }
     private func start() {
         guard !leaving else { return }
@@ -4176,19 +4346,19 @@ struct LibraryDetail: View {
         case display, controls, launch, compatibility, steam, cloud, achievements, workshop, gog, itch, library, iniFiles, advanced
         var title: String {
             switch self {
-            case .display: return "Display"
-            case .controls: return "Controls"
-            case .launch: return "Launch"
-            case .compatibility: return "Compatibility"
-            case .steam: return "Steam"
-            case .cloud: return "Steam Cloud"
-            case .workshop: return "Steam Workshop"
-            case .gog: return "GOG"
-            case .itch: return "itch.io"
-            case .achievements: return "Achievements"
-            case .library: return "Library details"
-            case .iniFiles: return "Settings files"
-            case .advanced: return "Advanced"
+            case .display: return String(localized: "Display")
+            case .controls: return String(localized: "Controls")
+            case .launch: return String(localized: "Launch")
+            case .compatibility: return String(localized: "Compatibility")
+            case .steam: return String(localized: "Steam")
+            case .cloud: return String(localized: "Steam Cloud")
+            case .workshop: return String(localized: "Steam Workshop")
+            case .gog: return String(localized: "GOG")
+            case .itch: return String(localized: "itch.io")
+            case .achievements: return String(localized: "Achievements")
+            case .library: return String(localized: "Library details")
+            case .iniFiles: return String(localized: "Settings files")
+            case .advanced: return String(localized: "Advanced")
             }
         }
         var symbol: String {
@@ -4230,13 +4400,13 @@ struct LibraryDetail: View {
     private func summary(_ page: Page) -> String? {
         switch page {
         case .display: return entry.metalFXUpscale.map { "\(entry.resolution) · MetalFX \($0 == 2 ? "2" : "1.5")×" } ?? entry.resolution
-        case .controls: return entry.controllerMode == "keys" ? "Keyboard and mouse" : entry.controllerMode == "dinput" ? "XInput and DirectInput" : nil
+        case .controls: return entry.controllerMode == "keys" ? String(localized: "Keyboard and mouse") : entry.controllerMode == "dinput" ? String(localized: "XInput and DirectInput") : nil
         case .launch: return entry.usesLaunchOptions ? (entry.runsInDesktop ? L("Wine desktop") : L("Directly")) : nil
-        case .steam: return entry.startsSteamGameDirectly ? "The game" : "Madeira Dock"
+        case .steam: return entry.startsSteamGameDirectly ? String(localized: "The game") : String(localized: "Madeira Dock")
         case .advanced: return Self.configSummary(bcd.configText)   // madeira-bcd: the game's own config file
         case .iniFiles:
             let count = GameIniFiles.files(entry.windowsPath).count
-            return count == 0 ? nil : count == 1 ? "1 file" : "\(count) files"
+            return count == 0 ? nil : count == 1 ? String(localized: "1 file") : String(localized: "\(count) files")
         default: return nil
         }
     }
@@ -4284,7 +4454,7 @@ struct LibraryDetail: View {
                     Text(shape.label).tag(shape.value)
                 }
                 // A size none of them has, so the picker never shows a blank choice.
-                if entry.resolution != metalFX?.value, let saved = ResolutionChoices.extra(entry.resolution, in: groups, note: "saved") {
+                if entry.resolution != metalFX?.value, let saved = ResolutionChoices.extra(entry.resolution, in: groups, note: String(localized: "saved")) {
                     Text(saved.label).tag(entry.resolution)
                 }
             }
@@ -4398,15 +4568,15 @@ struct LibraryDetail: View {
                 Text("Reduced (faster)").tag(LibraryEntry.X87Precision.reduced)
                 Text("Full (accurate)").tag(LibraryEntry.X87Precision.full)
             } label: {
-                compatLabel(L("x87 precision"), L("Automatic is fast for 32-bit games and accurate for 64-bit ones. Full can halve a 32-bit game's frame rate."))
+                compatLabel("x87 precision", "Automatic is fast for 32-bit games and accurate for 64-bit ones. Full can halve a 32-bit game's frame rate.")
             }
             Toggle(isOn: Binding(get: { entry.largeReservations ?? false }, set: { entry.largeReservations = $0 ? true : nil })) {
-                compatLabel(L("Large memory reservations"), L("For requests of 64 GB or more. Backs up to 16 GB by default."))
+                compatLabel("Large memory reservations", "For requests of 64 GB or more. Backs up to 16 GB by default.")
             }
             // madeira-bcd: AVX, NVIDIA and Wine's C++ runtime are LibraryPrefs, which
             // BCDLaunch exports at every launch (reloadBCD / migrateEntryOptions).
             Toggle(isOn: Binding(get: { bcd.avx }, set: { on in bcd.avx = on; LibraryPrefs.setAVX(on, for: entry.windowsPath) })) {
-                compatLabel(L("AVX and AVX2"), L("For games that quit with c000001d"))
+                compatLabel("AVX and AVX2", "For games that quit with c000001d")
             }
             // Exported for this game only when chosen (applyEnvironment).
             Picker("CPU cores reported", selection: Binding(get: { entry.cpuCount ?? 0 }, set: { entry.cpuCount = $0 == 0 ? nil : $0 })) {
@@ -4438,11 +4608,11 @@ struct LibraryDetail: View {
             }
             .disabled(GPUCards.card(bcd.gpuCard) != nil)
             Toggle(isOn: Binding(get: { bcd.wineVCRT }, set: { on in bcd.wineVCRT = on; LibraryPrefs.setWineVCRT(on, for: entry.windowsPath) })) {
-                compatLabel(L("Wine's C++ runtime"), L("Instead of the game's msvcp/vcruntime"))
+                compatLabel("Wine's C++ runtime", "Instead of the game's msvcp/vcruntime")
             }
             // Japanese locale (LibraryPrefs.japanese, BCDLaunch.applyExtras, WineProcessBridge.m).
             Toggle(isOn: Binding(get: { bcd.japanese }, set: { on in bcd.japanese = on; LibraryPrefs.setJapanese(on, for: entry.windowsPath) })) {
-                compatLabel(L("Japanese locale"), L("For Japanese games and visual novels whose text shows as squares or gibberish, or that do not start"))
+                compatLabel("Japanese locale", "For Japanese games and visual novels whose text shows as squares or gibberish, or that do not start")
             }
             // madeira-bcd: MADEIRA_REAL_SUSPEND for this game (BCDLaunch.realSuspend).
             Picker(selection: Binding(get: { bcd.realSuspend.map { $0 ? 1 : 2 } ?? 0 },
@@ -4451,7 +4621,7 @@ struct LibraryDetail: View {
                 Text("On").tag(1)
                 Text("Off").tag(2)
             } label: {
-                compatLabel(L("Pause threads fully"), L("For Unity games that crash while loading, like Megabonk. Can make other games freeze"))
+                compatLabel("Pause threads fully", "For Unity games that crash while loading, like Megabonk. Can make other games freeze")
             }
             // Fastsync-only switches: shown for every game, usable only while
             // Settings › Sync engine is Fastsync.
@@ -4469,10 +4639,10 @@ struct LibraryDetail: View {
             Text("Applies at the next launch.")
         }
     }
-    private func compatLabel(_ title: String, _ note: String) -> some View {
+    private func compatLabel(_ title: LocalizedStringKey, _ subtitle: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-            Text(note).font(.caption).foregroundStyle(.secondary)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -4657,8 +4827,16 @@ struct LibraryDetail: View {
             .navigationTitle("游戏详情").navigationBarTitleDisplayMode(.inline)
             .navigationMaterial15(visible: true)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { model.save(entry); dismiss() } } }
-            .task {
-                if entry.graphicsAPI == nil, entry.desktop != true, let url = try? LibraryModel.executable(entry.relativePath) { entry.graphicsAPI = LibraryModel.graphicsImports(url) }
+            .task(id: entry.id) {
+                if entry.graphicsAPI == nil, entry.desktop != true {
+                    let rel = entry.relativePath
+                    if let api = await Task.detached(priority: .utility, operation: {
+                        guard let url = try? LibraryModel.executable(rel) else { return nil as String? }
+                        return LibraryModel.graphicsImports(url)
+                    }).value {
+                        entry.graphicsAPI = api
+                    }
+                }
             }
             // Play's checks read the installed games and Dock's client state, which the
             // Steam page refreshed when it was on this page.
@@ -4669,6 +4847,49 @@ struct LibraryDetail: View {
                 prepareRecommendation()
                 reloadBCD()
             }
+        }
+        .sheet(isPresented: $shareSetup) { GameSetupShareSheet(entry: entry) }
+        .sheet(item: $setupToApply) { pending in
+            GameSetupApplySheet(setup: pending.setup, gameTitle: entry.title,
+                                otherGame: pending.setup.match(steamAppID: entry.steamAppID, program: GameSetup.programName(entry)) == 0) { controls, ini in
+                do {
+                    try pending.setup.apply(to: &entry, controls: controls, iniFiles: ini)
+                    model.save(entry)
+                    reloadBCD()
+                } catch {
+                    setupError = "This setup could not be applied: \(error.localizedDescription)"
+                }
+            }
+        }
+        .alert("Shared setup", isPresented: Binding(get: { setupError != nil }, set: { if !$0 { setupError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(setupError ?? "") }
+        .sheet(isPresented: $findCover) { SteamSearchView(query: entry.title) { match in entry.steamID = match.id; entry.title = match.name; entry.coverFile = nil } }
+        .fileImporter(isPresented: $importCover, allowedContentTypes: [.image]) { result in
+            do {
+                let url = try result.get(); let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
+                guard (attrs.fileSize ?? Int.max) <= 20_000_000 else { throw LibraryError.message(L("Choose an image smaller than 20 MB.")) }
+                let data = try Data(contentsOf: url)
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1200, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary),
+                      let jpeg = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.85) else { throw LibraryError.message(L("This image could not be opened.")) }
+                let dir = LibraryModel.documents.appendingPathComponent("madeira-art", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let name = entry.id.uuidString + ".jpg"; try jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)
+                LibraryCoverCache.Source.coverFileChanged(named: name); LibraryArtworkCache.invalidate(name); entry.coverFile = name
+            } catch { self.error = error.localizedDescription }
+        }
+        .confirmationDialog("Remove this library entry? Your executable and saves stay in drive_c.", isPresented: $remove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { leaving = true; model.remove(entry.id); dismiss() }
+        }
+        .onDisappear { if !leaving { model.save(entry) } }
+        .onReceive(LibraryController.shared.commands) { command in
+            guard !leaving, !findCover, !importCover, !remove, !confirmReset else { return }
+            if command == "back" {
+                if path.isEmpty { model.save(entry); dismiss() } else { path.removeLast() }
+            }
+            if command == "accept", path.isEmpty { start() }
         }
         .sheet(isPresented: $shareSetup) { GameSetupShareSheet(entry: entry) }
         .sheet(item: $setupToApply) { pending in
@@ -4713,6 +4934,26 @@ struct LibraryDetail: View {
             }
             if command == "accept", path.isEmpty { start() }
         }
+    }
+}
+
+/// madeira-bcd: a game's own options as the fork stores them (LibraryDetail):
+/// LibraryPrefs' switches and the GameProfiles.swift file's lines.
+struct BCDGameValues {
+    var avx = false, nvidia = false, olderNvidia = false, wineVCRT = false, japanese = false
+    var gpuCard = ""
+    var realSuspend: Bool? = nil, unityIL2CPP = false
+    var configText = ""
+    init() {}
+    init(windowsPath: String) {
+        avx = LibraryPrefs.avx(windowsPath)
+        nvidia = LibraryPrefs.nvidia(windowsPath)
+        olderNvidia = LibraryPrefs.olderNvidia(windowsPath)
+        gpuCard = LibraryPrefs.gpuCard(windowsPath) ?? ""
+        wineVCRT = LibraryPrefs.wineVCRT(windowsPath)
+        japanese = LibraryPrefs.japanese(windowsPath)
+        realSuspend = LibraryPrefs.realSuspend(windowsPath)
+        configText = GameProfile(windowsPath: windowsPath).text
     }
 }
 
@@ -4816,12 +5057,13 @@ struct ControllerBindsPage: View {
     ]
 
     var body: some View {
+        let fromLayout = PadBindings.build(controls: controls)
         ForEach(Self.groups, id: \.0) { group in
-            Section(group.0) {
-                ForEach(group.1, id: \.self) { name in row(name) }
+            Section(LocalizedStringKey(group.0)) {
+                ForEach(group.1, id: \.self) { name in row(name, fromLayout: fromLayout) }
             }
         }
-        if effective("RS").stickKeys == nil {
+        if effective("RS", fromLayout: fromLayout).stickKeys == nil {
             Section("右摇杆映射为鼠标") {
                 LabeledContent15("垂直速度") {
                     HStack {
@@ -4846,23 +5088,22 @@ struct ControllerBindsPage: View {
     func reset() { binds = nil; mouseVertical = nil }
 
     /// What the input does in this session: the table's entry, else the layout's, else the template's.
-    private func effective(_ name: String) -> ControlAction {
-        let fromLayout = PadBindings.build(controls: controls)
+    private func effective(_ name: String, fromLayout: PadBindings) -> ControlAction {
         return binds?[name] ?? (name == "LS" ? fromLayout.leftStick : name == "RS" ? fromLayout.rightStick : fromLayout.buttons[name] ?? .none)
     }
 
-    private func row(_ name: String) -> some View {
-        let effective = effective(name)
+    private func row(_ name: String, fromLayout: PadBindings) -> some View {
+        let effective = effective(name, fromLayout: fromLayout)
         let changed = binds?[name] != nil
         return LabeledContent15 {
             Menu {
                 if name == "LS" || name == "RS" {
-                    pick(name, name == "RS" ? "Mouse" : "Nothing", .none)
-                    pick(name, "WASD", .joystickWASD)
-                    pick(name, "Arrow keys", .joystickArrows)
+                    pick(name, name == "RS" ? L("Mouse") : L("Nothing"), .none)
+                    pick(name, L("WASD"), .joystickWASD)
+                    pick(name, L("Arrow keys"), .joystickArrows)
                 } else {
-                    pick(name, "Left click", .mouseLeft)
-                    pick(name, "Right click", .mouseRight)
+                    pick(name, L("Left click"), .mouseLeft)
+                    pick(name, L("Right click"), .mouseRight)
                     Menu("字母键") { ForEach(0x41...0x5A, id: \.self) { vk in pick(name, String(UnicodeScalar(UInt8(vk))), .key(Int32(vk))) } }
                     Menu("数字键") { ForEach(0x30...0x39, id: \.self) { vk in pick(name, String(UnicodeScalar(UInt8(vk))), .key(Int32(vk))) } }
                     Menu("功能键") { ForEach(0...11, id: \.self) { i in pick(name, "F\(i + 1)", .key(Int32(0x70 + i))) } }
@@ -4886,8 +5127,8 @@ struct ControllerBindsPage: View {
                         pick(name, "Numpad *", .key(0x6A)); pick(name, "Numpad +", .key(0x6B)); pick(name, "Numpad −", .key(0x6D))
                         pick(name, "Numpad .", .key(0x6E)); pick(name, "Numpad /", .key(0x6F))
                     }
-                    pick(name, "Show keyboard", .keyboardToggle)
-                    pick(name, "Nothing", .none)
+                    pick(name, L("Show keyboard"), .keyboardToggle)
+                    pick(name, L("Nothing"), .none)
                 }
                 if changed {
                     Divider()
@@ -4917,12 +5158,12 @@ struct ControllerBindsPage: View {
     /// Row text for an action, in the words the menu uses.
     static func describe(_ action: ControlAction, input: String) -> String {
         switch action {
-        case .none:            return input == "RS" ? "Mouse" : "Nothing"
-        case .mouseLeft:       return "Left click"
-        case .mouseRight:      return "Right click"
-        case .joystickWASD:    return "WASD"
-        case .joystickArrows:  return "Arrow keys"
-        case .keyboardToggle:  return "Show keyboard"
+        case .none:            return input == "RS" ? L("Mouse") : L("Nothing")
+        case .mouseLeft:       return L("Left click")
+        case .mouseRight:      return L("Right click")
+        case .joystickWASD:    return L("WASD")
+        case .joystickArrows:  return L("Arrow keys")
+        case .keyboardToggle:  return L("Show keyboard")
         case .pad(let n):      return n
         case .key(let vk):     return keyName(vk)
         }
@@ -4998,11 +5239,11 @@ struct DockOfflineMark: View {
     static func explanation(_ mark: DockOffline.Mark) -> String {
         switch mark {
         case .ready(let saved):
-            return "Steam signed in online on this device on \(saved.formatted(date: .abbreviated, time: .omitted)) and can now sign this account in without a connection. With no internet, Madeira asks Steam to start the game offline; Steam checks its saved sign-in and its saved list of your licenses each time. Its offline sign-in expires after a while, so start a game online now and then. A game that needs its own servers still needs them."
+            return String(localized: "Steam signed in online on this device on \(saved.formatted(date: .abbreviated, time: .omitted)) and can now sign this account in without a connection. With no internet, Madeira asks Steam to start the game offline; Steam checks its saved sign-in and its saved list of your licenses each time. Its offline sign-in expires after a while, so start a game online now and then. A game that needs its own servers still needs them.")
         case .needsFirstStart:
-            return "Steam can sign this account in offline, but it prepares this game's program for your account the first time it starts, and that needs a connection. Start this game once while you are online."
+            return String(localized: "Steam can sign this account in offline, but it prepares this game's program for your account the first time it starts, and that needs a connection. Start this game once while you are online.")
         case .needsOnline:
-            return "Steam has not saved an offline sign-in on this device yet. Start any Steam game once while you are online; after that, installed games can start without a connection."
+            return String(localized: "Steam has not saved an offline sign-in on this device yet. Start any Steam game once while you are online; after that, installed games can start without a connection.")
         }
     }
 }
@@ -5110,7 +5351,7 @@ struct DisplayRateSettings: View {
 struct MadeiraCredit: View {
     let name: String
     let handle: String
-    let role: String
+    let role: LocalizedStringKey
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
@@ -5180,7 +5421,7 @@ struct MemoryHostTestRow: View {
     var body: some View {
         Button {
             running = true
-            last = "Starting…"
+            last = L("Starting…")
             MadeiraMemoryHostTest({ line in
                 LogStore.shared.log("[memhost] \(line)")
                 DispatchQueue.main.async { last = line }
@@ -5188,7 +5429,7 @@ struct MemoryHostTestRow: View {
                 DispatchQueue.main.async { running = false }
             })
         } label: {
-            Label(running ? "Testing extension memory…" : "Test extension memory", systemImage: "memorychip")
+            Label(running ? L("Testing extension memory…") : L("Test extension memory"), systemImage: "memorychip")
         }
         .disabled(running)
         if !last.isEmpty {
@@ -5223,7 +5464,7 @@ struct RuntimeMemorySyncSettings: View {
     @State private var donorPoolMB = Self.intKey("donor-pool-mb")
     @State private var coverage = Self.currentCoverage()
     @State private var wow64 = MadeiraConfig.get("swap-" + "wow64") ?? ""
-    static let wow64Choices: [(String, String)] = [("", "Donor RAM only"), ("1", "Donor RAM, then the swap file"), ("2", "Never tiered (RAM only)")]
+    static let wow64Choices: [(String, String)] = [("", L("Donor RAM only")), ("1", L("Donor RAM, then the swap file")), ("2", L("Never tiered (RAM only)"))]
     @State private var engine = SyncEngine.current
     @State private var eco = MadeiraConfig.bool("eco", default: false)
     @State private var changed = false
@@ -5242,7 +5483,7 @@ struct RuntimeMemorySyncSettings: View {
         String(format: "%g GB", Double(mb) / 1024)   // 1.5, 4, 4.25 ...
     }
 
-    private func mbPicker(_ title: String, key: String, value: Binding<Int>, choices: [Int],
+    private func mbPicker(_ title: LocalizedStringKey, key: String, value: Binding<Int>, choices: [Int],
                           zero: String, label: @escaping (Int) -> String) -> some View {
         Picker(title, selection: Binding(get: { value.wrappedValue }, set: { mb in
             value.wrappedValue = mb; changed = true
@@ -5257,11 +5498,11 @@ struct RuntimeMemorySyncSettings: View {
     var body: some View {
         Section {
             mbPicker("JIT 内存池", key: "pool", value: $poolMB, choices: Self.poolChoices,
-                     zero: "Default (896 MB)", label: { "\($0) MB" })
+                     zero: L("Default (896 MB)"), label: { "\($0) MB" })
             mbPicker("显存", key: "vram-mb", value: $vramMB, choices: Self.vramChoices,
-                     zero: "Automatic", label: Self.gb)
+                     zero: L("Automatic"), label: Self.gb)
             mbPicker("交换内存等级", key: "swap-mb", value: $swapMB, choices: Self.swapChoices,
-                     zero: "Off", label: Self.gb)
+                     zero: L("Off"), label: Self.gb)
             Picker("交换内存覆盖范围", selection: Binding(get: { coverage }, set: { mode in
                 coverage = mode; changed = true
                 // With swap-mode = 2 no key means broad, so classic is written out.
@@ -5272,7 +5513,7 @@ struct RuntimeMemorySyncSettings: View {
                 if !Self.coverageChoices.contains(where: { $0.0 == coverage }) { Text(coverage).tag(coverage) }
             }
             .disabled(swapMB == 0)
-            mbPicker("Donor pool", key: "donor-pool-mb", value: $donorPoolMB, choices: Self.donorPoolChoices, zero: "Off", label: Self.gb)
+            mbPicker("Donor pool", key: "donor-pool-mb", value: $donorPoolMB, choices: Self.donorPoolChoices, zero: L("Off"), label: Self.gb)
                 .disabled(swapMB == 0)
             Picker("32-bit programs", selection: Binding(get: { wow64 }, set: { choice in
                 wow64 = choice; changed = true
@@ -5332,8 +5573,8 @@ struct LibraryPointerSettings: View {
         Picker("指针模式", selection: mode) {
             Text("绝对模式").tag("absolute"); Text("相对模式").tag("relative"); Text("触控").tag("touch")
         }.pickerStyle(.segmented)
-        Text(input.touchMode ? "Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll."
-             : (input.relative ? "Drag to send relative mouse movement for mouse-look. Tap to click." : "Drag the pointer like a trackpad. Tap to click."))
+        Text(input.touchMode ? L("Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll.")
+             : (input.relative ? L("Drag to send relative mouse movement for mouse-look. Tap to click.") : L("Drag the pointer like a trackpad. Tap to click.")))
             .font(.caption).foregroundStyle(.secondary)
         if UIDevice.current.userInterfaceIdiom == .phone {
             Text("Using a mouse? Turn on AssistiveTouch (Settings > Accessibility > Touch), then reopen Madeira.")
@@ -5358,7 +5599,7 @@ struct GraphicsSettings: View {
         ("", L("DXMT (default)")), ("native", L("DXMT native frontend (32-bit)")), ("wined3d", L("Wine wined3d on OpenGL (Zink)")),
     ]
     static let d3d11Choices: [(String, String)] = [("", L("DXMT (default)")), ("dxvk", L("DXVK on Vulkan (experimental)"))]
-    static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", "vkd3d-proton on Vulkan")]
+    static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", L("vkd3d-proton on Vulkan"))]
     static let vulkanChoices: [(String, String)] = [("", L("Automatic")), ("moltenvk", "MoltenVK"), ("kosmickrisp", "KosmicKrisp")]
 
     static func bundled(_ path: String) -> Bool {
@@ -5409,7 +5650,7 @@ struct GraphicsSettings: View {
 
     /// A menu picker over `choices`; a stored value that is not one of them stays selectable as itself.
     private func choicePicker(_ title: String, key: String, value: Binding<String>, choices: [(String, String)],
-                              other: (String) -> String = { "Other (\($0))" }) -> some View {
+                              other: (String) -> String = { String(format: L("Other (%@)"), $0) }) -> some View {
         Picker(title, selection: Binding(get: { value.wrappedValue }, set: { choice in
             value.wrappedValue = choice
             write(key, choice.isEmpty ? nil : choice)
@@ -5463,7 +5704,7 @@ struct GraphicsSettings: View {
             if d3d9 == "wined3d" {
                 let backend = (MadeiraConfig.get(Self.glBackendKey) ?? "").lowercased()
                 if !Self.hasZink || (!backend.isEmpty && backend != "zink") {
-                    note(Self.hasZink ? "madeira.cfg sets gl-backend = \(backend); wined3d needs gl-backend = zink."
+                    note(Self.hasZink ? String(format: L("madeira.cfg sets gl-backend = %@; wined3d needs gl-backend = zink."), backend)
                                       : L("This build has no Zink OpenGL backend (gl/ folder), so wined3d cannot start."), warning: true)
                 }
             }
@@ -5473,7 +5714,7 @@ struct GraphicsSettings: View {
             note(d3d11Note)
             if !Self.hasDxvk { note(L("DXVK is not in this build."), warning: d3d11 == "dxvk") }
             if d3d11 == "dxvk" && !d3d12.isEmpty && d3d12 != "vkd3d" {
-                note("Direct3D 12 is set to \(d3d12); with DXVK only vkd3d-proton can show Direct3D 12 games.", warning: true)
+                note(String(format: L("Direct3D 12 is set to %@; with DXVK only vkd3d-proton can show Direct3D 12 games."), d3d12), warning: true)
             }
 
             choicePicker(L("Direct3D 12"), key: "d3d12", value: $d3d12,
@@ -6076,7 +6317,7 @@ struct LibraryHUD: View {
                 Toggle("性能浮层", isOn: $model.performance)
                 if model.performance {
                     ForEach(OverlayStyle.fields, id: \.self) { field in
-                        Toggle(field, isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
+                        Toggle(LocalizedStringKey(field), isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
                             model.overlayFields.removeAll { $0 == field }; if on { model.overlayFields.append(field) }
                         })).font(.subheadline)
                     }
@@ -6171,8 +6412,8 @@ enum OverlayStyle {
     static let labelsKey = "madeiraOverlayLabels", coloursKey = "madeiraOverlayColours"
     static let refreshKey = "madeiraOverlayRefresh", graphSecondsKey = "madeiraOverlayGraphSeconds"
     /// "grid": up to five cells a row (as first made); "row": one long row; "column": one figure a line.
-    static let layouts: [(id: String, name: String)] = [("grid", "Grid"), ("row", "One row"), ("column", "Column")]
-    static let backgrounds: [(id: String, name: String)] = [("glass", "Glass"), ("dark", "Dark"), ("clear", "None")]
+    static let layouts: [(id: String, name: LocalizedStringKey)] = [("grid", "Grid"), ("row", "One row"), ("column", "Column")]
+    static let backgrounds: [(id: String, name: LocalizedStringKey)] = [("glass", "Glass"), ("dark", "Dark"), ("clear", "None")]
     /// The figures the overlay can show, in the order of the menu's switches.
     static let fields = ["FPS", "Frame time", "1% lows", "0.1% lows", "Frame graph", "CPU", "GPU", "RAM", "JIT memory", "Swap & donor", "Battery", "Thermal"]
 }

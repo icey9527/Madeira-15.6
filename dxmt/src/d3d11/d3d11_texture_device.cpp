@@ -608,6 +608,10 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
                             !(physDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE);
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+    if (finalDesc.Format == DXGI_FORMAT_NV12)
+      texture->setNV12(true);
+  }
   /* ml745: the immediate context resolves streamed uploads through the dxmt
    * Texture, not the D3D wrapper, so the bias must be visible there too. */
   texture->setMipBias(mip_bias);
@@ -769,6 +773,10 @@ ImportSharedTextureInternal(
     return E_INVALIDARG;
 
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+    if (finalDesc.Format == DXGI_FORMAT_NV12)
+      texture->setNV12(true);
+  }
   auto allocation = texture->import(MachPort);
   if (!allocation)
     return E_FAIL;

@@ -24,7 +24,7 @@ PREFIX="$REPO_ROOT/toolchains/gnutls-ios"
 
 GMP_VER=6.3.0
 NETTLE_VER=3.10.1
-GNUTLS_VER=3.8.9
+GNUTLS_VER=3.8.14
 
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CLANG=$(xcrun -f clang)

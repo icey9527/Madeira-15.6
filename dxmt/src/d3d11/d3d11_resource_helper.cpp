@@ -377,6 +377,14 @@ CreateMTLTextureDescriptorInternal(
     metal_usage |= WMTTextureUsageRenderTarget;
   }
 
+  if (metal_format.Flag & MTL_DXGI_FORMAT_NV12) {
+    if (Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+      ERR("CreateMTLTextureDescriptorInternal: NV12 requires 2D texture");
+      return E_INVALIDARG;
+    }
+    metal_usage |= WMTTextureUsageShaderRead;
+  }
+
   pDescOut->usage = metal_usage;
 
   WMTResourceOptions options = (WMTResourceOptions)0;
@@ -641,6 +649,18 @@ GetLinearTextureLayout(
     BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
     BytesPerImage = aligned_bytes_per_row * h_phisical >> 2;
     BytesPerSlice = aligned_bytes_per_row * h_phisical >> 2;
+    return S_OK;
+  }
+  if (metal_format.Flag & MTL_DXGI_FORMAT_NV12) {
+    auto bytes_per_row_unaligned = w;
+    auto alignment = 1u;
+    if (Aligned) {
+      alignment = metal.minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormatR8Unorm);
+    }
+    auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
+    BytesPerRow = aligned_bytes_per_row;
+    BytesPerImage = aligned_bytes_per_row * (h + ((h + 1) >> 1));
+    BytesPerSlice = BytesPerImage;
     return S_OK;
   }
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;

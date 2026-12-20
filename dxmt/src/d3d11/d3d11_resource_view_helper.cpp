@@ -75,6 +75,18 @@ InitializeAndNormalizeViewDescriptor(
         TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureType2D;
       Descriptor.format = metal_format.PixelFormat;
+      if (pTexture->isNV12()) {
+        if (ViewDesc.Format == DXGI_FORMAT_R8G8_UNORM || ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ||
+            ViewDesc.Texture2D.PlaneSlice == 1) {
+          Descriptor.plane = 1;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ? WMTPixelFormatRG8Uint : WMTPixelFormatRG8Unorm;
+        } else {
+          Descriptor.plane = 0;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8_UINT ? WMTPixelFormatR8Uint : WMTPixelFormatR8Unorm;
+        }
+      }
       Descriptor.firstMiplevel = ViewDesc.Texture2D.MostDetailedMip;
       Descriptor.miplevelCount = ViewDesc.Texture2D.MipLevels;
       Descriptor.firstArraySlice = 0;
@@ -92,6 +104,18 @@ InitializeAndNormalizeViewDescriptor(
         TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureType2DArray;
       Descriptor.format = metal_format.PixelFormat;
+      if (pTexture->isNV12()) {
+        if (ViewDesc.Format == DXGI_FORMAT_R8G8_UNORM || ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ||
+            ViewDesc.Texture2DArray.PlaneSlice == 1) {
+          Descriptor.plane = 1;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ? WMTPixelFormatRG8Uint : WMTPixelFormatRG8Unorm;
+        } else {
+          Descriptor.plane = 0;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8_UINT ? WMTPixelFormatR8Uint : WMTPixelFormatR8Unorm;
+        }
+      }
       Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MostDetailedMip;
       Descriptor.miplevelCount = ViewDesc.Texture2DArray.MipLevels;
       Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
@@ -261,11 +285,24 @@ InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D11_UAV_DIMENSION_TEXTURE2D: {
-    D3D11_ASSERT(ViewDesc.Texture2D.PlaneSlice == 0);
+    if (!pTexture->isNV12())
+      D3D11_ASSERT(ViewDesc.Texture2D.PlaneSlice == 0);
     if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray ||
         TextureType == WMTTextureTypeCube) {
       Descriptor.type = WMTTextureType2D;
       Descriptor.format = metal_format.PixelFormat;
+      if (pTexture->isNV12()) {
+        if (ViewDesc.Format == DXGI_FORMAT_R8G8_UNORM || ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ||
+            ViewDesc.Texture2D.PlaneSlice == 1) {
+          Descriptor.plane = 1;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ? WMTPixelFormatRG8Uint : WMTPixelFormatRG8Unorm;
+        } else {
+          Descriptor.plane = 0;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8_UINT ? WMTPixelFormatR8Uint : WMTPixelFormatR8Unorm;
+        }
+      }
       Descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
@@ -281,6 +318,18 @@ InitializeAndNormalizeViewDescriptor(
         TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureType2DArray;
       Descriptor.format = metal_format.PixelFormat;
+      if (pTexture->isNV12()) {
+        if (ViewDesc.Format == DXGI_FORMAT_R8G8_UNORM || ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ||
+            ViewDesc.Texture2DArray.PlaneSlice == 1) {
+          Descriptor.plane = 1;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ? WMTPixelFormatRG8Uint : WMTPixelFormatRG8Unorm;
+        } else {
+          Descriptor.plane = 0;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8_UINT ? WMTPixelFormatR8Uint : WMTPixelFormatR8Unorm;
+        }
+      }
       Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
@@ -373,16 +422,33 @@ HRESULT InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D11_RTV_DIMENSION_TEXTURE2D: {
-    D3D11_ASSERT(ViewDesc.Texture2D.PlaneSlice == 0);
+    if (!pTexture->isNV12())
+      D3D11_ASSERT(ViewDesc.Texture2D.PlaneSlice == 0);
     if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
         texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureType2D;
       Descriptor.format = metal_format.PixelFormat;
+      if (pTexture->isNV12()) {
+        if (ViewDesc.Format == DXGI_FORMAT_R8G8_UNORM || ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ||
+            ViewDesc.Texture2D.PlaneSlice == 1) {
+          Descriptor.plane = 1;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8G8_UINT ? WMTPixelFormatRG8Uint : WMTPixelFormatRG8Unorm;
+        } else {
+          Descriptor.plane = 0;
+          Descriptor.format =
+              ViewDesc.Format == DXGI_FORMAT_R8_UINT ? WMTPixelFormatR8Uint : WMTPixelFormatR8Unorm;
+        }
+      }
       Descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      if (Descriptor.plane == 1) {
+        AttachmentDesc.Width = std::max(1u, AttachmentDesc.Width >> 1);
+        AttachmentDesc.Height = std::max(1u, AttachmentDesc.Height >> 1);
+      }
       return S_OK;
     }
     break;

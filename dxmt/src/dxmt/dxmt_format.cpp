@@ -1056,10 +1056,15 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.BytesPerTexel = 2;
     break;
   }
+  case DXGI_FORMAT_NV12: {
+    description.PixelFormat = WMTPixelFormatR8Unorm;
+    description.BytesPerTexel = 1;
+    description.Flag = MTL_DXGI_FORMAT_NV12;
+    break;
+  }
   case DXGI_FORMAT_AYUV:
   case DXGI_FORMAT_Y410:
   case DXGI_FORMAT_Y416:
-  case DXGI_FORMAT_NV12:
   case DXGI_FORMAT_P010:
   case DXGI_FORMAT_P016:
   case DXGI_FORMAT_420_OPAQUE:

@@ -281,20 +281,20 @@ struct OnboardingView: View {
         }
     }
 
-    private func header(_ title: String, symbol: String) -> some View {
+    private func header(_ title: LocalizedStringKey, symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Image(systemName: symbol).font(.system(size: 44)).foregroundStyle(.tint).accessibilityHidden(true)
             Text(title).font(.title.bold()).accessibilityAddTraits(.isHeader)
         }
     }
 
-    private func primary(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    private func primary(_ title: LocalizedStringKey, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol).font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 36)
         }.buttonStyle(.borderedProminent).controlSize(.large)
     }
 
-    private func secondary(_ title: String, action: @escaping () -> Void) -> some View {
+    private func secondary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(title, action: action).frame(maxWidth: .infinity, minHeight: 44)
     }
 
@@ -393,12 +393,12 @@ struct OnboardingView: View {
             Text("JIT 可让 Madeira 运行 Windows 代码。请选择让这台 \(device) 启用 JIT 的方式。")
             VStack(spacing: 12) {
                 jitChoice("In-app", symbol: "iphone.radiowaves.left.and.right",
-                          detail: !OnDevicePairing.isSupported ? "Needs iOS 27 or later."
-                              : pairedOnDevice ? "Paired on this \(device)."
-                              : "Pair this \(device) with Madeira in Settings. No computer needed.",
+                          detail: !OnDevicePairing.isSupported ? LocalizedStringKey("Needs iOS 27 or later.")
+                              : pairedOnDevice ? LocalizedStringKey("Paired on this \(device).")
+                              : LocalizedStringKey("Pair this \(device) with Madeira in Settings. No computer needed."),
                           done: pairedOnDevice, enabled: OnDevicePairing.isSupported) { choose(.onDevice) }
                 jitChoice("In-app with pairing file", symbol: "doc.badge.plus",
-                          detail: fileImported ? "Pairing file imported." : "Use a pairing file made on a computer.",
+                          detail: fileImported ? LocalizedStringKey("Pairing file imported.") : LocalizedStringKey("Use a pairing file made on a computer."),
                           done: fileImported) { choose(.pairingFile) }
                 jitChoice("StikDebug", symbol: "ant",
                           detail: "Enable JIT with the StikDebug app.",
@@ -493,7 +493,7 @@ struct OnboardingView: View {
         .font(.subheadline).foregroundStyle(.secondary)
     }
 
-    private func jitChoice(_ title: String, symbol: String, detail: String, done: Bool, enabled: Bool = true,
+    private func jitChoice(_ title: LocalizedStringKey, symbol: String, detail: LocalizedStringKey, done: Bool, enabled: Bool = true,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
@@ -608,8 +608,8 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 18) {
             header("登录 Steam", symbol: "person.crop.circle.badge.checkmark")
             Text(model.steps.contains(.dockClient)
-                 ? "When you start a game with Madeira Dock, Madeira hands this sign-in to Valve's own Steam client, which signs in and checks your license."
-                 : "Madeira keeps a Steam sign-in so it can start your Steam games with your own account.")
+                 ? L("When you start a game with Madeira Dock, Madeira hands this sign-in to Valve's own Steam client, which signs in and checks your license.")
+                 : L("Madeira keeps a Steam sign-in so it can start your Steam games with your own account."))
             VStack(alignment: .leading, spacing: 10) {
                 Label("你的密码只会发送给 Steam，不会被保存。", systemImage: "lock.fill")
                 Label("登录状态会保存在本设备的钥匙串中，直到你退出登录。", systemImage: "iphone")
@@ -645,7 +645,7 @@ struct OnboardingView: View {
                     if let error = dock.error {
                         Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
                     }
-                    primary(dock.error == nil ? "Download components" : "Try again", symbol: "arrow.down.circle.fill") {
+                    primary(dock.error == nil ? LocalizedStringKey("Download components") : LocalizedStringKey("Try again"), symbol: "arrow.down.circle.fill") {
                         LogStore.shared.log("[onboarding] components download")
                         dock.prepareClient()
                     }
@@ -679,7 +679,7 @@ struct OnboardingView: View {
                     if let error = mono.error {
                         Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
                     }
-                    primary(mono.error == nil ? "Download Wine Mono" : "Try again", symbol: "arrow.down.circle.fill") {
+                    primary(mono.error == nil ? LocalizedStringKey("Download Wine Mono") : LocalizedStringKey("Try again"), symbol: "arrow.down.circle.fill") {
                         LogStore.shared.log("[onboarding] Wine Mono download")
                         mono.install()
                     }
@@ -714,7 +714,7 @@ struct OnboardingView: View {
                     if let error = redist.error {
                         Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
                     }
-                    primary(redist.error == nil ? "Download and install" : "Try again", symbol: "arrow.down.circle.fill") {
+                    primary(redist.error == nil ? LocalizedStringKey("Download and install") : LocalizedStringKey("Try again"), symbol: "arrow.down.circle.fill") {
                         LogStore.shared.log("[onboarding] Visual C++ runtime install")
                         redist.install()
                     }

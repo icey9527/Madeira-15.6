@@ -6,7 +6,8 @@ namespace dxmt {
 template <>
 void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
                            const D3D11_TEXTURE3D_DESC1 &Desc,
-                           const D3D11_SUBRESOURCE_DATA *subresources) {
+                           const D3D11_SUBRESOURCE_DATA *subresources,
+                           WMT::Texture plane1) {
   if (subresources == nullptr)
     return;
   uint32_t width = Desc.Width;
@@ -26,7 +27,8 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
 template <>
 void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
                            const D3D11_TEXTURE2D_DESC1 &Desc,
-                           const D3D11_SUBRESOURCE_DATA *subresources) {
+                           const D3D11_SUBRESOURCE_DATA *subresources,
+                           WMT::Texture plane1) {
   if (subresources == nullptr)
     return;
   uint32_t width = Desc.Width;
@@ -40,10 +42,19 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
         WARN("RowPitch provided ", subresources[idx].SysMemPitch,
              ", expect at least ", bytes_per_row);
       }
+      uint32_t pitch = std::max(subresources[idx].SysMemPitch, bytes_per_row);
       target.replaceRegion(
           {0, 0, 0}, {width, height, 1}, level, slice,
           subresources[idx].pSysMem,
-          std::max(subresources[idx].SysMemPitch, bytes_per_row), 0);
+          pitch, 0);
+      if (plane1 && Desc.Format == DXGI_FORMAT_NV12) {
+        uint32_t uv_w = std::max(1u, width >> 1);
+        uint32_t uv_h = std::max(1u, (height + 1) >> 1);
+        const uint8_t *uv_src = static_cast<const uint8_t *>(subresources[idx].pSysMem) + (size_t)pitch * height;
+        plane1.replaceRegion(
+            {0, 0, 0}, {uv_w, uv_h, 1}, level, slice,
+            uv_src, pitch, 0);
+      }
     }
     width = std::max(1u, width >> 1);
     height = std::max(1u, height >> 1);
@@ -53,7 +64,8 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
 template <>
 void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
                            const D3D11_TEXTURE1D_DESC &Desc,
-                           const D3D11_SUBRESOURCE_DATA *subresources) {
+                           const D3D11_SUBRESOURCE_DATA *subresources,
+                           WMT::Texture plane1) {
   if (subresources == nullptr)
     return;
   uint32_t width = Desc.Width;

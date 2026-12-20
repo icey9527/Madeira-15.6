@@ -99,7 +99,7 @@ compile_dxso(
   module.setTargetTriple("air64-apple-ios15.0.0");
   module.getOrInsertNamedMetadata("air.version")->addOperand(MDTuple::get(context, {u32_md(2), u32_md(4), u32_md(0)}));
   module.getOrInsertNamedMetadata("air.language_version")
-      ->addOperand(MDTuple::get(context, {MDString::get(context, "Metal"), u32_md(3), u32_md(2), u32_md(0)}));
+      ->addOperand(MDTuple::get(context, {MDString::get(context, "Metal"), u32_md(2), u32_md(4), u32_md(0)}));
 
   air::FunctionSignatureBuilder sig;
 
@@ -407,25 +407,17 @@ compile_dxso(
       ps_fog_arg_idx = define_stub("FOG0");
     // Pre-transformed passthrough stubs: a pre-transformed FFP VS emits every
     // one of these user outputs, so any PS it pairs with must claim all of
-    // them by name or the PSO link fails (XPC_ERROR). Stub the names the
-    // shader did not declare itself; an ordinary draw leaves these reading NaN,
-    // which the body never touches. A PS that does declare one of these but
-    // pairs with a non-pre-transformed VS (which never produces them) reads
-    // NaN in place of the zero it read before; that pairing had no correct
-    // source of the attribute either way, so no valid case regresses. Names
-    // match the FFP VS OutputVertex user() names (ffp_compile.cpp).
-    if (!ps_blendweight_used)
-      define_stub("BLENDWEIGHT0");
-    if (!ps_blendindices_used)
-      define_stub("BLENDINDICES0");
-    if (!ps_normal_used)
-      define_stub("NORMAL0");
-    if (!ps_tangent_used)
-      define_stub("TANGENT0");
-    if (!ps_binormal_used)
-      define_stub("BINORMAL0");
-    if (!ps_depth_used)
-      define_stub("DEPTH0");
+    // Note: Do NOT unconditionally stub BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
+    // TANGENT0/BINORMAL0/DEPTH0 on DXSO PS. Metal/AGX allows a VS (e.g.
+    // POSITIONT FFP VS) to emit outputs that a PS does not read, but rejects
+    // any PS input not written by the paired VS ("Failed to materializeAll." on
+    // iPadOS 15.6 AGXMetal13_3 when paired with DXSO VS or non-POSITIONT FFP VS).
+    (void)ps_blendweight_used;
+    (void)ps_blendindices_used;
+    (void)ps_normal_used;
+    (void)ps_tangent_used;
+    (void)ps_binormal_used;
+    (void)ps_depth_used;
   }
 
   // PS point-sprite [[point_coord]] input. When ps_point_sprite is on
@@ -826,15 +818,10 @@ compile_dxso(
   uint32_t clip_dist_field_idx = ~0u;
   if (is_vertex) {
     sig.DefineOutput(air::OutputPosition{.type = air::msl_float4});
-    // 8-element clip-distance array: every VS unconditionally writes
-    // the array even when D3DRS_CLIPPLANEENABLE is 0, because the host
-    // packs only enabled planes consecutively and signals "no plane is
-    // enabled" by setting clip_count to 0; the per-lane select below
-    // then short-circuits to 0.0, which the GPU treats as "not
-    // clipped". This avoids per-draw VS variants keyed on
-    // CLIPPLANEENABLE; DXVK uses the same shape via a spec constant
-    // (src/dxso/dxso_compiler.cpp) for the same reason.
-    clip_dist_field_idx = sig.DefineOutput(air::OutputClipDistance{.count = 8});
+    // Note: Do NOT emit OutputClipDistance on iOS 15.6 (air64-apple-ios15.0.0 /
+    // Metal 2.4). [[clip_distance]] is unsupported on iOS < 16 / Metal 3 and
+    // causes AGXMetal13_3 PSO link failures ("Failed to materializeAll.").
+    (void)clip_dist_field_idx;
     if (sm12_vs_varyings) {
       bool oD_used[2] = {};
       bool oT_used[8] = {};
@@ -886,7 +873,7 @@ compile_dxso(
               .type = air::msl_float4,
           }
       );
-      if (oPts_used)
+      if (oPts_used && vs_inject_point_size)
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
     } else if (sm3_vs_outputs) {
       // SM3 VS: walk dcls, emit one OutputVertex per `dcl_<usage> o#`.
@@ -921,8 +908,26 @@ compile_dxso(
         case DxsoUsage::Fog:
           base = "FOG";
           break;
+        case DxsoUsage::BlendWeight:
+          base = "BLENDWEIGHT";
+          break;
+        case DxsoUsage::BlendIndices:
+          base = "BLENDINDICES";
+          break;
+        case DxsoUsage::Normal:
+          base = "NORMAL";
+          break;
+        case DxsoUsage::Tangent:
+          base = "TANGENT";
+          break;
+        case DxsoUsage::Binormal:
+          base = "BINORMAL";
+          break;
+        case DxsoUsage::Depth:
+          base = "DEPTH";
+          break;
         default:
-          break; // Depth / etc; TODO
+          break;
         }
         if (!base)
           continue;
@@ -972,7 +977,7 @@ compile_dxso(
                 .type = air::msl_float4,
             }
         );
-      if (oPts_used)
+      if (oPts_used && vs_inject_point_size)
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
     }
   } else {
@@ -1130,7 +1135,7 @@ compile_dxso(
   // Bytecode-only oPts (a non-injecting point/other draw) keeps the 1.0
   // default seed.
   Value *oPts_slot = nullptr;
-  if (is_vertex && oPts_arg_idx >= 0) {
+  if (is_vertex && (oPts_arg_idx >= 0 || oPts_used)) {
     oPts_slot = builder.CreateAlloca(float4Ty, nullptr, "oPts");
     Value *seed_splat;
     if (vs_inject_point_size && point_size_arg_idx != ~0u) {
@@ -4055,38 +4060,9 @@ compile_dxso(
         pos = builder.CreateInsertElement(pos, rhw, builder.getInt32(3));
       }
       retval = builder.CreateInsertValue(retval, pos, {0});
-      // User clip planes: emit clip_distance[i] = (i < clip_count)
-      //   ? dot(planes[i], pos) : 0.0
-      // for the 8 plane slots. The host packs enabled planes
-      // consecutively into the buffer; clip_count is the popcount of
-      // D3DRS_CLIPPLANEENABLE. dot is computed lane-wise rather than
-      // through an intrinsic so the IR stays at the same level the
-      // rest of compile_dxso uses (LLVM optimisation passes coalesce
-      // the four FMul + three FAdd into a single fdot).
-      auto *fTy = Type::getFloatTy(context);
-      auto *i32Ty = Type::getInt32Ty(context);
-      auto *cdArrTy = ArrayType::get(fTy, 8);
-      Value *cdArr = UndefValue::get(cdArrTy);
-      auto *cpPtr = fn->getArg(clip_planes_arg_idx);
-      auto *ccPtr = fn->getArg(clip_count_arg_idx);
-      Value *count = builder.CreateLoad(i32Ty, ccPtr);
-      Value *zero_f = ConstantFP::get(fTy, 0.0);
-      for (uint32_t i = 0; i < 8; ++i) {
-        auto *gep = builder.CreateGEP(float4Ty, cpPtr, builder.getInt32(i));
-        Value *plane = builder.CreateLoad(float4Ty, gep);
-        Value *prod = builder.CreateFMul(plane, pos);
-        Value *x = builder.CreateExtractElement(prod, builder.getInt32(0));
-        Value *y = builder.CreateExtractElement(prod, builder.getInt32(1));
-        Value *z = builder.CreateExtractElement(prod, builder.getInt32(2));
-        Value *w = builder.CreateExtractElement(prod, builder.getInt32(3));
-        Value *xy = builder.CreateFAdd(x, y);
-        Value *zw = builder.CreateFAdd(z, w);
-        Value *dot = builder.CreateFAdd(xy, zw);
-        Value *enabled = builder.CreateICmpULT(builder.getInt32(i), count);
-        Value *lane = builder.CreateSelect(enabled, dot, zero_f);
-        cdArr = builder.CreateInsertValue(cdArr, lane, {i});
-      }
-      retval = builder.CreateInsertValue(retval, cdArr, {clip_dist_field_idx});
+      // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
+      (void)clip_planes_arg_idx;
+      (void)clip_count_arg_idx;
     } else {
       // PS: each oC# slot lands at the field DefineOutput assigned
       // in pre-scan order. oC_arg_idx[N] gives the struct index. An oC# whose

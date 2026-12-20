@@ -72,6 +72,11 @@ export CXX="$(xcrun --sdk macosx -f clang++) -target $MAC_TARGET -isysroot $SDKR
 # input remains" never advanced -- Galaxy Angel froze in acmStreamConvert).
 # Every other entry is a symlink back into the submodule.
 SOURCE="$R/build/wine-i386/source"
+python3 "$R/tools/ci/patch-wine-ntdll.py"
+if ! grep -q "futex-ios" "$R/wine/dlls/ntdll/sync.c"; then
+    echo "wine-i386/build.sh: sync.c missing futex-ios patch" >&2
+    exit 1
+fi
 python3 "$R/build/wine-i386/prepare.py" "$R/wine" "$SOURCE"
 
 # ---------------------------------------------------------------- configure
@@ -187,6 +192,9 @@ cpu = 'i686'
 endian = 'little'
 EOF
     cd "$D"
+    # Adds metal_sdk / metal_target to dxmt's meson options (upstream hardcodes
+    # -sdk macosx). The same helper the arm64ec build uses; it is idempotent.
+    python3 "$R/build/dxmt-pe/prepare-meson.py" "$D"
     if [ ! -f build-pe-i386/build.ninja ]; then
         SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
         meson setup --cross-file "$X" --native-file build-osx.txt --buildtype release \
@@ -206,10 +214,17 @@ EOF
     echo "== installed DXMT i386 d3d11/dxgi/d3d10core/winemetal and d3d9 (shim + emulated) =="
     # Every module that carries a command library must be an iOS one; a macOS
     # container is what makes 32-bit d3d11 games abort with MTLLibraryError 1.
+    # A module with no command library at all is fine (dxgi/d3d10core/winemetal
+    # ship none), so only the "still not an iOS one" verdict fails the build.
     for f in d3d11.dll dxgi.dll d3d10core.dll winemetal.dll d3d9-emulated.dll; do
         [ -f "$DEST/$f" ] || continue
-        grep -q 'MTLB' "$DEST/$f" 2>/dev/null || continue
-        python3 "$R/build/dxmt-pe/verify-metallib.py" "$DEST/$f"
+        out="$(python3 "$R/build/dxmt-pe/verify-metallib.py" "$DEST/$f" 2>&1)" || {
+            case "$out" in
+                *"no embedded metallib found"*) ;;   # this module carries none
+                *) echo "$out" >&2; exit 1 ;;
+            esac
+        }
+        printf '%s\n' "$out"
     done
 fi
 

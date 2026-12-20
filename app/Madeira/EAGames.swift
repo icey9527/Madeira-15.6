@@ -82,8 +82,8 @@ struct EAGamesSection: View {
                 if !mine.isEmpty {
                     LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                 } else if ea.signedIn && !ea.refreshing && others.isEmpty && search.isEmpty {
-                    Text(ea.libraryUpdated == nil ? "Pull down to load your EA library."
-                         : "No PC games were found in this EA account.").foregroundStyle(.secondary)
+                    Text(ea.libraryUpdated == nil ? L("Pull down to load your EA library.")
+                         : L("No PC games were found in this EA account.")).foregroundStyle(.secondary)
                 }
                 if ea.signedIn && !others.isEmpty {
                     Button {
@@ -97,7 +97,7 @@ struct EAGamesSection: View {
                                 .rotationEffect(.degrees(showUninstalled ? 90 : 0)).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
-                        .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .accessibilityValue(showUninstalled ? L("Shown") : L("Hidden"))
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
@@ -242,23 +242,23 @@ struct EAGameCell: View {
         if let download {
             badge(state(download))
         } else if item.installed != nil, let entry {
-            LibraryBadges(entry: entry, note: ea.updateAvailable(item.id) ? "Update" : nil).foregroundStyle(.secondary)
+            LibraryBadges(entry: entry, note: ea.updateAvailable(item.id) ? L("Update") : nil).foregroundStyle(.secondary)
         } else if item.installed == nil {
-            badge(item.owned?.downloadable == false ? "Not downloadable" : "Not installed")
+            badge(item.owned?.downloadable == false ? L("Not downloadable") : L("Not installed"))
         }
     }
 
     private func state(_ download: EALibrary.Download) -> String {
         switch download.state {
-        case .queued: return "Waiting"
-        case .active: return download.progress.phase == .verifying ? "Checking files" : "Downloading \(Int(download.progress.fraction * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Download failed"
+        case .queued: return L("Waiting")
+        case .active: return download.progress.phase == .verifying ? L("Checking files") : String(format: L("Downloading %@"), "\(Int(download.progress.fraction * 100))%")
+        case .paused: return L("Paused")
+        case .failed: return L("Download failed")
         }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium)).lineLimit(1)
+        Text(LocalizedStringKey(text)).font(.caption2.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 4)
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(.secondary)
@@ -302,20 +302,20 @@ struct EADownloadStatus: View {
     private var caption: String {
         let p = download.progress
         switch download.state {
-        case .queued: return "Waiting for the other EA download to finish…"
-        case .paused: return p.totalBytes > 0 ? "Paused at \(Int(p.fraction * 100))%" : "Paused"
+        case .queued: return L("Waiting for the other EA download to finish…")
+        case .paused: return p.totalBytes > 0 ? String(format: L("Paused at %@"), "\(Int(p.fraction * 100))%") : L("Paused")
         case .failed(let message): return message
         case .active:
             switch p.phase {
-            case .preparing: return p.step.map { $0 + "…" } ?? "Preparing download…"
-            case .verifying: return "Checking installed files… \(Int(p.fraction * 100))%"
-            case .finishing: return "Finishing…"
+            case .preparing: return p.step.map { $0 + "…" } ?? L("Preparing download…")
+            case .verifying: return String(format: L("Checking installed files… %@"), "\(Int(p.fraction * 100))%")
+            case .finishing: return L("Finishing…")
             case .downloading:
-                var parts = ["\(Int(p.fraction * 100))%", "\(eaBytes(p.doneBytes)) of \(eaBytes(p.totalBytes))"]
+                var parts = ["\(Int(p.fraction * 100))%", String(format: L("%@ of %@"), eaBytes(p.doneBytes), eaBytes(p.totalBytes))]
                 if p.bytesPerSecond > 0 {
                     parts.append("\(eaBytes(UInt64(p.bytesPerSecond)))/s")
                     let left = Double(p.totalBytes - min(p.doneBytes, p.totalBytes)) / p.bytesPerSecond
-                    if left.isFinite, left > 60 { parts.append("about \(Int(left / 60) + 1) min left") }
+                    if left.isFinite, left > 60 { parts.append(String(localized: "about \(Int(left / 60) + 1) min left")) }
                 }
                 return parts.joined(separator: " · ")
             }
@@ -362,8 +362,8 @@ struct EAGameSheet: View {
                         if item.installed == nil {
                             switch ea.sizes[offerID] {
                             case .known(let download, let install):
-                                if download > 0 { LabeledContent15("Download size", value: "About " + ByteCountFormatter.string(fromByteCount: download, countStyle: .file)) }
-                                if install > 0 { LabeledContent15("Size on this device", value: "About " + ByteCountFormatter.string(fromByteCount: install, countStyle: .file)) }
+                                if download > 0 { LabeledContent15("Download size", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: download, countStyle: .file))")) }
+                                if install > 0 { LabeledContent15("Size on this device", value: String(localized: "About \(ByteCountFormatter.string(fromByteCount: install, countStyle: .file))")) }
                             case .unavailable(let reason):
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             case nil:
@@ -385,7 +385,7 @@ struct EAGameSheet: View {
                 freeSpace = EADownloader.freeSpace(at: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             }
             .task(id: offerID) { await ea.loadSize(offerID) }
-            .confirmationDialog(ea.installed[offerID] == nil ? "Cancel this download? Downloaded files are deleted." : "Stop this download?",
+            .confirmationDialog(ea.installed[offerID] == nil ? L("Cancel this download? Downloaded files are deleted.") : L("Stop this download?"),
                                 isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) { ea.cancel(offerID) }
                 Button("Keep downloading", role: .cancel) {}
@@ -412,7 +412,7 @@ struct EAGameSheet: View {
             }.buttonStyle(.borderedProminent)
         } else if let owned = item.owned {
             Button { ea.install(offerID) } label: {
-                steamActionLabel(ea.hasPartialDownload(offerID) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
+                steamActionLabel(ea.hasPartialDownload(offerID) ? LocalizedStringKey("Resume download") : LocalizedStringKey("Install"), symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!ea.signedIn || !owned.downloadable)
         }
     }
@@ -487,7 +487,7 @@ struct EASettingsSection: View {
     var body: some View {
         Section {
             if ea.signedIn {
-                LabeledContent15("Signed in as", value: ea.accountName ?? "EA account")
+                LabeledContent15("Signed in as", value: ea.accountName ?? L("EA account"))
                 Button("Sign out of EA", role: .destructive) { confirmSignOut = true }
             } else {
                 Button { open(.eaSignIn) } label: { Label("Sign in to EA", systemImage: "person.crop.circle.badge.plus") }
@@ -524,7 +524,7 @@ struct EASignInView: View {
             Group {
                 if ea.signedIn {
                     Form {
-                        LabeledContent15("Signed in as", value: ea.accountName ?? "EA account")
+                        LabeledContent15("Signed in as", value: ea.accountName ?? L("EA account"))
                         Button("Sign out", role: .destructive) { ea.signOut() }
                     }
                 } else {
@@ -568,7 +568,7 @@ struct EASignInView: View {
     private func submit(_ text: String) {
         guard !busy else { return }
         guard let code = EAAPI.authorizationCode(in: text) else {
-            failure = "This is not an EA sign-in address. Copy the address of the page EA opens after you sign in."
+            failure = L("This is not an EA sign-in address. Copy the address of the page EA opens after you sign in.")
             return
         }
         busy = true

@@ -66,8 +66,8 @@ struct WineGeckoPin {
     func refresh() { installed = Self.available }
 
     var status: String {
-        if let progress { return "Downloading… \(Int((progress * 100).rounded()))%" }
-        return installed ? "Wine Gecko \(WineGeckoPin.version) is ready" : "Not downloaded"
+        if let progress { return String(format: L("Downloading… %@"), "\(Int((progress * 100).rounded()))%") }
+        return installed ? String(localized: "Wine Gecko \(WineGeckoPin.version) is ready") : L("Not downloaded")
     }
 
     private func log(_ line: String) { LogStore.shared.log("[wine-gecko] " + line) }
@@ -95,7 +95,7 @@ struct WineGeckoPin {
             var values = URLResourceValues(); values.isExcludedFromBackup = true
             var url = root; try url.setResourceValues(values)
         } catch {
-            fail("Could not prepare the Wine Gecko folder: \(error.localizedDescription)"); return
+            fail(String(format: L("Could not prepare the Wine Gecko folder: %@"), error.localizedDescription)); return
         }
         queue = Self.missing
         count = queue.count
@@ -125,10 +125,10 @@ struct WineGeckoPin {
             if failure == nil, let temp {
                 do {
                     if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                        throw WineMonoInstallError.message("WineHQ answered \(http.statusCode).")
+                        throw WineMonoInstallError.message(String(localized: "WineHQ answered \(http.statusCode)."))
                     }
                     guard try WineMonoInstaller.sha256(of: temp) == pin.sha256 else {
-                        throw WineMonoInstallError.message("The download does not match Wine Gecko \(WineGeckoPin.version) (\(pin.arch)).")
+                        throw WineMonoInstallError.message(String(format: L("The download does not match Wine Gecko %@ (%@)."), WineGeckoPin.version, pin.arch))
                     }
                     let fm = FileManager.default
                     try? fm.removeItem(at: partial)
@@ -170,7 +170,7 @@ struct WineGeckoPin {
             }
             log("automatic download not done: \(message)")
         } else {
-            fail("The download failed: \(message)")
+            fail(String(format: L("The download failed: %@"), message))
         }
     }
 
@@ -209,7 +209,7 @@ struct WineGeckoSettingsSection: View {
                     Button("Remove Wine Gecko", role: .destructive) { confirmRemove = true }
                 } else {
                     Button { gecko.install() } label: {
-                        Label(gecko.error == nil ? "Download Wine Gecko" : "Try again", systemImage: "arrow.down.circle")
+                        Label(gecko.error == nil ? L("Download Wine Gecko") : L("Try again"), systemImage: "arrow.down.circle")
                     }
                 }
             }

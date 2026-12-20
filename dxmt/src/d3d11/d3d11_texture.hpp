@@ -4,6 +4,7 @@
 namespace dxmt {
 template <typename TEXTURE_DESC>
 void InitializeTextureData(
-    MTLD3D11Device *pDevice, WMT::Texture target, const TEXTURE_DESC &Desc, const D3D11_SUBRESOURCE_DATA *subresources
+    MTLD3D11Device *pDevice, WMT::Texture target, const TEXTURE_DESC &Desc, const D3D11_SUBRESOURCE_DATA *subresources,
+    WMT::Texture plane1 = {}
 );
 } // namespace dxmt

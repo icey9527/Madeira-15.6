@@ -4,16 +4,20 @@
 
 import Foundation
 
+private func externalStorageL(_ key: String) -> String {
+    Bundle.main.localizedString(forKey: key, value: key, table: "Localizable")
+}
+
 // Adapted from PR #235 for the multiple-drive model in PR #464.
 enum ExternalStorageError: Error, LocalizedError {
     case unsafePath, invalidRecord, mappingConflict, identityMismatch, unavailable
     var errorDescription: String? {
         switch self {
-        case .unsafePath: return "The requested path leaves the external folder."
-        case .invalidRecord: return "The saved external drive registration is invalid."
-        case .mappingConflict: return "The external drive mapping is already in use. Existing files were kept."
-        case .identityMismatch: return "This is not the registered folder. Select the original folder."
-        case .unavailable: return "The external drive is not available. Reconnect it and try again."
+        case .unsafePath: return externalStorageL("The requested path leaves the external folder.")
+        case .invalidRecord: return externalStorageL("The saved external drive registration is invalid.")
+        case .mappingConflict: return externalStorageL("The external drive mapping is already in use. Existing files were kept.")
+        case .identityMismatch: return externalStorageL("This is not the registered folder. Select the original folder.")
+        case .unavailable: return externalStorageL("The external drive is not available. Reconnect it and try again.")
         }
     }
 }

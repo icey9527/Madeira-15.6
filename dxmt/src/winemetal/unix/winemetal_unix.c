@@ -432,6 +432,28 @@ static uint64_t madeira_mem_limit(uint64_t foot) {
   return limit;
 }
 static uint64_t madeira_ml1042_video_budget(uint64_t metal_recommended);
+/* The swap tier's donor pool (ntdll): memory another task owns, so it is not in
+ * our footprint or under the process limit, but it is the device's RAM all the
+ * same. Log 96 (an 8 GB phone, 4088 MB donated, footprint 4.4 -> 5.9 GB, host free
+ * ~120 MB, sub-1 FPS for seconds at a time): the trim below saw only the footprint
+ * and kept the budget at 2.8-4 GB the whole run. Log 95 had the same full pool and
+ * the same trims and played at 26-53 FPS, so the budget was not shown to be the
+ * cause: madeira.cfg vram-count-donor = 1 counts the donated pages too (an A/B,
+ * off by default; the trim then judges the footprint alone, as before). */
+extern void madeira_swap_overlay_stats(unsigned long long *file_mb, unsigned long long *donor_mb,
+                                       unsigned long long *donor_pool_mb, unsigned long long *donor_guarded) __attribute__((weak));
+static uint64_t madeira_donor_in_use(void) {
+  static int on = -1;
+  unsigned long long mb = 0;
+  if (on < 0) {
+    on = madeira_cfg_int("vram-count-donor", 0) != 0;
+    fprintf(stderr, "[wmt] video budget trim %s donated RAM (madeira.cfg vram-count-donor; 1 = counts it, default the footprint alone)\n",
+            on ? "counts" : "leaves out");
+  }
+  if (!on || !madeira_swap_overlay_stats) return 0;
+  madeira_swap_overlay_stats(NULL, &mb, NULL, NULL);
+  return (uint64_t)mb << 20;
+}
 /* ml1075: DYNAMIC BUDGET. The number above is a one-off: the game read it once
  * and then grew its heap through a cutscene until jetsam (ph-rdr42: guest heap
  * 2.3 -> 4.0 GB, footprint 4.7 -> 7.9 GB, killed at 8.19). On Windows, DXGI's
@@ -450,7 +472,7 @@ static uint64_t madeira_ml1075_dynamic_budget(uint64_t base) {
   last_ns = now;
   {
     task_vm_info_data_t vmi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-    uint64_t foot = 0, limit, high, budget = base;
+    uint64_t foot = 0, limit, high, budget = base, donor = 0, over = 0;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt) == KERN_SUCCESS) foot = vmi.phys_footprint;
     limit = madeira_mem_limit(foot);
     /* ml1103: madeira.cfg vram-trim-mb = distance below the kill line where the
@@ -460,14 +482,21 @@ static uint64_t madeira_ml1075_dynamic_budget(uint64_t base) {
      * game went back to evicting and re-streaming (the pop-in). */
     { static long long trim_mb = -1; if (trim_mb < 0) { trim_mb = madeira_cfg_int("vram-trim-mb", 1536); if (trim_mb < 0) trim_mb = 1536;
         fprintf(stderr, "[wmt] ml1103 video budget trim starts %lld MB below the kill line (madeira.cfg vram-trim-mb; 0 = never)\n", trim_mb); }
-      high = trim_mb ? (limit > ((uint64_t)trim_mb << 20) ? limit - ((uint64_t)trim_mb << 20) : 0) : ~0ull; }
-    if (foot > high) budget = base > foot - high ? base - (foot - high) : 0;
+      high = trim_mb ? (limit > ((uint64_t)trim_mb << 20) ? limit - ((uint64_t)trim_mb << 20) : 0) : ~0ull;
+      if (foot > high) over = foot - high;
+      /* The same distance below the RAM cap, for the footprint and the donated pages together. */
+      donor = madeira_donor_in_use();
+      if (donor && trim_mb) {
+        uint64_t cap = madeira_ram_cap(), room = cap > ((uint64_t)trim_mb << 20) ? cap - ((uint64_t)trim_mb << 20) : 0;
+        if (cap && foot + donor > room && foot + donor - room > over) over = foot + donor - room;
+      } }
+    if (over) budget = base > over ? base - over : 0;
     if (budget < (768ull << 20)) budget = 768ull << 20;
     if (budget > base) budget = base;
     if (!last_logged || (last_logged > budget ? last_logged - budget : budget - last_logged) >= (64ull << 20) || (calls % 5000) == 0) {
-      fprintf(stderr, "[wmt] ml1075 video budget now %llu MB (base %llu, footprint %llu of %llu MB; %lu queries so far)\n",
+      fprintf(stderr, "[wmt] ml1075 video budget now %llu MB (base %llu, footprint %llu of %llu MB, donated %llu MB; %lu queries so far)\n",
               (unsigned long long)(budget >> 20), (unsigned long long)(base >> 20), (unsigned long long)(foot >> 20),
-              (unsigned long long)(limit >> 20), calls);
+              (unsigned long long)(limit >> 20), (unsigned long long)(donor >> 20), calls);
       last_logged = budget;
     }
     last_budget = budget;
@@ -910,6 +939,21 @@ _MTLDevice_newSamplerState(void *obj) {
   sampler_desc.lodAverage = info->lod_average;
   sampler_desc.normalizedCoordinates = info->normalized_coords;
   sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
+  { /* madeira-bcd: native sampler reduction (tools/patch-winemetal-sampler-reduction.py) */
+    static int on = -1, said;
+    uint8_t tag = ((const uint8_t *)info)[__builtin_offsetof(struct WMTSamplerInfo, support_argument_buffers) + 1];
+    if (on < 0) on = madeira_cfg_int("sampler-reduction", 0) == 3;
+    if (on && (tag == 0xA1 || tag == 0xA2)) {
+      SEL sel = sel_registerName("setReductionMode:");
+      int ok = [device supportsFamily:(MTLGPUFamily)1010] && [sampler_desc respondsToSelector:sel];
+      if (ok) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(sampler_desc, sel, (NSUInteger)(tag & 3));
+      if (said++ < 6)
+        fprintf(stderr, "[sampler-reduction] madeira-bcd %s sampler: %s (min %lu mag %lu mip %lu)\n",
+                tag == 0xA1 ? "MINIMUM" : "MAXIMUM",
+                ok ? "Metal reductionMode set" : "this device has no Metal reduction (needs an Apple10 GPU and iOS 26) -- averaging",
+                (unsigned long)info->min_filter, (unsigned long)info->mag_filter, (unsigned long)info->mip_filter);
+    }
+  }
 
   id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
   info->gpu_resource_id = info->support_argument_buffers ? madeira_gpu_resource_id(sampler) : 0;
@@ -1020,8 +1064,11 @@ static bool query_bc_support(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (dev) {
       snprintf(dev_class, sizeof(dev_class), "%s", object_getClassName(dev));   /* ml1249: MTLDebugDevice = validation on */
-      if ([dev respondsToSelector:@selector(supportsBCTextureCompression)])
-        supported = [dev supportsBCTextureCompression];
+      /* Same availability gate as _MTLDevice_supportsBCTextureCompression: on
+       * iPadOS 15.6 an M-series GPU answers YES, but Metal refuses the format. */
+      if (@available(iOS 16.4, macOS 11.0, *))
+        if ([dev respondsToSelector:@selector(supportsBCTextureCompression)])
+          supported = [dev supportsBCTextureCompression];
       if ([dev respondsToSelector:@selector(supports32BitFloatFiltering)])
         float32_filter = [dev supports32BitFloatFiltering] ? 1 : 0;
       [dev release];
@@ -1420,6 +1467,380 @@ _NSObject_description(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* PIPELINE ARCHIVE (madeira.cfg pso-archive = 1, read by madeira-d3d12;
+ * default 0). Metal keeps what it compiled in its own cache, which iOS can empty
+ * between sessions: logs 2026-10-26 found 6,904 of 6,986 pipelines there in one
+ * session and 19 of the first 500 in the next, which then compiled for minutes at
+ * 420-550 ms each. madeira-d3d12 names a directory (MadeiraCtl op 11: its shader
+ * cache build directory, one folder per executable). Every render and compute
+ * pipeline created below looks in the archives saved there first
+ * (MTLPipelineOptionFailOnBinaryArchiveMiss, so a miss costs a lookup, not a
+ * compile). A pipeline that is not there is created as before and added, on a
+ * utility queue, to an open archive that is saved as the next chunk file every
+ * MADEIRA_ARCH_CHUNK pipelines and 10 s after the last one; a saved chunk joins
+ * the lookup list at once. A chunk Metal cannot load (another OS or GPU) is
+ * deleted. The files live in the app's Documents (the Wine prefix), which iOS
+ * does not purge. madeira-d3d12 names a directory that outlives builds (a new
+ * build's converter that writes the same shader finds it; a changed shader is
+ * a miss), so the chunks are capped: MADEIRA_PSO_ARCHIVE_MB (default 1024) in
+ * all, the oldest deleted at load down to three quarters of it, and no chunk
+ * added once a session reaches it.
+ *
+ * Inline add (log 2026-10-27 01:00, the first session with an empty directory):
+ * the queue add compiled every pipeline a second time (avg 94 ms rising to
+ * 403 ms an add, one queue) and kept 1,536 of the 6,027 misses by the end. A
+ * miss now takes one of MADEIRA_ARCH_SLOTS open archives (one thread at a time),
+ * is compiled once by the add and created from that archive; with every slot
+ * busy, or the add refused, it is created and queued as before. A full slot is
+ * saved as a chunk on the queue. MADEIRA_PSO_ARCHIVE_INLINE=0 = the queue only. */
+#include <dirent.h>
+#define MADEIRA_ARCH_CHUNK 128
+static char madeira_arch_dir[1024];
+static _Atomic int madeira_arch_named;           /* 0 none, 1 being written, 2 ready */
+static os_unfair_lock madeira_arch_lock = OS_UNFAIR_LOCK_INIT;
+static NSArray *madeira_arch_list;               /* saved chunks; replaced whole, never mutated */
+static dispatch_queue_t madeira_arch_q;          /* adds and saves, in order */
+static id<MTLDevice> madeira_arch_device;
+static id<MTLBinaryArchive> madeira_arch_open;   /* madeira_arch_q only */
+static unsigned madeira_arch_open_n, madeira_arch_next, madeira_arch_timer;
+static uint64_t madeira_arch_last_add;
+static _Atomic unsigned long long madeira_arch_bytes, madeira_arch_cap;   /* all chunks; the cap */
+static _Atomic long madeira_arch_hits, madeira_arch_misses, madeira_arch_added, madeira_arch_add_failed;
+static _Atomic uint64_t madeira_arch_add_ns;
+#define MADEIRA_ARCH_SLOTS 4
+static struct madeira_arch_slot {
+  os_unfair_lock lock;
+  id<MTLBinaryArchive> open;
+  unsigned n;
+  uint64_t last;
+} madeira_arch_slots[MADEIRA_ARCH_SLOTS];
+static _Atomic long madeira_arch_inline, madeira_arch_inline_slow;
+static _Atomic uint64_t madeira_arch_inline_add_ns, madeira_arch_inline_create_ns;
+
+static int madeira_arch_inline_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_PSO_ARCHIVE_INLINE");
+    on = !(e && !strcmp(e, "0"));
+  }
+  return on;
+}
+
+static int madeira_arch_name(const char *dir) {
+  int expect = 0;
+  if (!dir || !*dir || strlen(dir) >= sizeof madeira_arch_dir) return 0;
+  if (!atomic_compare_exchange_strong(&madeira_arch_named, &expect, 1))
+    return !strcmp(madeira_arch_dir, dir);   /* named already: the same directory is fine */
+  strcpy(madeira_arch_dir, dir);
+  mkdir(madeira_arch_dir, 0755);
+  atomic_store_explicit(&madeira_arch_named, 2, memory_order_release);
+  return 1;
+}
+
+static id<MTLBinaryArchive> madeira_arch_open_file(const char *path, NSError **err) {
+  MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+  id<MTLBinaryArchive> a;
+  desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+  a = [madeira_arch_device newBinaryArchiveWithDescriptor:desc error:err];
+  [desc release];
+  return a;
+}
+
+struct madeira_arch_file { unsigned k; unsigned long long size; };
+static int madeira_arch_file_cmp(const void *x, const void *y) {
+  unsigned a = ((const struct madeira_arch_file *)x)->k, b = ((const struct madeira_arch_file *)y)->k;
+  return a < b ? -1 : a > b;
+}
+
+static void madeira_arch_load(id<MTLDevice> device) {
+  NSMutableArray *list = [[NSMutableArray alloc] init];
+  struct madeira_arch_file *files = NULL;
+  unsigned bad = 0, old = 0, next = 0, nfiles = 0, room = 0;
+  int prune;
+  unsigned long long bytes = 0, total = 0, cap;
+  const char *env = getenv("MADEIRA_PSO_ARCHIVE_MB");
+  DIR *d;
+  struct dirent *e;
+  cap = (env && atoi(env) > 0 ? (unsigned long long)atoi(env) : 1024ull) << 20;
+  atomic_store_explicit(&madeira_arch_cap, cap, memory_order_relaxed);
+  madeira_arch_device = [device retain];
+  madeira_arch_q = dispatch_queue_create("madeira.pso-archive",
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  if ((d = opendir(madeira_arch_dir))) {
+    while ((e = readdir(d))) {
+      char path[1200];
+      unsigned k;
+      int used = 0;
+      struct stat st;
+      if (sscanf(e->d_name, "chunk-%u%n", &k, &used) != 1 || !used) continue;
+      snprintf(path, sizeof path, "%s/%s", madeira_arch_dir, e->d_name);
+      if (strcmp(e->d_name + used, ".metalar")) { unlink(path); continue; }   /* a save that did not finish */
+      if (k >= next) next = k + 1;
+      if (stat(path, &st)) continue;
+      if (nfiles == room) {
+        struct madeira_arch_file *grown = realloc(files, (room = room ? room * 2 : 64) * sizeof *files);
+        if (!grown) break;
+        files = grown;
+      }
+      files[nfiles].k = k;
+      files[nfiles++].size = (unsigned long long)st.st_size;
+      total += (unsigned long long)st.st_size;
+    }
+    closedir(d);
+  }
+  if (nfiles) qsort(files, nfiles, sizeof *files, madeira_arch_file_cmp);
+  prune = total > cap;
+  for (unsigned i = 0; i < nfiles; i++) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/chunk-%u.metalar", madeira_arch_dir, files[i].k);
+    if (prune && total > cap / 4 * 3) {   /* over the cap: the oldest go, down to three quarters */
+      unlink(path);
+      total -= files[i].size;
+      old++;
+      continue;
+    }
+    @autoreleasepool {
+      NSError *err = nil;
+      id<MTLBinaryArchive> a = madeira_arch_open_file(path, &err);
+      if (a && !err) {
+        [list addObject:a];
+        bytes += files[i].size;
+      } else {
+        unlink(path);
+        bad++;
+      }
+      [a release];
+    }
+  }
+  free(files);
+  atomic_store_explicit(&madeira_arch_bytes, bytes, memory_order_relaxed);
+  madeira_arch_next = next;
+  os_unfair_lock_lock(&madeira_arch_lock);
+  madeira_arch_list = list;
+  os_unfair_lock_unlock(&madeira_arch_lock);
+  fprintf(stderr, "[pso-archive] %lu saved chunk(s), %llu MB of %llu, in %s; %u unreadable and %u old chunk(s) "
+                  "deleted (madeira.cfg pso-archive, MADEIRA_PSO_ARCHIVE_MB)\n", (unsigned long)list.count, bytes >> 20,
+          cap >> 20, madeira_arch_dir, bad, old);
+}
+
+static int madeira_arch_full(void) {
+  return atomic_load_explicit(&madeira_arch_bytes, memory_order_relaxed) >=
+         atomic_load_explicit(&madeira_arch_cap, memory_order_relaxed);
+}
+
+/* The saved chunks (retained; the caller releases), an empty list while none is
+ * saved yet, or nil when no directory was named. */
+static NSArray *madeira_arch_lookup(id<MTLDevice> device) {
+  static dispatch_once_t once;
+  NSArray *list;
+  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) != 2 || !device) return nil;
+  dispatch_once(&once, ^{ madeira_arch_load(device); });
+  os_unfair_lock_lock(&madeira_arch_lock);
+  list = [madeira_arch_list retain];
+  os_unfair_lock_unlock(&madeira_arch_lock);
+  return list;
+}
+
+static void madeira_arch_say(const char *what) {
+  long added = atomic_load_explicit(&madeira_arch_added, memory_order_relaxed);
+  long in = atomic_load_explicit(&madeira_arch_inline, memory_order_relaxed);
+  fprintf(stderr, "[pso-archive] %s: %ld pipelines found in the saved chunks, %ld not (%ld added, avg %.1f ms "
+                  "an add, %ld failed); inline %ld (avg %.1f ms the add, %.1f ms the create from it, %ld created slowly)\n",
+          what,
+          atomic_load_explicit(&madeira_arch_hits, memory_order_relaxed),
+          atomic_load_explicit(&madeira_arch_misses, memory_order_relaxed), added,
+          added ? (double)atomic_load_explicit(&madeira_arch_add_ns, memory_order_relaxed) / 1e6 / added : 0.0,
+          atomic_load_explicit(&madeira_arch_add_failed, memory_order_relaxed), in,
+          in ? (double)atomic_load_explicit(&madeira_arch_inline_add_ns, memory_order_relaxed) / 1e6 / in : 0.0,
+          in ? (double)atomic_load_explicit(&madeira_arch_inline_create_ns, memory_order_relaxed) / 1e6 / in : 0.0,
+          atomic_load_explicit(&madeira_arch_inline_slow, memory_order_relaxed));
+}
+
+static void madeira_arch_note_hit(void) {
+  long n = atomic_fetch_add_explicit(&madeira_arch_hits, 1, memory_order_relaxed) + 1;
+  if (n == 1 || (n % 2000) == 0) madeira_arch_say(n == 1 ? "first pipeline from the saved chunks" : "so far");
+}
+
+/* madeira_arch_q: an archive of n pipelines becomes the next chunk file and joins
+ * the lookup list. The caller keeps its reference. */
+static void madeira_arch_save_archive(id<MTLBinaryArchive> open, unsigned n) {
+  char tmp[1200], path[1200];
+  NSError *err = nil;
+  unsigned k;
+  id<MTLBinaryArchive> a;
+  struct stat st;
+  BOOL ok;
+  if (!open || !n) return;
+  k = madeira_arch_next++;
+  snprintf(tmp, sizeof tmp, "%s/chunk-%u.tmp", madeira_arch_dir, k);
+  snprintf(path, sizeof path, "%s/chunk-%u.metalar", madeira_arch_dir, k);
+  ok = [open serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp]] error:&err];
+  if (!ok || err || rename(tmp, path)) {
+    unlink(tmp);
+    fprintf(stderr, "[pso-archive] chunk %u NOT saved (%u pipelines): %s\n", k, n,
+            err ? [[err localizedDescription] UTF8String] : "rename failed");
+    return;
+  }
+  if (!stat(path, &st)) atomic_fetch_add_explicit(&madeira_arch_bytes, (unsigned long long)st.st_size, memory_order_relaxed);
+  err = nil;
+  a = madeira_arch_open_file(path, &err);
+  if (a && !err) {
+    NSArray *old;
+    os_unfair_lock_lock(&madeira_arch_lock);
+    old = madeira_arch_list;
+    madeira_arch_list = [[old arrayByAddingObject:a] retain];
+    os_unfair_lock_unlock(&madeira_arch_lock);
+    [old release];
+  }
+  [a release];
+  {
+    char what[160];
+    snprintf(what, sizeof what, "chunk %u saved, %u pipelines, %lld KB", k, n,
+             stat(path, &st) ? -1ll : (long long)(st.st_size >> 10));
+    madeira_arch_say(what);
+  }
+}
+
+/* madeira_arch_q: the queue's open archive. */
+static void madeira_arch_save(void) {
+  unsigned n = madeira_arch_open_n;
+  madeira_arch_open_n = 0;
+  madeira_arch_save_archive(madeira_arch_open, n);
+  [madeira_arch_open release];
+  madeira_arch_open = nil;
+}
+
+/* madeira_arch_q: a slot's archive, handed over when it filled up or went idle. */
+static void madeira_arch_save_handed(id<MTLBinaryArchive> open, unsigned n) {
+  dispatch_async(madeira_arch_q, ^{
+    @autoreleasepool { madeira_arch_save_archive(open, n); }
+    [open release];
+  });
+}
+
+/* madeira_arch_q: save the open archive once 10 s have passed without an add. */
+static void madeira_arch_arm(void) {
+  if (madeira_arch_timer) return;
+  madeira_arch_timer = 1;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), madeira_arch_q, ^{
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int again = 0;
+    madeira_arch_timer = 0;
+    if (madeira_arch_open_n) {
+      if (now - madeira_arch_last_add >= 9500000000ull) madeira_arch_save();
+      else again = 1;
+    }
+    for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS; i++) {   /* a slot in use is busy, not idle */
+      struct madeira_arch_slot *s = &madeira_arch_slots[i];
+      if (!os_unfair_lock_trylock(&s->lock)) { again = 1; continue; }
+      if (s->n && now - s->last >= 9500000000ull) {
+        @autoreleasepool { madeira_arch_save_archive(s->open, s->n); }
+        [s->open release];
+        s->open = nil;
+        s->n = 0;
+      } else if (s->n) {
+        again = 1;
+      }
+      os_unfair_lock_unlock(&s->lock);
+    }
+    if (again) madeira_arch_arm();
+  });
+}
+
+/* A pipeline the saved chunks did not have, created: add its functions to the
+ * open archive. kind 0 render, 1 compute. The descriptor is copied (the copy
+ * holds the functions); its lookup list is cleared. */
+static void madeira_arch_add(id descriptor, int kind) {
+  id copy;
+  if (madeira_arch_full()) return;
+  copy = [descriptor copy];
+  [copy setBinaryArchives:nil];
+  atomic_fetch_add_explicit(&madeira_arch_misses, 1, memory_order_relaxed);
+  dispatch_async(madeira_arch_q, ^{
+    @autoreleasepool {
+      NSError *err = nil;
+      BOOL ok = NO;
+      uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (!madeira_arch_open && !madeira_arch_full()) {
+        MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+        madeira_arch_open = [madeira_arch_device newBinaryArchiveWithDescriptor:desc error:&err];
+        [desc release];
+        err = nil;
+      }
+      if (madeira_arch_open)
+        ok = kind ? [madeira_arch_open addComputePipelineFunctionsWithDescriptor:copy error:&err]
+                  : [madeira_arch_open addRenderPipelineFunctionsWithDescriptor:copy error:&err];
+      [copy release];
+      madeira_arch_last_add = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (ok && !err) {
+        atomic_fetch_add_explicit(&madeira_arch_added, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&madeira_arch_add_ns, madeira_arch_last_add - t0, memory_order_relaxed);
+        if (++madeira_arch_open_n >= MADEIRA_ARCH_CHUNK) madeira_arch_save();
+      } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
+        fprintf(stderr, "[pso-archive] an add failed: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "no open archive");
+      }
+      if (madeira_arch_open_n) madeira_arch_arm();
+    }
+  });
+}
+
+/* A pipeline the saved chunks did not have: compiled once by an add to a slot's
+ * archive and created from it; the pipeline (retained), or 0 with *err untouched
+ * when no slot was free or the add refused it (the caller creates and queues it).
+ * kind 0 render, 1 compute. */
+static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int kind, MTLPipelineOption options,
+                                        NSError **err) {
+  struct madeira_arch_slot *s = NULL;
+  obj_handle_t pso = 0;
+  NSError *e = nil;
+  BOOL ok;
+  uint64_t t0, t1, t2;
+  if (!madeira_arch_inline_on() || !madeira_arch_q || madeira_arch_full()) return 0;
+  for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS && !s; i++)
+    if (os_unfair_lock_trylock(&madeira_arch_slots[i].lock)) s = &madeira_arch_slots[i];
+  if (!s) return 0;
+  if (!s->open) {
+    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+    s->open = [device newBinaryArchiveWithDescriptor:desc error:&e];
+    [desc release];
+    e = nil;
+  }
+  t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  ok = s->open && (kind ? [s->open addComputePipelineFunctionsWithDescriptor:descriptor error:&e]
+                        : [s->open addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]);
+  t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (ok && !e) {
+    [descriptor setBinaryArchives:@[ s->open ]];
+    pso = kind ? (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options
+                                                                  reflection:nil error:err]
+               : (obj_handle_t)[device newRenderPipelineStateWithDescriptor:descriptor options:options
+                                                                 reflection:nil error:err];
+    [descriptor setBinaryArchives:nil];
+    t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    s->last = t2;
+    if (pso) {
+      atomic_fetch_add_explicit(&madeira_arch_misses, 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&madeira_arch_inline, 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&madeira_arch_inline_add_ns, t1 - t0, memory_order_relaxed);
+      atomic_fetch_add_explicit(&madeira_arch_inline_create_ns, t2 - t1, memory_order_relaxed);
+      if (t2 - t1 > 20000000ull)   /* not taken from the archive: compiled again */
+        atomic_fetch_add_explicit(&madeira_arch_inline_slow, 1, memory_order_relaxed);
+      if (++s->n >= MADEIRA_ARCH_CHUNK) {
+        madeira_arch_save_handed(s->open, s->n);   /* the queue takes the reference */
+        s->open = nil;
+        s->n = 0;
+      }
+    }
+  } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
+    fprintf(stderr, "[pso-archive] an inline add failed: %s\n",
+            e ? [[e localizedDescription] UTF8String] : "no open archive");
+  }
+  os_unfair_lock_unlock(&s->lock);
+  if (pso) dispatch_async(madeira_arch_q, ^{ madeira_arch_arm(); });
+  return pso;
+}
+
 static NTSTATUS
 _MTLDevice_newComputePipelineState(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
@@ -1448,8 +1869,28 @@ _MTLDevice_newComputePipelineState(void *obj) {
                                                     count:info->num_binary_archives_for_lookup];
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup(device);
+  params->ret_pso = 0;
+  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
+    descriptor.binaryArchives = madeira_arch;
+    params->ret_pso = (obj_handle_t)[device
+        newComputePipelineStateWithDescriptor:descriptor
+                                      options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
+                                   reflection:nil
+                                        error:&err];
+    descriptor.binaryArchives = nil;
+    if (params->ret_pso) madeira_arch_note_hit();
+    else err = NULL;
+  }
+  if (!params->ret_pso && madeira_arch)
+    params->ret_pso = madeira_arch_create(device, descriptor, 1, options, &err);
+  if (!params->ret_pso) {
+    err = NULL;
+    params->ret_pso =
+        (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 1);
+  }
+  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
@@ -1494,6 +1935,16 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* madeira-bcd: rp-lean (tools/patch-winemetal-rp-lean.py). A render pass fills
+ * only the colour attachments it uses: a slot with no texture and no resolve
+ * texture is not part of the pass in Metal, and a fresh descriptor's slot has
+ * none. madeira.cfg rp-lean = 0 fills all eight as before. */
+static int madeira_rp_lean_on(void) {
+  static int on = -1;
+  if (on < 0) on = madeira_cfg_int("rp-lean", 1) ? 1 : 0;
+  return on;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
@@ -1515,7 +1966,28 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     return STATUS_SUCCESS;
   }
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
+  const int madeira_lean = madeira_rp_lean_on();   /* madeira-bcd: rp-lean */
   for (unsigned i = 0; i < 8; i++) {
+    if (madeira_lean) {   /* madeira-bcd: rp-lean -- the slots the pass uses, one lookup each */
+      if (!info->colors[i].texture && !info->colors[i].resolve_texture)
+        continue;
+      MTLRenderPassColorAttachmentDescriptor *madeira_att = descriptor.colorAttachments[i];
+      madeira_att.clearColor = MTLClearColorMake(
+          info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
+          info->colors[i].clear_color.a
+      );
+      madeira_att.level = info->colors[i].level;
+      madeira_att.slice = info->colors[i].slice;
+      madeira_att.depthPlane = info->colors[i].depth_plane;
+      madeira_att.texture = (id<MTLTexture>)info->colors[i].texture;
+      madeira_att.loadAction = (MTLLoadAction)info->colors[i].load_action;
+      madeira_att.storeAction = (MTLStoreAction)info->colors[i].store_action;
+      madeira_att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+      madeira_att.resolveLevel = info->colors[i].resolve_level;
+      madeira_att.resolveSlice = info->colors[i].resolve_slice;
+      madeira_att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+      continue;
+    }
     descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
         info->colors[i].clear_color.a
@@ -1701,10 +2173,30 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
+  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup((id<MTLDevice>)params->device);
+  params->ret_pso = 0;
+  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
+    descriptor.binaryArchives = madeira_arch;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
+        newRenderPipelineStateWithDescriptor:descriptor
+                                     options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
+                                  reflection:nil
+                                       error:&err];
+    descriptor.binaryArchives = nil;
+    if (params->ret_pso) madeira_arch_note_hit();
+    else err = NULL;
+  }
+  if (!params->ret_pso && madeira_arch)
+    params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
+  if (!params->ret_pso) {
+    err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
+                                                                                                options:options
+                                                                                             reflection:nil
+                                                                                                  error:&err];
+    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 0);
+  }
+  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
@@ -1800,10 +2292,30 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
+  NSArray *madeira_arch = descriptor.binaryArchives ? nil : madeira_arch_lookup((id<MTLDevice>)params->device);
+  params->ret_pso = 0;
+  if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
+    descriptor.binaryArchives = madeira_arch;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
+        newRenderPipelineStateWithDescriptor:descriptor
+                                     options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
+                                  reflection:nil
+                                       error:&err];
+    descriptor.binaryArchives = nil;
+    if (params->ret_pso) madeira_arch_note_hit();
+    else err = NULL;
+  }
+  if (!params->ret_pso && madeira_arch)
+    params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
+  if (!params->ret_pso) {
+    err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
+                                                                                                options:options
+                                                                                             reflection:nil
+                                                                                                  error:&err];
+    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 0);
+  }
+  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
@@ -1811,6 +2323,52 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
   }
   [descriptor release];
   return STATUS_SUCCESS;
+}
+
+/* madeira-bcd: empty fragment function (tools/patch-winemetal-null-fragment.py).
+ * Metal ABORTS on a mesh pipeline with rasterization on and no fragment
+ * function; D3D allows a pipeline with no pixel shader (Horizon Zero Dawn's
+ * VS + GS pipelines killed its pipeline thread, build 469). Such a pipeline
+ * gets an empty fragment function and no colour writes; gs-null-fragment = 0
+ * refuses it instead. Returns 0 when the pipeline must be refused. */
+static id<MTLLibrary> madeira_null_fs_lib;   /* kept for the process, like the function */
+static id<MTLFunction> madeira_null_fs_fn;
+static id<MTLDevice> madeira_null_fs_dev;
+
+static id<MTLFunction> madeira_null_fs_get(id<MTLDevice> dev) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSError *e = nil;
+    madeira_null_fs_lib = [dev newLibraryWithSource:@"fragment void madeira_null_fragment() {}" options:nil error:&e];
+    madeira_null_fs_fn = madeira_null_fs_lib ? [madeira_null_fs_lib newFunctionWithName:@"madeira_null_fragment"] : nil;
+    madeira_null_fs_dev = dev;
+    if (!madeira_null_fs_fn)
+      fprintf(stderr, "[null-fs] madeira-bcd empty fragment function could not be compiled: %s\n",
+              e ? [[e localizedDescription] UTF8String] : "?");
+  });
+  return madeira_null_fs_dev == dev ? madeira_null_fs_fn : nil;
+}
+
+static int madeira_null_fs_fix(id<MTLDevice> dev, MTLMeshRenderPipelineDescriptor *d, const char *who) {
+  static long long on = -1;
+  static unsigned said;
+  id<MTLFunction> f;
+  if (d.fragmentFunction || !d.rasterizationEnabled) return 1;
+  if (on < 0) on = madeira_cfg_int("gs-null-fragment", 1) ? 1 : 0;
+  f = on ? madeira_null_fs_get(dev) : nil;
+  if (!f) {
+    if (said++ < 8)
+      fprintf(stderr, "[null-fs] madeira-bcd %s pipeline with no pixel shader REFUSED (%s)\n", who,
+              on ? "no empty fragment function" : "gs-null-fragment = 0");
+    return 0;
+  }
+  d.fragmentFunction = f;
+  for (unsigned c = 0; c < 8; c++) d.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
+  d.alphaToCoverageEnabled = NO;
+  if (said++ < 8)
+    fprintf(stderr, "[null-fs] madeira-bcd %s pipeline with no pixel shader: empty fragment function, "
+                    "no colour writes (gs-null-fragment = 0 refuses it)\n", who);
+  return 1;
 }
 
 static NTSTATUS
@@ -1885,6 +2443,12 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   }
 #endif
+  if (!madeira_null_fs_fix((id<MTLDevice>)params->device, descriptor, "mesh")) {   /* madeira-bcd */
+    params->ret_pso = 0;
+    params->ret_error = 0;
+    [descriptor release];
+    return STATUS_SUCCESS;
+  }
   NSError *err = NULL;
   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
                                                                                                   options:options
@@ -2698,6 +3262,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
       struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
           (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
+      /* madeira-bcd: DXIL tessellation, indirect (same marker as the direct draw) */
+      if (body->reserved[1] == 0x7e55 && body->reserved[0])
+        [encoder setObjectThreadgroupMemoryLength:body->reserved[0] atIndex:0];
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                                  indirectBufferOffset:body->indirect_args_offset
                           threadsPerObjectThreadgroup:MTLSizeMake(
@@ -3018,6 +3585,15 @@ static inline void madeira_log_present_cadence(const char *path, double after) {
     last_wait_us = cur_wait_us; last_req_us = cur_req_us;
     last_wc = cur_wc; last_wt = cur_wt; last_rq = cur_rq;
   }
+}
+
+/* The performance overlay's frame times (Madeira's Winios.m, owner 2026-10-28):
+ * each present is marked with its drawable's layer, after any frame cap's wait,
+ * so the intervals are the ones the player sees. Weak: a winemetal linked
+ * without the app has no marks. */
+extern void madeira_frame_mark(const void *layer) __attribute__((weak));
+static inline void madeira_frame_mark_drawable(id drawable) {
+  if (madeira_frame_mark && drawable) madeira_frame_mark((const void *)[(id<CAMetalDrawable>)drawable layer]);
 }
 
 /* iOS-Madeira 2026-05-18: exposed for SwiftUI FPS overlay. Reads the
@@ -3432,9 +4008,62 @@ static int madeira_fg_present_inner(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
             g_fg.generated, g_fg.frames, g_fg.no_drawable, g_fg.dt * 1000.0);
   return 1;
 }
+/* One layer at a time: the largest one presenting. Every Wine process presents
+ * through this call, so a launcher's or a browser helper's windows alternated
+ * with the game's on the one shared state, from several threads, and rebuilt
+ * the interpolator nearly every frame; a helper killed with its process inside
+ * that rebuild left an encoder open and Metal aborted the app. Other layers
+ * present as usual; a layer that has not presented for 2 s gives the binding
+ * up. MADEIRA_FRAMEGEN_ONE_LAYER=0 follows every layer again (the lock stays). */
+static void *g_fg_layer;                 /* compared, never dereferenced */
+static uint64_t g_fg_layer_abs, g_fg_layer_area;
+static pthread_mutex_t g_fg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_fg_one_layer = -1;
+static unsigned long long g_fg_busy;
+
+static int madeira_fg_other_layer(void *layer, uint64_t area, uint64_t now) {
+  static mach_timebase_info_data_t tb;
+  void *bound = __atomic_load_n(&g_fg_layer, __ATOMIC_ACQUIRE);
+  uint64_t seen = __atomic_load_n(&g_fg_layer_abs, __ATOMIC_RELAXED);
+  if (!bound || layer == bound) return 0;
+  if (!tb.denom) mach_timebase_info(&tb);
+  if (now > seen && (now - seen) * tb.numer / tb.denom > 2000000000ull) return 0;
+  return area <= __atomic_load_n(&g_fg_layer_area, __ATOMIC_RELAXED);
+}
+
 static int madeira_fg_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+  void *layer = (void *)drawable.layer;
+  id<MTLTexture> t = drawable.texture;
+  uint64_t area = t ? (uint64_t)t.width * t.height : 0, now = mach_absolute_time();
   int r;
+  if (g_fg_one_layer < 0) {
+    const char *e = getenv("MADEIRA_FRAMEGEN_ONE_LAYER");
+    g_fg_one_layer = !(e && *e == '0');
+  }
+  if (g_fg_one_layer && madeira_fg_other_layer(layer, area, now)) return 0;
+  /* Never wait: a thread killed with its process can leave the lock held. */
+  if (pthread_mutex_trylock(&g_fg_mu)) {
+    if (!(g_fg_busy++ % 600))
+      dprintf(STDERR_FILENO, "[framegen] busy on another thread: this frame presents as usual (%llu)\n", g_fg_busy);
+    return 0;
+  }
+  if (g_fg_one_layer) {
+    if (madeira_fg_other_layer(layer, area, now)) {
+      pthread_mutex_unlock(&g_fg_mu);
+      return 0;
+    }
+    if (layer != g_fg_layer) {
+      if (g_fg_layer)
+        dprintf(STDERR_FILENO, "[framegen] follows layer %p (%llu px) instead of %p (%llu px)\n", layer,
+                (unsigned long long)area, g_fg_layer, (unsigned long long)g_fg_layer_area);
+      g_fg.have_prev = 0;
+      __atomic_store_n(&g_fg_layer, layer, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_fg_layer_abs, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fg_layer_area, area, __ATOMIC_RELAXED);
+  }
   @autoreleasepool { r = madeira_fg_present_inner(cb, drawable); }
+  pthread_mutex_unlock(&g_fg_mu);
   return r;
 }
 
@@ -3449,9 +4078,16 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
     return STATUS_SUCCESS;
   }
   int mode = g_madeira_vsync_mode;
+  {   /* madeira-bcd fps-gov (tools/patch-winemetal-fps-cap.py): the governor's frame cap, opt-in */
+    extern unsigned long long ios_fps_cap_dxmt_pace(void);
+    unsigned long long fps_cap_ns = ios_fps_cap_dxmt_pace();
+    if (fps_cap_ns)
+      ios_frame_limiter(fps_cap_ns);
+  }
   /* ml1050: this call IS the frame boundary on the encode thread. */
   if (madeira_frame_hooks_on())
     ios_frame_encode_present(0);
+  madeira_frame_mark_drawable((id)params->arg);
   /* Frame generation presents both frames itself (madeira_fg_present). */
   if (mode != 2 && madeira_fg_enabled() &&
       madeira_fg_present((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg)) {
@@ -3499,6 +4135,7 @@ static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
+  madeira_frame_mark_drawable((id)params->arg0);
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                    afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
@@ -3526,7 +4163,18 @@ _MTLDevice_supportsBCTextureCompression(void *obj) {
     params->ret = (wmtr_call(RM_OP_SUPPORTS_BC, &a, sizeof a, &r, sizeof r, 0) == RM_OK) ? r.value : 0;
     return STATUS_SUCCESS;
   }
-  params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
+  /* iOS-Madeira ml2026-11-08: the property's own availability is iOS 16.4, and
+   * BELOW it the driver does not implement BC even though an M-series GPU
+   * answers YES. Half-Life (hl1mp_win64, 64-bit d3d9) on iPadOS 15.6 asked for
+   * a BC3 texture and got:
+   *     MTLDebugValidateMTLPixelFormat:1433: failed assertion
+   *     `pixelFormat (134) is not a valid MTLPixelFormat.'
+   * which raises 0x80000101 and ends the process. Gate on the same version the
+   * API appeared in, so 16.4+ still takes the fast path. */
+  if (@available(iOS 16.4, macOS 11.0, *))
+    params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
+  else
+    params->ret = 0;
   return STATUS_SUCCESS;
 }
 
@@ -3883,6 +4531,7 @@ _MetalLayer_nextDrawable_inner(void *obj) {
       if (madeira_frame_hooks_on())
         ios_frame_encode_present(1);   /* ml1050: a frame that reaches no glass */
       madeira_log_present_cadence("presentSkipped", 0.0);
+      if (madeira_frame_mark) madeira_frame_mark((const void *)params->handle);
       return STATUS_SUCCESS;
     }
     last_acquire = now;
@@ -6512,6 +7161,323 @@ void madeira_set_fence_mode(int mode) {
   g_madeira_fence_req = mode;
   fprintf(stderr, "[fence-mode] ml1136 UI requested fence-chain %d\n", mode);
 }
+/* madeira-bcd: pipeline cache warm-up (tools/patch-winemetal-pso-warm.py).
+ * MadeiraCtl op 10 from madeira-d3d12 (pso-warm = N): compile one lazy pipeline
+ * on a utility-QoS queue with DXMT's own builder, release it at once, keep
+ * only Metal's cached compile. See the script for the numbers. */
+static dispatch_queue_t madeira_pso_warm_q[4];
+static unsigned madeira_pso_warm_nq;
+static _Atomic unsigned madeira_pso_warm_rr;
+static _Atomic long madeira_pso_warm_sent, madeira_pso_warm_done, madeira_pso_warm_hits, madeira_pso_warm_failed;
+static _Atomic uint64_t madeira_pso_warm_ns_compiled, madeira_pso_warm_ns_hits, madeira_pso_warm_said_ns;
+
+static int madeira_pso_warm_setup(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    long long n = madeira_cfg_int("pso-warm", 0);
+    if (n <= 0) return;
+    if (n > 4) n = 4;
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    for (long long i = 0; i < n; i++) madeira_pso_warm_q[i] = dispatch_queue_create("madeira.pso-warm", attr);
+    madeira_pso_warm_nq = (unsigned)n;
+    fprintf(stderr, "[pso-warm] madeira-bcd pipeline cache warm-up on: %lld utility queue(s) (madeira.cfg pso-warm)\n", n);
+  });
+  return madeira_pso_warm_nq > 0;
+}
+
+/* One finished warm-up: tally it, and report every 500 and whenever the
+ * backlog empties (at most every 10 s). A build under 3 ms was a cache hit. */
+static void madeira_pso_warm_note(uint64_t ns, int ok) {
+  long done = atomic_fetch_add_explicit(&madeira_pso_warm_done, 1, memory_order_relaxed) + 1;
+  long sent = atomic_load_explicit(&madeira_pso_warm_sent, memory_order_relaxed);
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (!ok)
+    atomic_fetch_add_explicit(&madeira_pso_warm_failed, 1, memory_order_relaxed);
+  else if (ns < 3000000) {
+    atomic_fetch_add_explicit(&madeira_pso_warm_hits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&madeira_pso_warm_ns_hits, ns, memory_order_relaxed);
+  } else
+    atomic_fetch_add_explicit(&madeira_pso_warm_ns_compiled, ns, memory_order_relaxed);
+  if ((done % 500) == 0 ||
+      (done >= sent && now - atomic_load_explicit(&madeira_pso_warm_said_ns, memory_order_relaxed) > 10000000000ull)) {
+    long hits = atomic_load_explicit(&madeira_pso_warm_hits, memory_order_relaxed);
+    long failed = atomic_load_explicit(&madeira_pso_warm_failed, memory_order_relaxed);
+    long compiled = done - hits - failed;
+    double msc = (double)atomic_load_explicit(&madeira_pso_warm_ns_compiled, memory_order_relaxed) / 1e6;
+    double msh = (double)atomic_load_explicit(&madeira_pso_warm_ns_hits, memory_order_relaxed) / 1e6;
+    atomic_store_explicit(&madeira_pso_warm_said_ns, now, memory_order_relaxed);
+    fprintf(stderr, "[pso-warm] madeira-bcd %ld of %ld pipelines warmed: %ld compiled (avg %.1f ms), "
+                    "%ld already in Metal's cache (avg %.2f ms), %ld failed; %ld waiting\n",
+            done, sent, compiled, compiled > 0 ? msc / compiled : 0.0, hits, hits ? msh / hits : 0.0, failed,
+            sent > done ? sent - done : 0);
+  }
+}
+
+/* kind 0: render pipeline, 1: render pipeline + vertex descriptor, 2: compute. */
+static uint32_t madeira_pso_warm_submit(obj_handle_t device, const void *info, const void *vd, unsigned kind) {
+  size_t isz = kind == 2 ? sizeof(struct WMTComputePipelineInfo) : sizeof(struct WMTRenderPipelineInfo);
+  size_t vsz = kind == 1 ? sizeof(struct WMTVertexDescriptorInfo) : 0;
+  unsigned char *copy;
+  uintptr_t f0, f1 = 0;
+  struct WMTConstMemoryPointer *lookup;
+  obj_handle_t *archives, ser;
+  unsigned narch, i;
+  if (!device || !info || kind > 2 || (kind == 1 && !vd)) return 0;
+  copy = malloc(isz + vsz + 255 * sizeof(obj_handle_t));
+  if (!copy) return 0;
+  memcpy(copy, info, isz);
+  if (vsz) memcpy(copy + isz, vd, vsz);
+  archives = (obj_handle_t *)(copy + isz + vsz);
+  if (kind == 2) {
+    struct WMTComputePipelineInfo *c = (struct WMTComputePipelineInfo *)copy;
+    f0 = (uintptr_t)c->compute_function;
+    lookup = &c->binary_archives_for_lookup; narch = c->num_binary_archives_for_lookup; ser = c->binary_archive_for_serialization;
+  } else {
+    struct WMTRenderPipelineInfo *r = (struct WMTRenderPipelineInfo *)copy;
+    f0 = (uintptr_t)r->vertex_function;
+    f1 = (uintptr_t)r->fragment_function;
+    lookup = &r->binary_archives_for_lookup; narch = r->num_binary_archives_for_lookup; ser = r->binary_archive_for_serialization;
+  }
+  /* The game may release the pipeline (and its functions) before the queue
+   * gets to it. The same goes for its binary archives, and the lookup list is
+   * in the caller's memory: the copy gets a list of its own. */
+  if (f0) [(id)f0 retain];
+  if (f1) [(id)f1 retain];
+  if (!lookup->ptr) narch = 0;
+  for (i = 0; i < narch; i++) {
+    archives[i] = ((const obj_handle_t *)lookup->ptr)[i];
+    if (archives[i]) [(id)archives[i] retain];
+  }
+  if (narch) lookup->ptr = archives;
+  if (ser) [(id)ser retain];
+  [(id)device retain];
+  atomic_fetch_add_explicit(&madeira_pso_warm_sent, 1, memory_order_relaxed);
+  dispatch_async(madeira_pso_warm_q[atomic_fetch_add_explicit(&madeira_pso_warm_rr, 1, memory_order_relaxed) %
+                                    madeira_pso_warm_nq], ^{
+    @autoreleasepool {
+      uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      obj_handle_t pso = 0;
+      if (kind == 2) {
+        struct unixcall_mtldevice_newcomputepso p;
+        memset(&p, 0, sizeof p);
+        p.device = device; p.info.ptr = copy;
+        _MTLDevice_newComputePipelineState(&p);
+        pso = p.ret_pso;
+      } else if (kind == 1) {
+        struct unixcall_mtldevice_newrenderpso_vd p;
+        memset(&p, 0, sizeof p);
+        p.device = device; p.info.ptr = copy; p.vd.ptr = copy + isz;
+        _MTLDevice_newRenderPipelineStateVD(&p);
+        pso = p.ret_pso;
+      } else {
+        struct unixcall_mtldevice_newrenderpso p;
+        memset(&p, 0, sizeof p);
+        p.device = device; p.info.ptr = copy;
+        _MTLDevice_newRenderPipelineState(&p);
+        pso = p.ret_pso;
+      }
+      madeira_pso_warm_note(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, pso != 0);
+      if (pso) [(id)pso release];
+      if (f0) [(id)f0 release];
+      if (f1) [(id)f1 release];
+      for (unsigned k = 0; k < narch; k++)
+        if (archives[k]) [(id)archives[k] release];
+      if (ser) [(id)ser release];
+      [(id)device release];
+      free(copy);
+    }
+  });
+  return 1;
+}
+
+/* madeira-bcd: native file access for the D3D12 shader cache (tools/patch-winemetal-sc-native.py).
+ * madeira-d3d12's cache entries, %LOCALAPPDATA%\Madeira\ShaderCache\<build>\<bb>\<key>.msc,
+ * read and written here relative to an open descriptor of the build directory
+ * instead of through Wine's file API (three wineserver requests and a server
+ * realpath() per entry). The same files, names and contents. MadeiraCtl ops
+ * 20 (open), 21 (get) and 22 (put); see the script. */
+#include <pthread.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <time.h>
+
+/* One get or put; madeira_d3d12.c (struct mad_scn_io) has the same layout. */
+struct madeira_scn_io {
+  uint64_t key[2];   /* the entry's key: file <key[0] >> 56 as %02x>/<key[0]><key[1] as %016llx>.msc */
+  uint64_t data;     /* get: where the entry goes; put: the entry */
+  uint64_t cap;      /* get: room at data (0: only whether the entry is there) */
+  uint64_t len;      /* get: the entry's length (out); put: its length */
+  uint32_t handle;   /* from op 20 */
+  uint32_t flags;    /* 0 */
+};
+#define MADEIRA_SCN_MAX 8
+#define MADEIRA_SCN_MAX_LEN (256ull << 20)   /* madeira_d3d12.c mad_sc_read_file's limit */
+
+static struct { char dir[1024]; int fd; } madeira_scn_tab[MADEIRA_SCN_MAX];
+static unsigned madeira_scn_n;
+static pthread_mutex_t madeira_scn_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t madeira_scn_nonce;   /* set at the first open, under the lock: this run's temporary names */
+static _Atomic uint64_t madeira_scn_seq, madeira_scn_again;
+static _Atomic uint32_t madeira_scn_errors;
+
+static uint32_t madeira_scn_open(const char *dir) {
+  uint32_t h = 0;
+  unsigned i;
+  if (!dir || !*dir || strlen(dir) >= sizeof madeira_scn_tab[0].dir) return 0;
+  pthread_mutex_lock(&madeira_scn_mu);
+  if (!madeira_scn_nonce) madeira_scn_nonce = (uint32_t)time(NULL) | 1u;   /* differs from an earlier run's leftovers */
+  for (i = 0; i < madeira_scn_n && !h; i++)
+    if (!strcmp(madeira_scn_tab[i].dir, dir)) h = i + 1;
+  if (!h && madeira_scn_n < MADEIRA_SCN_MAX) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+      snprintf(madeira_scn_tab[madeira_scn_n].dir, sizeof madeira_scn_tab[0].dir, "%s", dir);
+      madeira_scn_tab[madeira_scn_n].fd = fd;
+      h = ++madeira_scn_n;
+    } else
+      fprintf(stderr, "[sc-native] madeira-bcd cannot open the shader cache directory (errno %d); "
+                      "madeira-d3d12 keeps Wine's file calls\n", errno);
+  }
+  pthread_mutex_unlock(&madeira_scn_mu);
+  return h;
+}
+
+/* A handle's directory descriptor, -1 for none; entries never change once made. */
+static int madeira_scn_dirfd(uint32_t h) {
+  int fd = -1;
+  pthread_mutex_lock(&madeira_scn_mu);
+  if (h >= 1 && h <= madeira_scn_n) fd = madeira_scn_tab[h - 1].fd;
+  pthread_mutex_unlock(&madeira_scn_mu);
+  return fd;
+}
+
+/* "<bb>/<key[0]><key[1]>.msc", as madeira_d3d12.c mad_sc_path names it. */
+static void madeira_scn_name(const uint64_t key[2], char out[64]) {
+  snprintf(out, 64, "%02x/%016llx%016llx.msc", (unsigned)(key[0] >> 56),
+           (unsigned long long)key[0], (unsigned long long)key[1]);
+}
+
+static void madeira_scn_error(const char *what, int e) {
+  uint32_t n = atomic_fetch_add_explicit(&madeira_scn_errors, 1, memory_order_relaxed) + 1;
+  if (n <= 8)
+    fprintf(stderr, "[sc-native] madeira-bcd shader cache %s failed natively (errno %d); "
+                    "that entry goes through Wine's file calls\n", what, e);
+}
+
+static uint32_t madeira_scn_get(struct madeira_scn_io *io) {
+  char name[64];
+  struct stat st;
+  unsigned char *b = (unsigned char *)(uintptr_t)io->data;
+  uint64_t off = 0;
+  int dfd = madeira_scn_dirfd(io->handle), fd;
+  if (dfd < 0) return 3;
+  madeira_scn_name(io->key, name);
+  if (!io->cap) {   /* is it there? (as GetFileAttributesW answers: anything by that name) */
+    if (fstatat(dfd, name, &st, 0) != 0) {
+      if (errno == ENOENT || errno == ENOTDIR) return 0;
+      madeira_scn_error("lookup", errno);
+      return 3;
+    }
+    io->len = (uint64_t)st.st_size;
+    return 2;
+  }
+  fd = openat(dfd, name, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ENOENT || errno == ENOTDIR) return 0;
+    madeira_scn_error("read", errno);
+    return 3;
+  }
+  /* Not a regular file, or past the reader's limit: the caller's Wine path decides, as before. */
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > MADEIRA_SCN_MAX_LEN) {
+    close(fd);
+    return 3;
+  }
+  io->len = (uint64_t)st.st_size;
+  if (io->len > io->cap || !b) { close(fd); return 2; }
+  while (off < io->len) {
+    ssize_t r = pread(fd, b + off, (size_t)(io->len - off), (off_t)off);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    off += (uint64_t)r;
+  }
+  close(fd);
+  return off == io->len ? 1u : 3u;
+}
+
+static uint32_t madeira_scn_put(const struct madeira_scn_io *io) {
+  char name[64], tmp[96], bucket[4];
+  const unsigned char *b = (const unsigned char *)(uintptr_t)io->data;
+  uint64_t off = 0;
+  int dfd = madeira_scn_dirfd(io->handle), fd = -1, tries, ok = 1;
+  if (dfd < 0 || !b || !io->len || io->len > MADEIRA_SCN_MAX_LEN) return 0;
+  madeira_scn_name(io->key, name);
+  for (tries = 0; fd < 0 && tries < 4; tries++) {
+    snprintf(tmp, sizeof tmp, "%s.%08x%llx.tmp", name, madeira_scn_nonce,
+             (unsigned long long)atomic_fetch_add_explicit(&madeira_scn_seq, 1, memory_order_relaxed));
+    fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0 && errno == ENOENT) {   /* no bucket directory yet: made as Wine's CreateDirectoryW makes it */
+      snprintf(bucket, sizeof bucket, "%02x", (unsigned)(io->key[0] >> 56));
+      if (mkdirat(dfd, bucket, 0777) == 0 || errno == EEXIST)
+        fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    }
+    if (fd < 0 && errno != EEXIST) break;
+  }
+  if (fd < 0) { madeira_scn_error("write", errno); return 0; }
+  while (off < io->len) {
+    ssize_t w = pwrite(fd, b + off, (size_t)(io->len - off), (off_t)off);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) { ok = 0; break; }
+    off += (uint64_t)w;
+  }
+  if (close(fd) != 0) ok = 0;
+  if (ok) {
+    /* A count only: an entry already there was converted twice, by two threads
+     * that missed the same key at once (or an earlier run's file is replaced). */
+    struct stat st;
+    int again = fstatat(dfd, name, &st, 0) == 0;
+    if (renameat(dfd, tmp, dfd, name) == 0) {
+      if (again) {
+        uint64_t n = atomic_fetch_add_explicit(&madeira_scn_again, 1, memory_order_relaxed) + 1;
+        if (n == 1 || n == 10 || n == 100 || n % 1000 == 0)
+          fprintf(stderr, "[sc-native] madeira-bcd %llu shader-cache entries were already there when stored "
+                          "(converted twice, e.g. by two threads at once)\n", (unsigned long long)n);
+      }
+      return 1;
+    }
+  }
+  madeira_scn_error("write", errno);
+  unlinkat(dfd, tmp, 0);
+  return 0;
+}
+
+static uint32_t madeira_scn_ctl(struct madeira_ctl_args *a) {
+  struct madeira_scn_io *io = (struct madeira_scn_io *)(uintptr_t)a->ptr;
+  switch (a->op) {
+  case 20: return madeira_scn_open((const char *)(uintptr_t)a->ptr);
+  case 21: return io ? madeira_scn_get(io) : 3;
+  case 22: return io ? madeira_scn_put(io) : 0;
+  default: return 0;
+  }
+}
+
+/* madeira-bcd: late render-pass store actions (tools/patch-winemetal-rp-store.py).
+ * MadeiraCtl op 24 from madeira-d3d12 (rp-discard = 1): the store actions of an
+ * open render encoder whose pass said MTLStoreActionUnknown, set before
+ * endEncoding; 0xff leaves one alone, encoder 0 is a probe. */
+struct madeira_rp_store_req { uint64_t enc; uint8_t color[8], depth, stencil, pad[6]; };
+static uint32_t madeira_rp_store(const struct madeira_rp_store_req *r) {
+  id<MTLRenderCommandEncoder> enc;
+  unsigned i;
+  if (!r->enc) return 1;
+  enc = (id<MTLRenderCommandEncoder>)(uintptr_t)r->enc;
+  for (i = 0; i < 8; i++)
+    if (r->color[i] != 0xff) [enc setColorStoreAction:(MTLStoreAction)r->color[i] atIndex:i];
+  if (r->depth != 0xff) [enc setDepthStoreAction:(MTLStoreAction)r->depth];
+  if (r->stencil != 0xff) [enc setStencilStoreAction:(MTLStoreAction)r->stencil];
+  return 1;
+}
+
 static NTSTATUS _madeira_ctl(void *args) {
   struct madeira_ctl_args *a = args;
   if (!a) return STATUS_SUCCESS;
@@ -6559,6 +7525,17 @@ static NTSTATUS _madeira_ctl(void *args) {
   case 6:     /* ml1136: requested fence-chain mode (0 = none) */
     a->ret = (uint32_t)g_madeira_fence_req;
     break;
+  case 11:    /* pipeline archive directory (pso-archive); ptr = a unix path */
+    if (a->ptr && !wmtr_enabled()) a->ret = madeira_arch_name((const char *)(uintptr_t)a->ptr);
+    break;
+  case 10: {  /* madeira-bcd: pipeline cache warm-up (tools/patch-winemetal-pso-warm.py); len = kind
+               * (0 render, 1 render + vertex descriptor, 2 compute), ptr = { device, info, vd } */
+    const uint64_t *r = (const uint64_t *)(uintptr_t)a->ptr;
+    if (!r || wmtr_enabled() || !madeira_pso_warm_setup()) break;
+    a->ret = madeira_pso_warm_submit((obj_handle_t)r[0], (const void *)(uintptr_t)r[1],
+                                     (const void *)(uintptr_t)r[2], (unsigned)a->len);
+    break;
+  }
   case 5: {   /* ml1128: the PE counter block the probe samples */
     extern volatile uint64_t ios_xp_pe_block, ios_xp_pe_len;
     ios_xp_pe_len = a->len; ios_xp_pe_block = a->ptr;
@@ -6585,6 +7562,65 @@ static NTSTATUS _madeira_ctl(void *args) {
     a->ret = 1;
     break;
   }
+  case 8: {   /* madeira-bcd: GPU fault attribution (tools/patch-dxmt-gpu-fault-info.py) */
+    MTLCommandBufferDescriptor *desc;
+    id<MTLCommandBuffer> cb;
+    if (wmtr_enabled() || !a->ptr) break;
+    desc = [MTLCommandBufferDescriptor new];
+    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    cb = [(id<MTLCommandQueue>)(uintptr_t)a->ptr commandBufferWithDescriptor:desc];
+    [desc release];
+    a->len = (uint64_t)(uintptr_t)cb;
+    a->ret = cb ? 1u : 0u;
+    break;
+  }
+  case 9: {   /* madeira-bcd: which encoders of a failed command buffer faulted */
+    struct { uint64_t cb, buf, size; } *t = (void *)(uintptr_t)a->ptr;
+    char *out; size_t cap, n = 0;
+    unsigned completed = 0, pending = 0;
+    if (wmtr_enabled() || !t || !t->cb || !t->buf || t->size < 64) break;
+    out = (char *)(uintptr_t)t->buf; cap = (size_t)t->size; out[0] = 0;
+    @autoreleasepool {
+      NSError *err = [(id<MTLCommandBuffer>)(uintptr_t)t->cb error];
+      NSArray *infos = err ? err.userInfo[MTLCommandBufferEncoderInfoErrorKey] : nil;
+      if (err) {   /* the MTLCommandBufferError code: 3 timeout, 4 page fault, ... */
+        int w0 = snprintf(out, cap, "code %ld (%s): ", (long)err.code, err.domain.UTF8String ? err.domain.UTF8String : "?");
+        if (w0 > 0 && (size_t)w0 < cap) n = (size_t)w0;
+      }
+      for (int pass = 0; pass < 2; pass++) {
+        for (id<MTLCommandBufferEncoderInfo> info in infos) {
+          MTLCommandEncoderErrorState st = info.errorState;
+          const char *sn;
+          int w;
+          if (pass == 0) {
+            if (st == MTLCommandEncoderErrorStateCompleted) completed++;
+            if (st == MTLCommandEncoderErrorStatePending) pending++;
+            if (st != MTLCommandEncoderErrorStateFaulted) continue;
+            sn = "FAULTED";
+          } else {
+            if (st == MTLCommandEncoderErrorStateAffected) sn = "affected";
+            else if (st == MTLCommandEncoderErrorStateUnknown) sn = "unknown";
+            else continue;
+          }
+          if (n + 32 >= cap) break;
+          w = snprintf(out + n, cap - n, "%s[%s] %s", (n && out[n - 2] != ':') ? "; " : "", sn,
+                       info.label.length ? info.label.UTF8String : "(no label)");
+          if (w < 0 || (size_t)w >= cap - n) { n = cap - 1; break; }
+          n += (size_t)w;
+          for (NSString *sp in info.debugSignposts) {
+            w = snprintf(out + n, cap - n, " {%s}", sp.UTF8String);
+            if (w < 0 || (size_t)w >= cap - n) { n = cap - 1; break; }
+            n += (size_t)w;
+          }
+        }
+      }
+      if (n + 48 < cap)
+        snprintf(out + n, cap - n, "%s(%u completed, %u pending, %u encoders)", n ? "; " : "",
+                 completed, pending, (unsigned)infos.count);
+    }
+    a->ret = 1;
+    break;
+  }
   case 2: {
     char v[512];
     if (madeira_cfg_get(a->name, v, sizeof v)) {
@@ -6593,6 +7629,14 @@ static NTSTATUS _madeira_ctl(void *args) {
     }
     break;
   }
+  case 20: case 21: case 22:   /* madeira-bcd: native file access for the D3D12 shader cache
+                                * (tools/patch-winemetal-sc-native.py): open, get, put */
+    a->ret = madeira_scn_ctl(a);
+    break;
+  case 24:    /* madeira-bcd: late render-pass store actions (tools/patch-winemetal-rp-store.py) */
+    if (!a->ptr || a->len < sizeof(struct madeira_rp_store_req) || wmtr_enabled()) break;
+    a->ret = madeira_rp_store((const struct madeira_rp_store_req *)(uintptr_t)a->ptr);
+    break;
   default: break;
   }
   return STATUS_SUCCESS;
@@ -6898,6 +7942,8 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
       d.objectFunction = fo;
       d.meshFunction = tm;
       d.fragmentFunction = ff;
+      if (!madeira_null_fs_fix((id<MTLDevice>)params->device, d, "DXIL tessellation"))   /* madeira-bcd */
+        return STATUS_SUCCESS;
       {
         MTLLinkedFunctions *ol = [MTLLinkedFunctions linkedFunctions], *ml = [MTLLinkedFunctions linkedFunctions];
         ol.functions = @[ fsi, th ];
@@ -6945,6 +7991,8 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
     d.objectFunction = fo;
     d.meshFunction = fm;
     d.fragmentFunction = ff;
+    if (!madeira_null_fs_fix((id<MTLDevice>)params->device, d, "geometry-emulation"))   /* madeira-bcd */
+      return STATUS_SUCCESS;
     {
       MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
       lf.functions = @[ fsi ];

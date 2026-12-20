@@ -1286,7 +1286,7 @@ INTERFACES = [
                pred='True', ret_const='refcount'),
             M(3, 'GetDevice', 'HRESULT', [A('iface_out:IDirect3DDevice9', 'struct IDirect3DDevice9**', 'ppDevice')],
                disp='local', local='identity:device'),
-            M(4, 'GetDeclaration', 'HRESULT', [A('out_array:D3DVERTEXELEMENT9:*pNumElements', 'D3DVERTEXELEMENT9*', 'arg'), A('out_ptr:UINT', 'UINT*', 'pNumElements')],
+            M(4, 'GetDeclaration', 'HRESULT', [A('out_array:D3DVERTEXELEMENT9:65', 'D3DVERTEXELEMENT9*', 'arg'), A('out_ptr:UINT', 'UINT*', 'pNumElements')],
                disp='sync', flush=True),
         ]),
     I(

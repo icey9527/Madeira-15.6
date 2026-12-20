@@ -1,0 +1,203 @@
+name: CI Deps & Toolchains
+description: CI Deps & Toolchains
+inputs:
+  mode:
+    description: split or single
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify committed upstream compatibility layers (single, before stages overwrite)
+      if: inputs.mode == 'single'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: python3 tools/ci/verify-upstream-compat.py app/Madeira
+
+    - name: Cache toolchains（llvm-mingw / gnutls / ffmpeg / freetype 产物）
+      id: toolchains-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          toolchains/gnutls-ios
+          toolchains/ffmpeg-ios
+          build/freetype-ios/build
+          app/Madeira/libavformat.a
+          app/Madeira/libavcodec.a
+          app/Madeira/libswresample.a
+          app/Madeira/libavutil.a
+          app/Madeira/libgnutls.a
+          app/Madeira/libhogweed.a
+          app/Madeira/libnettle.a
+          app/Madeira/libgmp.a
+        key: toolchains-macos26-ios15.6-v3-${{ hashFiles('build/gnutls-ios/build.sh', 'build/ffmpeg/build.sh', 'build/freetype-ios/build.sh') }}
+        restore-keys: toolchains-macos26-ios15.6-v3-
+
+    - name: Cache VC++ 运行时 DLL（12 个，内容静态，静态 key）
+      uses: actions/cache@v4
+      with:
+        path: app/Madeira/x86_64-vcruntime
+        key: vcruntime-x64-v1
+
+    - name: Restore downloaded llvm-mingw
+      id: mingw-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+        key: llvm-mingw-20260421-macos-universal
+        restore-keys: |
+          llvm-mingw-20260421-X64
+          llvm-mingw-20260421-ARM64
+
+    - name: Restore Homebrew downloads
+      id: brew-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/Library/Caches/Homebrew/downloads
+        key: brew-downloads-macos26-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: brew-downloads-macos26-${{ runner.arch }}-
+
+    - name: Record restored Homebrew downloads
+      id: brew-before
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py downloads ~/Library/Caches/Homebrew/downloads)" >> "$GITHUB_OUTPUT"
+
+    - name: deps（brew / llvm-mingw / VC++ 运行时 / freetype 源码）
+      id: deps
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: tools/ci/build-all.sh deps
+
+    - name: Apple 参考 AIR dump（iOS Metal 工具链，数据采集）
+      continue-on-error: true
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        set -x
+        OUT=ci-logs/air-ref
+        mkdir -p "$OUT"
+        xcrun --sdk iphoneos --show-sdk-version || true
+        xcrun --sdk iphoneos metal --version || true
+        cat > "$OUT/ref_texture.metal" <<'MSL'
+        #include <metal_stdlib>
+        using namespace metal;
+
+        struct PSIn {
+          float4 pos [[position]];
+          float2 uv;
+        };
+
+        fragment float4 ps_sample(PSIn in [[stage_in]],
+                                  texture2d<float>  tex [[texture(0)]],
+                                  sampler           smp [[sampler(0)]]) {
+          return tex.sample(smp, in.uv);
+        }
+
+        fragment float4 ps_read(PSIn in [[stage_in]],
+                                texture2d<float> tex [[texture(0)]]) {
+          uint2 coord = uint2(in.uv * float2(tex.get_width(), tex.get_height()));
+          return tex.read(coord);
+        }
+
+        struct VSOut {
+          float4 position  [[position]];
+          float4 texcoord0;
+        };
+
+        vertex VSOut vs_simple(uint vid      [[vertex_id]],
+                               uint base_vid [[base_vertex]],
+                               uint iid      [[instance_id]],
+                               uint base_iid [[base_instance]]) {
+          VSOut o;
+          o.position  = float4(1.0, 1.0, 0.0, 1.0);
+          o.texcoord0 = float4((float)vid, (float)base_vid, (float)iid, (float)base_iid);
+          return o;
+        }
+        MSL
+        for STD in ios-metal2.4 ios-metal2.3 ios-metal2.2 ios-metal2.1 ios-metal2.0; do
+          if xcrun -sdk iphoneos metal -std="$STD" -c "$OUT/ref_texture.metal" \
+               -o "$OUT/ref_texture.air" 2> "$OUT/ref_texture.err"; then
+            echo "compiled with -std=$STD" | tee "$OUT/ref_texture.std"
+            xcrun -sdk iphoneos metal -std="$STD" -emit-llvm -S \
+                  "$OUT/ref_texture.metal" -o "$OUT/ref_texture.ll" \
+                  2> "$OUT/ref_texture.ll.err" || \
+              echo "-emit-llvm -S failed; see ref_texture.ll.err" >&2
+            ls -l "$OUT" || true
+            break
+          fi
+          echo "-std=$STD rejected, trying next" >> "$OUT/ref_texture.err"
+        done
+        ls -l "$OUT" || true
+
+    - name: Check Homebrew download changes
+      id: brew-after
+      if: success()
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py downloads ~/Library/Caches/Homebrew/downloads)" >> "$GITHUB_OUTPUT"
+
+    - name: Save Homebrew downloads
+      if: success() && steps.brew-before.outputs.fingerprint != steps.brew-after.outputs.fingerprint
+      uses: actions/cache/save@v4
+      with:
+        path: ~/Library/Caches/Homebrew/downloads
+        key: ${{ steps.brew-cache.outputs.cache-primary-key }}
+
+    - name: Save downloaded llvm-mingw
+      if: success() && steps.mingw-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+        key: llvm-mingw-20260421-macos-universal
+
+    - name: toolchains（GnuTLS / FFmpeg / freetype）
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: tools/ci/build-all.sh toolchains
+
+    - name: Save completed toolchains
+      if: success() && steps.toolchains-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          toolchains/gnutls-ios
+          toolchains/ffmpeg-ios
+          build/freetype-ios/build
+          app/Madeira/libavformat.a
+          app/Madeira/libavcodec.a
+          app/Madeira/libswresample.a
+          app/Madeira/libavutil.a
+          app/Madeira/libgnutls.a
+          app/Madeira/libhogweed.a
+          app/Madeira/libnettle.a
+          app/Madeira/libgmp.a
+        key: ${{ steps.toolchains-cache.outputs.cache-primary-key }}
+
+    - name: Upload toolchains & vcruntime artifact
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-toolchains
+        path: |
+          toolchains/gnutls-ios
+          toolchains/ffmpeg-ios
+          build/freetype-ios/build
+          app/Madeira/libavformat.a
+          app/Madeira/libavcodec.a
+          app/Madeira/libswresample.a
+          app/Madeira/libavutil.a
+          app/Madeira/libgnutls.a
+          app/Madeira/libhogweed.a
+          app/Madeira/libnettle.a
+          app/Madeira/libgmp.a
+          app/Madeira/x86_64-vcruntime
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Upload deps logs
+      if: always() && inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-logs-deps
+        path: ci-logs/
+        if-no-files-found: ignore

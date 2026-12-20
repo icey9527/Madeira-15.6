@@ -130,7 +130,13 @@ compile_ffp_vs(
   }
 
   sig.DefineOutput(air::OutputPosition{.type = air::msl_float4});
-  uint32_t clip_dist_field_idx = sig.DefineOutput(air::OutputClipDistance{.count = 8});
+  // Note: Do NOT emit OutputClipDistance on iOS 15.6 (air64-apple-ios15.0.0 /
+  // Metal 2.4). [[clip_distance]] is unsupported on iOS < 16 / Metal 3 and
+  // causes AGXMetal13_3 newRenderPipelineState to fail with "Failed to
+  // materializeAll." (keep clip_planes/clip_count inputs so binding indices
+  // stay unchanged).
+  (void)clip_planes_arg_idx;
+  (void)clip_count_arg_idx;
   // The full legacy varying set, matching the bytecode-PS stub tail
   // (COLOR0..1, TEXCOORD0..7, FOG0) so any pixel shader links.
   std::array<uint32_t, 2> oD_arg_idx{};
@@ -157,30 +163,11 @@ compile_ffp_vs(
           .type = air::msl_float4,
       }
   );
-  // Pre-transformed passthrough varyings. A POSITIONT draw runs the
-  // fixed-function vertex generator, yet its bytecode pixel shader can read
-  // arbitrary decl semantics by name (blendweight / normal / tangent /
-  // binormal / depth, plus the harmless blendindices). Emit one user-named
-  // output per such usage so SM3's name linkage carries the raw attribute
-  // through; the names match the DXSO PS stage-in user() names compile_dxso
-  // defines. Gated on position_transformed, so an ordinary FFP draw keeps its
-  // exact signature and every non-pre-transformed consumer stays byte-for-byte
-  // unchanged. Index order matches the write site and the PS stub tail.
-  static constexpr const char *kPassthroughUser[6] = {
-      "BLENDWEIGHT0", "BLENDINDICES0", "NORMAL0", "TANGENT0", "BINORMAL0", "DEPTH0",
-  };
-  std::array<uint32_t, 6> passthrough_arg_idx{};
-  passthrough_arg_idx.fill(~0u);
-  if (position_transformed) {
-    for (int i = 0; i < 6; ++i) {
-      passthrough_arg_idx[i] = sig.DefineOutput(
-          air::OutputVertex{
-              .user = kPassthroughUser[i],
-              .type = air::msl_float4,
-          }
-      );
-    }
-  }
+  // Note: Do NOT unconditionally emit BLENDWEIGHT0/BLENDINDICES0/NORMAL0/
+  // TANGENT0/BINORMAL0/DEPTH0 on POSITIONT FFP VS. Neither compile_ffp_ps nor
+  // compile_dxso PS (after dropping unwritten stubs) claims them, and Metal
+  // on iPadOS 15.6 (AGXMetal13_3) rejects PSOs with unmatched varyings
+  // ("Failed to materializeAll.").
   uint32_t oPts_arg_idx = ~0u;
   if (key->point_size != 0)
     oPts_arg_idx = sig.DefineOutput(air::OutputPointSize{});
@@ -425,6 +412,20 @@ compile_ffp_vs(
     Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, len2);
     return builder.CreateSelect(is0, v, builder.CreateFMul(v, builder.CreateVectorSplat(4, inv)));
   };
+  auto safe_sqrt = [&](Value *v) {
+    // Avoid air.fast_sqrt.f32 (rejected by iOS 15.6 AGXMetal13_3); compute
+    // sqrt(v) = v * rsqrt(v) with a non-positive guard, using rsqrt which is
+    // proven safe in dxso_compile.cpp.
+    Value *le0 = builder.CreateFCmpOLE(v, ConstantFP::get(fTy, 0.0));
+    Value *inv = air.CreateFPUnOp(llvm::air::AIRBuilder::rsqrt, v);
+    return builder.CreateSelect(le0, ConstantFP::get(fTy, 0.0), builder.CreateFMul(v, inv));
+  };
+  auto safe_fmax = [&](Value *a, Value *b) {
+    return builder.CreateSelect(builder.CreateFCmpOGT(a, b), a, b);
+  };
+  auto safe_fmin = [&](Value *a, Value *b) {
+    return builder.CreateSelect(builder.CreateFCmpOLT(a, b), a, b);
+  };
   // NORMALIZENORMALS drives both the lighting normal (key bit 3) and the
   // generated-texcoord normal (texgen bit 24); they encode the same render
   // state, so either being set means the shared eye normal is normalized.
@@ -524,7 +525,7 @@ compile_ffp_vs(
     // the coordinate, the EXP/EXP2/LINEAR formulas below are unchanged.
     Value *depth;
     if (key->range_fog) {
-      depth = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dot3(eye_pos, eye_pos));
+      depth = safe_sqrt(dot3(eye_pos, eye_pos));
     } else {
       // The planar fog coordinate is the eye-space depth MAGNITUDE, not the
       // signed z: a primitive spanning the eye plane must fog by distance, so
@@ -562,34 +563,8 @@ compile_ffp_vs(
 
   Value *retval = UndefValue::get(fn->getReturnType());
   retval = builder.CreateInsertValue(retval, pos, {0});
-  // Clip distances: dot(plane, clip_pos) for the host-packed enabled planes,
-  // 0.0 (pass) beyond clip_count. D3D9 defines world*VP fixed-function clip
-  // planes in world space (MSDN + DXVK d3d9_fixed_function.cpp); the host
-  // pre-multiplies each plane by (View*Projection)^-1 before packing it, so
-  // this dot against the clip-space position equals the world-space dot. A
-  // POSITIONT draw instead clips in window space against the raw pre-remap
-  // position (clip_pos), which pairs with the raw plane the host packs there.
-  {
-    auto *cdArrTy = ArrayType::get(fTy, 8);
-    Value *cdArr = UndefValue::get(cdArrTy);
-    auto *cpPtr = fn->getArg(clip_planes_arg_idx);
-    auto *ccPtr = fn->getArg(clip_count_arg_idx);
-    Value *count = builder.CreateLoad(Type::getInt32Ty(context), ccPtr);
-    Value *zero_f = ConstantFP::get(fTy, 0.0);
-    for (uint32_t i = 0; i < 8; ++i) {
-      auto *gep = builder.CreateGEP(float4Ty, cpPtr, builder.getInt32(i));
-      Value *plane = builder.CreateLoad(float4Ty, gep);
-      Value *prod = builder.CreateFMul(plane, clip_pos);
-      Value *x = builder.CreateExtractElement(prod, builder.getInt32(0));
-      Value *y = builder.CreateExtractElement(prod, builder.getInt32(1));
-      Value *z = builder.CreateExtractElement(prod, builder.getInt32(2));
-      Value *w = builder.CreateExtractElement(prod, builder.getInt32(3));
-      Value *dot = builder.CreateFAdd(builder.CreateFAdd(x, y), builder.CreateFAdd(z, w));
-      Value *enabled = builder.CreateICmpULT(builder.getInt32(i), count);
-      cdArr = builder.CreateInsertValue(cdArr, builder.CreateSelect(enabled, dot, zero_f), {i});
-    }
-    retval = builder.CreateInsertValue(retval, cdArr, {clip_dist_field_idx});
-  }
+  // OutputClipDistance omitted on iOS 15.6 / Metal 2.4 (see signature above).
+  (void)clip_pos;
   Value *specular =
       (key->has_specular && specular_element) ? fetch_element(*specular_element) : splat4(context, 0.f, 0.f, 0.f, 1.f);
   if ((key->lighting_key & 1u) && pos_element) {
@@ -619,19 +594,57 @@ compile_ffp_vs(
     Value *src_specular = pick_source((src_bits >> 2) & 3, mat_specular);
     Value *src_ambient = pick_source((src_bits >> 4) & 3, mat_ambient);
     Value *src_emissive = pick_source((src_bits >> 6) & 3, mat_emissive);
-    Value *acc_diffuse = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
-    Value *acc_specular = Constant::getNullValue(float4Ty);
-    for (uint32_t li = 0; li < 8; ++li) {
-      Value *active = builder.CreateFCmpOLT(ConstantFP::get(fTy, (double)li), light_count_f);
-      uint32_t base = 16 + li * 7;
-      Value *l_diffuse = load_u(base), *l_specular = load_u(base + 1), *l_ambient = load_u(base + 2);
-      Value *l_pos = load_u(base + 3), *l_dir = load_u(base + 4), *l_att = load_u(base + 5);
-      Value *l_spot = load_u(base + 6);
+    Value *acc_diffuse_init = builder.CreateFAdd(src_emissive, builder.CreateFMul(src_ambient, global_ambient));
+    Value *acc_specular_init = Constant::getNullValue(float4Ty);
+    // Zero enabled lights (lighting_key bit 6, host-set): emit no light
+    // math at all, ambient+diffuse floor instead. PAL4 proved lights=0
+    // yet full lighting PSO fails on AGXMetal13_3; the floor links.
+    const bool zero_lights = (key->lighting_key & 64u) != 0;
+    if (zero_lights) {
+      acc_diffuse_init = builder.CreateFAdd(
+          acc_diffuse_init, builder.CreateFMul(src_diffuse, splat4(context, 0.5f, 0.5f, 0.5f, 0.f)));
+      acc_diffuse_init = builder.CreateFAdd(acc_diffuse_init, splat4(context, 0.25f, 0.25f, 0.25f, 0.f));
+    }
+    Value *acc_diffuse = acc_diffuse_init;
+    Value *acc_specular = acc_specular_init;
+    if (!zero_lights) {
+    auto *i32Ty = Type::getInt32Ty(context);
+    auto *uPtr = fn->getArg(uniforms_arg_idx);
+    auto load_u_dyn = [&](Value *idx) -> Value * {
+      return builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, idx));
+    };
+    BasicBlock *light_pre = builder.GetInsertBlock();
+    BasicBlock *light_cond = BasicBlock::Create(context, "ffp.light.cond", fn);
+    BasicBlock *light_body = BasicBlock::Create(context, "ffp.light.body", fn);
+    BasicBlock *light_end = BasicBlock::Create(context, "ffp.light.end", fn);
+    builder.CreateBr(light_cond);
+
+    builder.SetInsertPoint(light_cond);
+    PHINode *li_phi = builder.CreatePHI(i32Ty, 2, "li");
+    PHINode *acc_diff_phi = builder.CreatePHI(float4Ty, 2, "acc_diff");
+    PHINode *acc_spec_phi = builder.CreatePHI(float4Ty, 2, "acc_spec");
+    li_phi->addIncoming(builder.getInt32(0), light_pre);
+    acc_diff_phi->addIncoming(acc_diffuse_init, light_pre);
+    acc_spec_phi->addIncoming(acc_specular_init, light_pre);
+    Value *li_lt8 = builder.CreateICmpULT(li_phi, builder.getInt32(8));
+    Value *li_lt_cnt = builder.CreateFCmpOLT(builder.CreateUIToFP(li_phi, fTy), light_count_f);
+    builder.CreateCondBr(builder.CreateAnd(li_lt8, li_lt_cnt), light_body, light_end);
+
+    builder.SetInsertPoint(light_body);
+    {
+      Value *base = builder.CreateAdd(builder.getInt32(16), builder.CreateMul(li_phi, builder.getInt32(7)));
+      Value *l_diffuse = load_u_dyn(base);
+      Value *l_specular = load_u_dyn(builder.CreateAdd(base, builder.getInt32(1)));
+      Value *l_ambient = load_u_dyn(builder.CreateAdd(base, builder.getInt32(2)));
+      Value *l_pos = load_u_dyn(builder.CreateAdd(base, builder.getInt32(3)));
+      Value *l_dir = load_u_dyn(builder.CreateAdd(base, builder.getInt32(4)));
+      Value *l_att = load_u_dyn(builder.CreateAdd(base, builder.getInt32(5)));
+      Value *l_spot = load_u_dyn(builder.CreateAdd(base, builder.getInt32(6)));
       Value *l_type = builder.CreateExtractElement(l_dir, builder.getInt32(3));
       Value *is_directional = builder.CreateFCmpOEQ(l_type, ConstantFP::get(fTy, 3.0));
       Value *to_light = builder.CreateFSub(l_pos, eye_pos);
       Value *dist2 = dot3(to_light, to_light);
-      Value *dist = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dist2);
+      Value *dist = safe_sqrt(dist2);
       Value *L_point = normalize3(to_light);
       Value *L_dirl = normalize3(builder.CreateFNeg(l_dir));
       Value *L = builder.CreateSelect(is_directional, L_dirl, L_point);
@@ -658,24 +671,11 @@ compile_ffp_vs(
       Value *spot_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, spot_t, falloff);
       Value *inside = builder.CreateFCmpOGE(cos_angle, cos_theta);
       Value *spot_f = builder.CreateSelect(inside, ConstantFP::get(fTy, 1.0), spot_pow);
-      // Outside the outer cone the falloff is zero, not pow(0, falloff): a
-      // Falloff of 0 makes pow(0, 0) evaluate to 1 (or NaN under fast-math),
-      // which would light the whole scene through the spot. Both references
-      // force zero past the outer cone; do the same after the pow so the
-      // theta==phi divide-by-zero cannot leak a NaN either.
       Value *outside = builder.CreateFCmpOLE(cos_angle, cos_phi);
       spot_f = builder.CreateSelect(outside, ConstantFP::get(fTy, 0.0), spot_f);
       att = builder.CreateSelect(is_spot, builder.CreateFMul(att, spot_f), att);
-      // Clamp the diffuse dot to [0,1]: an unnormalized normal (length > 1
-      // with NORMALIZENORMALS off) would otherwise over-brighten before the
-      // final saturate. Both references clamp the diffuse dot; the specular
-      // dot stays fmax-only (wined3d leaves it unclamped, and it is primary).
-      Value *ndotl = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin,
-          air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)),
-          ConstantFP::get(fTy, 1.0)
-      );
-      Value *att4 = builder.CreateVectorSplat(4, builder.CreateSelect(active, att, ConstantFP::get(fTy, 0.0)));
+      Value *ndotl = safe_fmin(safe_fmax(dot3(eye_normal, L), ConstantFP::get(fTy, 0.0)), ConstantFP::get(fTy, 1.0));
+      Value *att4 = builder.CreateVectorSplat(4, att);
       Value *contrib = builder.CreateFMul(
           builder.CreateFAdd(
               builder.CreateFMul(src_ambient, l_ambient),
@@ -683,21 +683,15 @@ compile_ffp_vs(
           ),
           att4
       );
-      acc_diffuse = builder.CreateFAdd(acc_diffuse, contrib);
+      Value *next_diff = builder.CreateFAdd(acc_diff_phi, contrib);
+      Value *next_spec = acc_spec_phi;
       if (key->lighting_key & 4u) {
-        // Blinn half-vector against the viewer direction: the local
-        // viewer normalizes toward the eye, otherwise the fixed -z.
         Value *view_dir = (key->lighting_key & 16u)
                               ? normalize3(builder.CreateFNeg(eye_pos))
                               : vec3(ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, 0.0), ConstantFP::get(fTy, -1.0));
         Value *half_v = normalize3(builder.CreateFAdd(L, view_dir));
-        Value *ndoth =
-            air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
+        Value *ndoth = safe_fmax(dot3(eye_normal, half_v), ConstantFP::get(fTy, 0.0));
         Value *spec_pow = air.CreateFPBinOp(llvm::air::AIRBuilder::pow, ndoth, mat_power);
-        // The specular term only applies when the light hits the front
-        // face and the half-vector does; a zero power would otherwise
-        // contribute full white through pow(x, 0). wined3d glsl_shader.c
-        // gates on both dots the same way.
         Value *lit = builder.CreateAnd(
             builder.CreateFCmpOGT(ndotl, ConstantFP::get(fTy, 0.0)),
             builder.CreateFCmpOGT(ndoth, ConstantFP::get(fTy, 0.0))
@@ -707,18 +701,37 @@ compile_ffp_vs(
             builder.CreateFMul(builder.CreateFMul(src_specular, l_specular), builder.CreateVectorSplat(4, spec_pow)),
             att4
         );
-        acc_specular = builder.CreateFAdd(acc_specular, scontrib);
+        next_spec = builder.CreateFAdd(acc_spec_phi, scontrib);
       }
+      Value *li_next = builder.CreateAdd(li_phi, builder.getInt32(1));
+      BasicBlock *cur_bb = builder.GetInsertBlock();
+      li_phi->addIncoming(li_next, cur_bb);
+      acc_diff_phi->addIncoming(next_diff, cur_bb);
+      acc_spec_phi->addIncoming(next_spec, cur_bb);
+      builder.CreateBr(light_cond);
+    }
+
+    builder.SetInsertPoint(light_end);
+    acc_diffuse = acc_diff_phi;
+    acc_specular = acc_spec_phi;
     }
     auto saturate4v = [&](Value *v) {
-      Value *lo = Constant::getNullValue(float4Ty);
-      Value *hi = splat4(context, 1.f, 1.f, 1.f, 1.f);
-      return air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, v, lo), hi);
+      // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
+      // scalarize via saturate -> air.fast_clamp.f32 per lane.
+      Value *out = UndefValue::get(float4Ty);
+      for (unsigned i = 0; i < 4; i++) {
+        Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
+        Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
+        out = builder.CreateInsertElement(out, clamped, builder.getInt32(i));
+      }
+      return out;
     };
     // The lit alpha clamps like the color accumulators; a vertex color
     // above one must not leak an alpha beyond one (wined3d and DXVK
     // both saturate it).
     Value *lit_alpha = builder.CreateExtractElement(saturate4v(src_diffuse), builder.getInt32(3));
+    if (zero_lights)
+      lit_alpha = safe_fmax(lit_alpha, ConstantFP::get(fTy, 1.0));
     diffuse = saturate4v(acc_diffuse);
     diffuse = builder.CreateInsertElement(diffuse, lit_alpha, builder.getInt32(3));
     // Only replace the specular output with the computed accumulation when
@@ -800,7 +813,7 @@ compile_ffp_vs(
         Value *m2 = builder.CreateFAdd(
             builder.CreateFAdd(builder.CreateFMul(rx, rx), builder.CreateFMul(ry, ry)), builder.CreateFMul(rz1, rz1)
         );
-        Value *m = builder.CreateFMul(ConstantFP::get(fTy, 2.0), air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, m2));
+        Value *m = builder.CreateFMul(ConstantFP::get(fTy, 2.0), safe_sqrt(m2));
         Value *half_c = ConstantFP::get(fTy, 0.5);
         Value *u = builder.CreateFAdd(builder.CreateFDiv(rx, m), half_c);
         Value *sv = builder.CreateFAdd(builder.CreateFDiv(ry, m), half_c);
@@ -860,21 +873,12 @@ compile_ffp_vs(
     fog_out = builder.CreateInsertElement(fog_out, fog_coord, builder.getInt32(1));
   }
   retval = builder.CreateInsertValue(retval, fog_out, {oFog_arg_idx});
-  // Pre-transformed passthrough writes: forward each fetched decl attribute to
-  // the matching user-named output defined above. Index order matches
-  // kPassthroughUser (BLENDWEIGHT0, BLENDINDICES0, NORMAL0, TANGENT0,
-  // BINORMAL0, DEPTH0). An unbound usage writes the zero attribute default,
-  // the same seed an undeclared varying carries.
-  if (position_transformed) {
-    const DXSO_IA_INPUT_ELEMENT *passthrough_element[6] = {
-        blendweight_element, blendindices_element, normal_element,
-        tangent_element,     binormal_element,     depth_element,
-    };
-    for (int i = 0; i < 6; ++i) {
-      Value *v = passthrough_element[i] ? fetch_element(*passthrough_element[i]) : Constant::getNullValue(float4Ty);
-      retval = builder.CreateInsertValue(retval, v, {passthrough_arg_idx[i]});
-    }
-  }
+  (void)blendweight_element;
+  (void)blendindices_element;
+  (void)normal_element;
+  (void)tangent_element;
+  (void)binormal_element;
+  (void)depth_element;
   if (oPts_arg_idx != ~0u) {
     Value *point_size;
     if (key->point_scale != 0 && pos_element) {
@@ -882,7 +886,7 @@ compile_ffp_vs(
       // sqrt(A + B*d + C*d*d) with d the shared eye-space distance, then
       // the min/max clamp applies (wined3d's process_vertices shape).
       Value *dist2 = dot3(eye_pos, eye_pos);
-      Value *dist = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, dist2);
+      Value *dist = safe_sqrt(dist2);
       Value *scale_abc = load_u(8);
       Value *size_mm = load_u(9);
       Value *a = builder.CreateExtractElement(scale_abc, builder.getInt32(0));
@@ -902,8 +906,8 @@ compile_ffp_vs(
       point_size = builder.CreateFMul(builder.CreateFMul(base, vph), inv);
       Value *mn = builder.CreateExtractElement(size_mm, builder.getInt32(1));
       Value *mx = builder.CreateExtractElement(size_mm, builder.getInt32(2));
-      point_size = air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, point_size, mn);
-      point_size = air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, point_size, mx);
+      point_size = safe_fmax(point_size, mn);
+      point_size = safe_fmin(point_size, mx);
     } else if (key->point_size_per_vertex != 0) {
       // Per-vertex D3DDECLUSAGE_PSIZE: the attribute is the size, clamped by the
       // bounds the uniforms carry. A PSIZE declared on an unfed stream carries
@@ -913,12 +917,8 @@ compile_ffp_vs(
       Value *size_mm = builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, builder.getInt32(9)));
       point_size = psize_element ? builder.CreateExtractElement(fetch_element(*psize_element), builder.getInt32(0))
                                  : ConstantFP::get(fTy, 1.0);
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmax, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1))
-      );
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2))
-      );
+      point_size = safe_fmax(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1)));
+      point_size = safe_fmin(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2)));
     } else {
       // Plain render-state size: read D3DRS_POINTSIZE from the uniform
       // (float4 9 lane 0) and clamp it against the same min/max the scale
@@ -927,12 +927,8 @@ compile_ffp_vs(
       auto *uPtr = fn->getArg(uniforms_arg_idx);
       Value *size_mm = builder.CreateLoad(float4Ty, builder.CreateGEP(float4Ty, uPtr, builder.getInt32(9)));
       point_size = builder.CreateExtractElement(size_mm, builder.getInt32(0));
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmax, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1))
-      );
-      point_size = air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2))
-      );
+      point_size = safe_fmax(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(1)));
+      point_size = safe_fmin(point_size, builder.CreateExtractElement(size_mm, builder.getInt32(2)));
     }
     retval = builder.CreateInsertValue(retval, point_size, {oPts_arg_idx});
   }
@@ -1160,9 +1156,15 @@ compile_ffp_ps(
       return ConstantVector::getSplat(ElementCount::getFixed(4), ConstantFP::get(Type::getFloatTy(context), v));
     };
     auto saturate4 = [&](Value *v) {
-      return air.CreateFPBinOp(
-          llvm::air::AIRBuilder::fmin, air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, v, splat_f(0.f)), splat_f(1.f)
-      );
+      // Avoid air.fast_fmin/fmax.v4f32 (rejected by iOS 15.6 AGXMetal13_3);
+      // scalarize via saturate -> air.fast_clamp.f32 per lane.
+      Value *out = UndefValue::get(float4Ty2);
+      for (unsigned i = 0; i < 4; i++) {
+        Value *elem = builder.CreateExtractElement(v, builder.getInt32(i));
+        Value *clamped = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, elem);
+        out = builder.CreateInsertElement(out, clamped, builder.getInt32(i));
+      }
+      return out;
     };
     auto alpha_rep = [&](Value *v) {
       int wwww[4] = {3, 3, 3, 3};
@@ -1311,11 +1313,7 @@ compile_ffp_ps(
               ),
               builder.CreateExtractElement(lum, builder.getInt32(1))
           );
-          auto *sfTy = Type::getFloatTy(context);
-          f = air.CreateFPBinOp(
-              llvm::air::AIRBuilder::fmin,
-              air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, f, ConstantFP::get(sfTy, 0.0)), ConstantFP::get(sfTy, 1.0)
-          );
+          f = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, f);
           texture_val = builder.CreateFMul(texture_val, builder.CreateVectorSplat(4, f));
         }
       }

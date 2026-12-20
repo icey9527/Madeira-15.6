@@ -1435,7 +1435,7 @@ struct ContentView: View {
     private var cloudContent: some View {
         jitContent
             // A Steam game's saves may not be the latest (cloudClear).
-            .alert(library.cloudNotice?.title ?? "Steam Cloud", isPresented: Binding(get: { library.cloudNotice != nil },
+            .alert(library.cloudNotice?.title ?? L("Steam Cloud"), isPresented: Binding(get: { library.cloudNotice != nil },
                                                                                      set: { if !$0 { library.cloudNotice = nil } })) {
                 if let notice = library.cloudNotice {
                     switch notice.kind {
@@ -1790,7 +1790,7 @@ struct ContentView: View {
             else { input.relative.toggle() }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         } label: {
-            Text(input.touchMode ? "Touch" : input.relative ? "Relative" : "Absolute")
+            Text(input.touchMode ? L("Touch") : input.relative ? L("Relative") : L("Absolute"))
                 .font(.system(size: 13, weight: .semibold))
                 .frame(minWidth: 82, minHeight: 32)
                 .background((input.relative ? Color.accentColor : Color.secondary).opacity(0.28))
@@ -2225,7 +2225,7 @@ struct ContentView: View {
                 // Args are overridable at runtime from Documents/madeira-args.txt
                 // so UE4 flags can be tried without a rebuild; the string below is
                 // the default when that file is absent.
-                Button("Stray（UE4，-dx11）") {
+                Button("Stray (UE4, -dx11)") {
                     setenv("MADEIRA_EXE",
                            "C:\\Program Files\\Stray\\Hk_project\\Binaries\\Win64\\Stray-Win64-Shipping.exe", 1)
                     var args = "Hk_project -dx11 -windowed"
@@ -2255,7 +2255,7 @@ struct ContentView: View {
                 // at the same address, before any RHI work. Selecting a different
                 // allocator says whether that is Binned2's own bookkeeping or a
                 // genuine bad free; delete the flag to reproduce the fatal.
-                Button("Valley of the Ancient（UE5）") {
+                Button("Valley of the Ancient (UE5)") {
                     setenv("MADEIRA_EXE",
                            "C:\\Program Files\\Valley of the Ancient - DX12\\ValleyoftheAncient\\Binaries\\Win64\\AncientGame-Win64-Shipping.exe", 1)
                     var args = "ValleyoftheAncient -windowed -ansimalloc"
@@ -2466,11 +2466,11 @@ struct ContentView: View {
 
     private var statusText: String {
         switch jitStatus {
-        case .unknown: return "Not tested"
-        case .testing: return "Testing..."
-        case .available: return "Available"
-        case .mappingOnly: return "Needs debugger"
-        case .unavailable: return "Unavailable"
+        case .unknown: return L("Not tested")
+        case .testing: return L("Testing...")
+        case .available: return L("Available")
+        case .mappingOnly: return L("Needs debugger")
+        case .unavailable: return L("Unavailable")
         }
     }
 
@@ -2604,7 +2604,6 @@ struct ContentView: View {
         // attach, and CS_DEBUGGED never appears however often this is tapped.
         let localTrollStorePath = StikJITHelper.usesTrollStore
             && (StikJITHelper.installationType == 1 || StikJITHelper.installationType == 2)
-            && SigningStatus.current.debugged
         if !SigningStatus.current.debuggable, !localTrollStorePath,
            MadeiraConfig.flag("MADEIRA_JIT_SIGNING_CHECK") {
             jitStatus = .unavailable
@@ -2675,7 +2674,7 @@ struct ContentView: View {
         guard started, StikJITHelper.ready, library.current == nil, wine_process_is_running() == 0 else {
             logStore.log("[jit-on-play] JIT did not come on: the game was not started")
             // A failure has its own error; this one closes the details page as well.
-            if started, library.current == nil { library.error = "JIT is on, but the game could not start. Tap Play again." }
+            if started, library.current == nil { library.error = L("JIT is on, but the game could not start. Tap Play again.") }
             return
         }
         logStore.log("[jit-on-play] JIT is on: starting the game")
@@ -2703,7 +2702,7 @@ struct ContentView: View {
             if inLibrary { library.jitNotice = StikJITHelper.noDebuggerMessage }
         } else {
             logStore.log("JIT not enabled. Press 'Enable JIT' first.", level: .error)
-            if inLibrary { library.error = "Enable JIT before playing." }
+            if inLibrary { library.error = L("Enable JIT before playing.") }
         }
         return false
     }
@@ -2726,22 +2725,25 @@ struct ContentView: View {
     private func cloudNotice(_ appID: Int, name: String, hold: SteamOwnedLibrary.CloudHold) -> LibraryModel.CloudNotice {
         switch hold {
         case .syncing, .stale:
-            return .init(appID: appID, kind: .syncing, title: "Steam Cloud is still syncing",
-                         message: "\(name)'s saves are still being checked or downloaded. Starting now may leave you on older saves.")
+            return .init(appID: appID, kind: .syncing, title: L("Steam Cloud is still syncing"),
+                         message: String(localized: "\(name)'s saves are still being checked or downloaded. Starting now may leave you on older saves."))
         case .unchecked(let why):
-            return .init(appID: appID, kind: .unchecked, title: "Steam Cloud could not be checked",
-                         message: "Madeira does not know whether \(name)'s saves on this device are the latest."
-                            + (why.map { " (\($0))" } ?? "") + " If another device has newer saves, starting now means choosing between them later.")
+            let message = why.map {
+                String(localized: "Madeira does not know whether \(name)'s saves on this device are the latest (\($0)). If another device has newer saves, starting now means choosing between them later.")
+            } ?? String(localized: "Madeira does not know whether \(name)'s saves on this device are the latest. If another device has newer saves, starting now means choosing between them later.")
+            return .init(appID: appID, kind: .unchecked, title: L("Steam Cloud could not be checked"), message: message)
         case .conflict(let count):
-            return .init(appID: appID, kind: .conflict, title: "Saves differ from Steam Cloud",
-                         message: "\(count) of \(name)'s save\(count == 1 ? "" : "s") differ\(count == 1 ? "s" : "") between this device and Steam Cloud. Choose which to keep on the game's page, or start with this device's saves.")
+            let message = count == 1
+                ? String(localized: "1 of \(name)'s saves differs between this device and Steam Cloud. Choose which to keep on the game's page, or start with this device's saves.")
+                : String(localized: "\(count) of \(name)'s saves differ between this device and Steam Cloud. Choose which to keep on the game's page, or start with this device's saves.")
+            return .init(appID: appID, kind: .conflict, title: L("Saves differ from Steam Cloud"), message: message)
         }
     }
 
     /// Syncs the game's saves, then starts it; if the saves are still not settled, asks again.
     private func cloudWait(_ appID: Int) {
         guard SteamOwnedLibrary.shared.cloudWaitingFor == nil else { return }
-        let name = MadeiraDock.games(drive: MadeiraDock.drive).first { $0.id == appID }?.name ?? "This game"
+        let name = MadeiraDock.games(drive: MadeiraDock.drive).first { $0.id == appID }?.name ?? L("This game")
         Task { @MainActor in
             let hold = await SteamOwnedLibrary.shared.settleCloud(appID)
             if let hold {
@@ -2779,7 +2781,7 @@ struct ContentView: View {
             launchLibraryEntry(entry); return
         }
         LogStore.shared.log("[shortcut] \(exe) is not in the library: not started", level: .error)
-        library.error = "This shortcut's game is not in the library. Add it to the library, then use the shortcut again."
+        library.error = L("This shortcut's game is not in the library. Add it to the library, then use the shortcut again.")
     }
 
     /// Play in the library (Library.swift): checks that a session can start,
@@ -2848,7 +2850,7 @@ struct ContentView: View {
         // any library game (SteamDirectStart).
         if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {
             guard let game = MadeiraDock.games(drive: MadeiraDock.drive).first(where: { $0.id == appID }) else {
-                library.error = "Steam no longer lists this game as installed. Refresh the library and try again."; return
+                library.error = L("Steam no longer lists this game as installed. Refresh the library and try again."); return
             }
             LogStore.shared.log("[steam-games] play app=\(appID)")
             // madeira-bcd: the game's own options (AVX, NVIDIA, Wine's C++ runtime, its
@@ -2860,13 +2862,13 @@ struct ContentView: View {
         if let appID = entry.steamAppID {
             guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
             guard entry.steamProgram?.isEmpty == false else {
-                library.error = "Choose the program to start in Game details › Steam › Program."; return
+                library.error = L("Choose the program to start in Game details › Steam › Program."); return
             }
             LogStore.shared.log("[steam-start] app=\(appID) direct source=\(entry.steamProgramSource ?? "-") " +
                                 "args=\(entry.launchArguments.isEmpty ? 0 : 1) folder=\(entry.steamWorkingWindowsPath == nil ? "program" : "steam")")
         }
         guard wine_process_is_running() == 0, wineserver_is_running() == 0, library.current == nil else {
-            library.error = "A session is already running."; return
+            library.error = L("A session is already running."); return
         }
         // One Wine session per app run (see LibraryModel.sessionsThisRun).
         if abTest == nil, LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN") {
@@ -2887,7 +2889,7 @@ struct ContentView: View {
     /// service (EALibrary.prepareLaunch); every other launch starts without that environment.
     private func startLibraryEntry(_ entry: LibraryEntry, epicReady: Bool = false, eaReady: Bool = false) {
         guard !EpicCloud.shared.isBusy else {
-            library.error = "Wait for Epic Cloud save sync to finish before starting a game."
+            library.error = L("Wait for Epic Cloud save sync to finish before starting a game.")
             return
         }
         if entry.eaOfferID == nil { EALibrary.clearEnvironment() }
@@ -2898,7 +2900,7 @@ struct ContentView: View {
                     startLibraryEntry(entry, epicReady: epicReady, eaReady: true)
                 } catch {
                     LogStore.shared.log("[ea-launch] offer=\(offer) not started: \(error.localizedDescription)", level: .error)
-                    library.error = "This EA game could not be prepared: \(error.localizedDescription)"
+                    library.error = String(localized: "This EA game could not be prepared: \(error.localizedDescription)")
                 }
             }
             return
@@ -2911,14 +2913,14 @@ struct ContentView: View {
                     startLibraryEntry(entry, epicReady: true)
                 } catch {
                     LogStore.shared.log("[epic-launch] app=\(app) not started: no sign-in arguments", level: .error)
-                    library.error = "This Epic game could not get its sign-in from Epic: \(error.localizedDescription)"
+                    library.error = String(localized: "This Epic game could not get its sign-in from Epic: \(error.localizedDescription)")
                 }
             }
             return
         }
         // ml2021: Big Picture's batch exists only once written; the preflight checks the file.
         if entry.bigPicture == true, !LibraryEntry.writeBigPictureBatch() {
-            library.error = "Big Picture needs Madeira Dock's Steam components (Settings › Steam) to start from."
+            library.error = L("Big Picture needs Madeira Dock's Steam components (Settings › Steam) to start from.")
             return
         }
         // A GOG game's install-script registry values (The Witcher's launcher needs its
@@ -2943,7 +2945,7 @@ struct ContentView: View {
         guard entry.launchWindowsPath.utf8.count < 1024, entry.launchArguments.utf8.count < 4096 else {
             LibraryEntry.setTransientArguments(nil, for: entry.id)
             GOGGalaxy.shared.stop()
-            library.error = "The executable path or launch arguments are too long."; return
+            library.error = L("The executable path or launch arguments are too long."); return
         }
         entry.configureLaunch()
         // madeira-bcd: the game's own options (LibraryBCD.swift).
@@ -3053,6 +3055,13 @@ struct ContentView: View {
         ws_log_quiet = 1
 
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                DispatchQueue.main.async {
+                    heartbeat.invalidate()
+                    ws_log_quiet = 0
+                    logStore.uiPaused = false
+                }
+            }
             // A library entry's launch profile (executable, arguments, x87
             // precision, frame limit).
             if let profile {
@@ -3781,7 +3790,7 @@ struct ContentView: View {
         guard cloudClear(game.id, name: game.name, retry: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
         guard wine_process_is_running() == 0, wineserver_is_running() == 0, !inLibrary || library.current == nil else {
             logStore.log("[madeira-dock] a session already ran in this app run; restart Madeira first", level: .error)
-            if inLibrary { library.error = "A session is already running." }
+            if inLibrary { library.error = L("A session is already running.") }
             return
         }
         if abTest == nil, inLibrary, LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN") {
@@ -3799,7 +3808,7 @@ struct ContentView: View {
         do {
             try MadeiraDock.validate(game, drive: MadeiraDock.drive)
             try profile?.validate()
-            guard SteamSignIn.isSignedIn else { throw DockError.message("Sign in to Steam in Madeira before starting Dock.") }
+            guard SteamSignIn.isSignedIn else { throw DockError.message(L("Sign in to Steam in Madeira before starting Dock.")) }
         } catch { fail(error); return }
         // Only one sign-in of the account may be online: the app's own Steam connection
         // (library, playtime, downloads) logs off and its socket closes before the sign-in
@@ -3831,10 +3840,10 @@ struct ContentView: View {
                 // The launch state may have changed while the connection closed.
                 guard StikJITHelper.ready, wine_process_is_running() == 0, wineserver_is_running() == 0,
                       !inLibrary || library.current == nil else {
-                    throw DockError.message("The launch state changed. Enable JIT and try again.")
+                    throw DockError.message(L("The launch state changed. Enable JIT and try again."))
                 }
                 guard let signIn = SteamSignIn.credentialsForDock() else {
-                    throw DockError.message("Sign in to Steam in Madeira before starting Dock.")
+                    throw DockError.message(L("Sign in to Steam in Madeira before starting Dock."))
                 }
                 try MadeiraDock.writeHandoff(account: signIn.accountName, token: signIn.refreshToken, appID: game.id)
             } catch { fail(error); return }
@@ -4054,7 +4063,7 @@ struct ContentView: View {
             }
             if let custom { pick(custom) }
         } label: {
-            Label("\(cw)×\(ch)" + (pending ? " · next launch" : ""), systemImage: "rectangle.dashed")
+            Label(pending ? String(localized: "\(cw)×\(ch) · next launch") : "\(cw)×\(ch)", systemImage: "rectangle.dashed")
         }
         .buttonStyle(.bordered)
     }
@@ -4201,7 +4210,7 @@ struct SetupGuideView: View {
         .navigationViewStyle(.stack)
     }
 
-    private func guideRow(icon: String, title: String, detail: String) -> some View {
+    private func guideRow(icon: String, title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
                 .font(.title3)
@@ -4215,7 +4224,7 @@ struct SetupGuideView: View {
         .padding(.vertical, 4)
     }
 
-    private func stepRow(number: Int, text: String) -> some View {
+    private func stepRow(number: Int, text: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(number)")
                 .font(.caption).fontWeight(.bold)
@@ -4841,7 +4850,7 @@ extension View {
 /// and in Settings › Appearance. The overlay's top bar stays glass.
 enum TouchControlStyle {
     static let key = "madeiraControlsStyle"
-    static let styles: [(id: String, name: String)] = [("glass", "Glass"), ("solid", "Solid")]
+    static let styles: [(id: String, name: LocalizedStringKey)] = [("glass", "Glass"), ("solid", "Solid")]
     static let solidFill = Color(red: 0.17, green: 0.17, blue: 0.19)
     static func isSolid(_ style: String) -> Bool { style == "solid" }
 }
@@ -5138,7 +5147,7 @@ struct MappingPanel: View {
                         .frame(width: 44, height: 36)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(control.locked == true ? "Unlock control" : "Lock control")
+                .accessibilityLabel(control.locked == true ? L("Unlock control") : L("Lock control"))
             }
             HStack(spacing: 8) {
                 Text("Size").font(.system(size: 12))
@@ -5157,7 +5166,7 @@ struct MappingPanel: View {
                     .id(control.id)
                     .disabled(control.locked == true)
                     .accessibilityLabel("Control size")
-                    .accessibilityValue("\(Int(control.scale * 100)) percent")
+                    .accessibilityValue(String(localized: "\(Int(control.scale * 100)) percent"))
                 Text("\(Int(control.scale * 100))%")
                     .font(.system(size: 12).monospacedDigit())
                     .frame(width: 42, alignment: .trailing)

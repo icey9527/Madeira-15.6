@@ -73,6 +73,10 @@ enum VCRedistError: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
+private func vcRedistL(_ key: String) -> String {
+    Bundle.main.localizedString(forKey: key, value: key, table: "Localizable")
+}
+
 /// Reading the installers and placing the DLLs. Pure functions over bytes and paths, so the
 /// host checks can compile them (CabinetReader.c alongside).
 enum VCRedistInstaller {
@@ -141,11 +145,13 @@ enum VCRedistInstaller {
 
     /// Checks one DLL from the installer against its name and architecture.
     static func check(_ data: Data, name: String, package: VCRedistPin.Package) throws {
-        guard let facts = peFacts(data) else { throw VCRedistError.message("\(name) in the installer is not a Windows DLL.") }
+        guard let facts = peFacts(data) else { throw VCRedistError.message(String(format: vcRedistL("%@ in the installer is not a Windows DLL."), name)) }
         let machine: UInt16 = package.arch == "x86" ? 0x14c : 0x8664
-        guard facts.machine == machine else { throw VCRedistError.message("\(name) in the installer is for another architecture.") }
-        guard facts.signed else { throw VCRedistError.message("\(name) in the installer carries no signature.") }
-        guard atLeastPinned(facts.version) else { throw VCRedistError.message("\(name) in the installer is version \(facts.version), older than the pinned \(VCRedistPin.version).") }
+        guard facts.machine == machine else { throw VCRedistError.message(String(format: vcRedistL("%@ in the installer is for another architecture."), name)) }
+        guard facts.signed else { throw VCRedistError.message(String(format: vcRedistL("%@ in the installer carries no signature."), name)) }
+        guard atLeastPinned(facts.version) else {
+            throw VCRedistError.message(String(format: vcRedistL("%@ in the installer is version %@, older than the pinned %@."), name, facts.version, VCRedistPin.version))
+        }
     }
 
     /// The installer's DLLs for one architecture: every cabinet in the file is opened, every
@@ -154,7 +160,7 @@ enum VCRedistInstaller {
     static func extract(installer: URL, package: VCRedistPin.Package, progress: (Double) -> Void = { _ in }) throws -> [String: Data] {
         let exe = try Data(contentsOf: installer, options: .alwaysMapped)
         guard exe.count > 0x40, exe[exe.startIndex] == 0x4D, exe[exe.startIndex + 1] == 0x5A else {
-            throw VCRedistError.message("\(package.fileName) is not a Windows program.")
+            throw VCRedistError.message(String(format: vcRedistL("%@ is not a Windows program."), package.fileName))
         }
         var found: [String: Data] = [:]
         let wanted = Set(VCRedistPin.expectedNames(package.arch))
@@ -178,7 +184,7 @@ enum VCRedistInstaller {
                     var payload = Data(count: size)
                     let rc = payload.withUnsafeMutableBytes { madeira_cab_extract(outer, index, $0.baseAddress, $0.count) }
                     guard rc == Int32(MADEIRA_CAB_OK) else {
-                        throw VCRedistError.message("\(package.fileName) is damaged (\(String(cString: madeira_cab_strerror(rc)))).")
+                        throw VCRedistError.message(String(format: vcRedistL("%@ is damaged (%@)."), package.fileName, String(cString: madeira_cab_strerror(rc))))
                     }
                     guard payload.starts(with: marker) else { continue }
                     try payload.withUnsafeBytes { (inner: UnsafeRawBufferPointer) in
@@ -189,11 +195,11 @@ enum VCRedistInstaller {
                             guard let stored = madeira_cab_file_name(cab, entry),
                                   let name = dllName(entry: String(cString: stored), package: package), found[name] == nil else { continue }
                             let bytes = Int(madeira_cab_file_size(cab, entry))
-                            guard bytes > 0, bytes <= 64 << 20 else { throw VCRedistError.message("\(name) in the installer has an impossible size.") }
+                            guard bytes > 0, bytes <= 64 << 20 else { throw VCRedistError.message(String(format: vcRedistL("%@ in the installer has an impossible size."), name)) }
                             var dll = Data(count: bytes)
                             let rc = dll.withUnsafeMutableBytes { madeira_cab_extract(cab, entry, $0.baseAddress, $0.count) }
                             guard rc == Int32(MADEIRA_CAB_OK) else {
-                                throw VCRedistError.message("\(name) could not be unpacked (\(String(cString: madeira_cab_strerror(rc)))).")
+                                throw VCRedistError.message(String(format: vcRedistL("%@ could not be unpacked (%@)."), name, String(cString: madeira_cab_strerror(rc))))
                             }
                             try check(dll, name: name, package: package)
                             found[name] = dll
@@ -206,7 +212,7 @@ enum VCRedistInstaller {
         }
         let missing = wanted.subtracting(found.keys).sorted()
         guard missing.isEmpty else {
-            throw VCRedistError.message("\(package.fileName) did not hold \(missing.joined(separator: ", ")). Microsoft may have changed the installer; this build pins \(VCRedistPin.version).")
+            throw VCRedistError.message(String(format: vcRedistL("%@ did not hold %@. Microsoft may have changed the installer; this build pins %@."), package.fileName, missing.joined(separator: ", "), VCRedistPin.version))
         }
         return found
     }
@@ -285,15 +291,16 @@ enum VCRedistInstaller {
     var complete: Bool { Self.packages.allSatisfy { installed[$0.arch].map { VCRedistInstaller.atLeastPinned($0) } ?? false } }
     var status: String {
         switch phase {
-        case .downloading(let f): return "Downloading… \(Int((f * 100).rounded()))%"
-        case .installing(let f): return "Unpacking and checking… \(Int((f * 100).rounded()))%"
+        case .downloading(let f): return String(format: L("Downloading… %@"), "\(Int((f * 100).rounded()))%")
+        case .installing(let f): return String(format: L("Unpacking and checking… %@"), "\(Int((f * 100).rounded()))%")
         case .idle:
             if complete {
                 let versions = Set(installed.values)
-                return "Installed" + (versions.count == 1 ? " (\(versions.first!))" : "")
+                return versions.count == 1 ? String(localized: "Installed (\(versions.first!))") : L("Installed")
             }
-            if installed.isEmpty { return "Not installed" }
-            return "Installed for " + installed.keys.sorted().joined(separator: ", ") + " only"
+            if installed.isEmpty { return L("Not installed") }
+            let arches = installed.keys.sorted().joined(separator: ", ")
+            return String(localized: "Installed for \(arches) only")
         }
     }
 
@@ -314,7 +321,7 @@ enum VCRedistInstaller {
     func install() {
         guard !busy else { return }
         guard wine_process_is_running() == 0, wineserver_is_running() == 0, LibraryModel.shared.current == nil else {
-            error = "A session is running. Try again when it has ended."; return
+            error = L("A session is running. Try again when it has ended."); return
         }
         error = nil
         phase = .downloading(0)
@@ -352,7 +359,7 @@ enum VCRedistInstaller {
                     self.phase = .idle
                     self.log("installed: \(self.installed.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")); the next session links them")
                 } else {
-                    self.fail("The DLLs were placed, but reading them back failed. Export the log.")
+                    self.fail(L("The DLLs were placed, but reading them back failed. Export the log."))
                 }
             } catch {
                 self.fail(error.localizedDescription)
@@ -372,13 +379,13 @@ enum VCRedistInstaller {
             let task = URLSession.shared.downloadTask(with: package.url) { temp, response, failure in
                 if let failure { continuation.resume(throwing: failure); return }
                 guard let temp, let http = response as? HTTPURLResponse else {
-                    continuation.resume(throwing: VCRedistError.message("No response from Microsoft's download server.")); return
+                    continuation.resume(throwing: VCRedistError.message(L("No response from Microsoft's download server."))); return
                 }
                 guard http.statusCode == 200 else {
-                    continuation.resume(throwing: VCRedistError.message("Microsoft's download server answered \(http.statusCode) for \(package.fileName).")); return
+                    continuation.resume(throwing: VCRedistError.message(String(localized: "Microsoft's download server answered \(http.statusCode) for \(package.fileName)."))); return
                 }
                 guard response?.url?.host == VCRedistPin.host, response?.url?.scheme == "https" else {
-                    continuation.resume(throwing: VCRedistError.message("\(package.fileName) was served from an unexpected address.")); return
+                    continuation.resume(throwing: VCRedistError.message(String(format: L("%@ was served from an unexpected address."), package.fileName))); return
                 }
                 // The temporary file is removed when this closure returns: keep it.
                 try? FileManager.default.removeItem(at: kept)
@@ -395,11 +402,11 @@ enum VCRedistInstaller {
         let attrs = try FileManager.default.attributesOfItem(atPath: temp.path)
         guard (attrs[.size] as? Int64) == package.bytes else {
             try? FileManager.default.removeItem(at: temp)
-            throw VCRedistError.message("\(package.fileName) has an unexpected size (\(attrs[.size] ?? 0) bytes). Microsoft may have published a new version; this build pins \(VCRedistPin.version).")
+            throw VCRedistError.message(String(format: L("%@ has an unexpected size (%@ bytes). Microsoft may have published a new version; this build pins %@."), package.fileName, "\(attrs[.size] ?? 0)", VCRedistPin.version))
         }
         guard try WineMonoInstaller.sha256(of: temp) == package.sha256 else {
             try? FileManager.default.removeItem(at: temp)
-            throw VCRedistError.message("\(package.fileName) does not match its pinned SHA-256. Nothing was installed.")
+            throw VCRedistError.message(String(format: L("%@ does not match its pinned SHA-256. Nothing was installed."), package.fileName))
         }
         log("\(package.fileName): \(package.bytes) bytes, SHA-256 verified")
         return temp
@@ -437,7 +444,7 @@ struct VCRedistSettingsSection: View {
             }
             if !redist.busy {
                 Button { redist.install() } label: {
-                    Label(redist.complete ? "Install again" : (redist.error == nil ? "Download and install" : "Try again"),
+                    Label(redist.complete ? L("Install again") : (redist.error == nil ? L("Download and install") : L("Try again")),
                           systemImage: "arrow.down.circle")
                 }
                 if !redist.installed.isEmpty {

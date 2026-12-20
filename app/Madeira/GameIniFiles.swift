@@ -101,25 +101,56 @@ struct IniDocument: Equatable {
     var text: String { lines.joined(separator: newline) + (endsWithNewline ? newline : "") }
 }
 
-/// A file's bytes as text, and back in the same encoding (UTF-8, with or
-/// without a byte order mark, else Windows Latin 1, which every byte decodes as).
+/// A file's bytes as text, and back in the same encoding (UTF-8 with or without
+/// a byte order mark, UTF-16LE/BE with BOM, else Windows Latin 1, which every byte decodes as).
 struct IniFileText: Equatable {
+    enum EncodingKind: Equatable {
+        case utf8, utf16LE, utf16BE, latin1
+    }
+
     var text: String
     let bom: Bool
-    let utf8: Bool
+    let kind: EncodingKind
+    var utf8: Bool { kind == .utf8 }
 
     init?(data: Data) {
-        let marker = Data([0xEF, 0xBB, 0xBF])
-        bom = data.starts(with: marker)
-        let body = bom ? data.dropFirst(3) : data[...]
-        if let s = String(data: Data(body), encoding: .utf8) { text = s; utf8 = true }
-        else if let s = String(data: Data(body), encoding: .windowsCP1252) ?? String(data: Data(body), encoding: .isoLatin1) { text = s; utf8 = false }
-        else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            bom = true
+            let body = data.dropFirst(3)
+            if let s = String(data: Data(body), encoding: .utf8) { text = s; kind = .utf8 }
+            else if let s = String(data: Data(body), encoding: .windowsCP1252) ?? String(data: Data(body), encoding: .isoLatin1) { text = s; kind = .latin1 }
+            else { return nil }
+        } else if data.starts(with: [0xFF, 0xFE]) {
+            bom = true
+            guard let s = String(data: Data(data.dropFirst(2)), encoding: .utf16LittleEndian) else { return nil }
+            text = s; kind = .utf16LE
+        } else if data.starts(with: [0xFE, 0xFF]) {
+            bom = true
+            guard let s = String(data: Data(data.dropFirst(2)), encoding: .utf16BigEndian) else { return nil }
+            text = s; kind = .utf16BE
+        } else {
+            bom = false
+            if let s = String(data: data, encoding: .utf8) { text = s; kind = .utf8 }
+            else if let s = String(data: data, encoding: .windowsCP1252) ?? String(data: data, encoding: .isoLatin1) { text = s; kind = .latin1 }
+            else { return nil }
+        }
     }
 
     func data(_ text: String) -> Data? {
-        guard let body = text.data(using: utf8 ? .utf8 : .windowsCP1252) ?? text.data(using: .isoLatin1) else { return nil }
-        return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        switch kind {
+        case .utf8:
+            guard let body = text.data(using: .utf8) else { return nil }
+            return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        case .utf16LE:
+            guard let body = text.data(using: .utf16LittleEndian) else { return nil }
+            return (bom ? Data([0xFF, 0xFE]) : Data()) + body
+        case .utf16BE:
+            guard let body = text.data(using: .utf16BigEndian) else { return nil }
+            return (bom ? Data([0xFE, 0xFF]) : Data()) + body
+        case .latin1:
+            guard let body = text.data(using: .windowsCP1252) ?? text.data(using: .isoLatin1) else { return nil }
+            return (bom ? Data([0xEF, 0xBB, 0xBF]) : Data()) + body
+        }
     }
 }
 
@@ -237,11 +268,11 @@ enum IniSettingHelp {
         let chars = Array(key)
         guard chars.count > 1, chars[1].isUppercase else { return nil }
         switch chars[0] {
-        case "b": return "A switch: 1 is on, 0 is off."
-        case "i": return "A whole number."
-        case "u": return "A whole number, 0 or more."
-        case "f": return "A number that can have a decimal point."
-        case "s", "S": return "Text."
+        case "b": return String(localized: "A switch: 1 is on, 0 is off.")
+        case "i": return String(localized: "A whole number.")
+        case "u": return String(localized: "A whole number, 0 or more.")
+        case "f": return String(localized: "A number that can have a decimal point.")
+        case "s", "S": return String(localized: "Text.")
         default: return nil
         }
     }
@@ -249,47 +280,47 @@ enum IniSettingHelp {
     /// Keys in lower case. Shared by Fallout 3, New Vegas, Oblivion and Skyrim unless a sentence says otherwise.
     static let known: [String: String] = [
         // [Display]
-        "isize w": "The game's width in pixels. Madeira's display size is set per game in Display; keep them the same.",
-        "isize h": "The game's height in pixels. Madeira's display size is set per game in Display; keep them the same.",
-        "bfull screen": "Full screen (1) or a window (0).",
-        "imultisample": "Anti-aliasing: smooths jagged edges. 0 is off and fastest; 2, 4 or 8 look smoother but cost a lot of speed.",
-        "imaxanisotropy": "Texture sharpness at an angle (anisotropic filtering), from 0 to 16. Higher looks sharper and costs a little speed.",
-        "ipresentinterval": "V-sync: 1 waits for the screen and stops tearing, 0 does not.",
-        "itexmipmapskip": "Texture quality: 0 is full, 1 is half size, 2 is a quarter. Higher saves memory and speed.",
-        "ishadowmapresolution": "The size of shadow textures. Lower (512 or 1024) is faster and blurrier.",
-        "iactorshadowcountext": "How many characters cast shadows outdoors. Lower is faster.",
-        "iactorshadowcountint": "How many characters cast shadows indoors. Lower is faster.",
-        "bshadowsongrass": "Grass gets shadows. Off is faster.",
-        "bdodepthoffield": "Blurs the background (depth of field). Off is faster and sharper.",
-        "busewaterreflections": "Water reflects the world. Off is faster.",
-        "flodfadeoutmultobjects": "How far away objects stay visible. Lower is faster.",
-        "flodfadeoutmultitems": "How far away small items stay visible. Lower is faster.",
-        "flodfadeoutmultactors": "How far away characters stay visible. Lower is faster.",
-        "fdefaultfov": "Field of view in degrees: how wide the camera sees.",
-        "sd3ddevice": "The graphics card the game last saw. Madeira keeps it in step with the Older NVIDIA card setting; changing it by hand makes the game reopen its launcher.",
+        "isize w": String(localized: "The game's width in pixels. Madeira's display size is set per game in Display; keep them the same."),
+        "isize h": String(localized: "The game's height in pixels. Madeira's display size is set per game in Display; keep them the same."),
+        "bfull screen": String(localized: "Full screen (1) or a window (0)."),
+        "imultisample": String(localized: "Anti-aliasing: smooths jagged edges. 0 is off and fastest; 2, 4 or 8 look smoother but cost a lot of speed."),
+        "imaxanisotropy": String(localized: "Texture sharpness at an angle (anisotropic filtering), from 0 to 16. Higher looks sharper and costs a little speed."),
+        "ipresentinterval": String(localized: "V-sync: 1 waits for the screen and stops tearing, 0 does not."),
+        "itexmipmapskip": String(localized: "Texture quality: 0 is full, 1 is half size, 2 is a quarter. Higher saves memory and speed."),
+        "ishadowmapresolution": String(localized: "The size of shadow textures. Lower (512 or 1024) is faster and blurrier."),
+        "iactorshadowcountext": String(localized: "How many characters cast shadows outdoors. Lower is faster."),
+        "iactorshadowcountint": String(localized: "How many characters cast shadows indoors. Lower is faster."),
+        "bshadowsongrass": String(localized: "Grass gets shadows. Off is faster."),
+        "bdodepthoffield": String(localized: "Blurs the background (depth of field). Off is faster and sharper."),
+        "busewaterreflections": String(localized: "Water reflects the world. Off is faster."),
+        "flodfadeoutmultobjects": String(localized: "How far away objects stay visible. Lower is faster."),
+        "flodfadeoutmultitems": String(localized: "How far away small items stay visible. Lower is faster."),
+        "flodfadeoutmultactors": String(localized: "How far away characters stay visible. Lower is faster."),
+        "fdefaultfov": String(localized: "Field of view in degrees: how wide the camera sees."),
+        "sd3ddevice": String(localized: "The graphics card the game last saw. Madeira keeps it in step with the Older NVIDIA card setting; changing it by hand makes the game reopen its launcher."),
         // [Grass]
-        "fgrassstartfadedistance": "How far away grass is drawn. Lower is faster.",
-        "imingrasssize": "Grass spacing: higher means less grass and more speed.",
+        "fgrassstartfadedistance": String(localized: "How far away grass is drawn. Lower is faster."),
+        "imingrasssize": String(localized: "Grass spacing: higher means less grass and more speed."),
         // [General]
-        "ugridstoload": "How many cells (blocks of world) around you load in full detail. 5 is normal; higher is much slower and can crash.",
-        "ugriddistanttreerange": "How many cells away distant trees are drawn.",
-        "ugriddistantcount": "How many cells away the distant landscape and buildings are drawn.",
-        "uinterior cell buffer": "How many indoor areas stay in memory after you leave them.",
-        "uexterior cell buffer": "How many outdoor cells stay in memory after you leave them.",
-        "ipreloadsizelimit": "Memory, in bytes, set aside for loading things ahead of time.",
-        "bpreemptivelyunloadcells": "Frees areas from memory as soon as you leave them. Can lower memory use.",
-        "inumhwthreads": "How many processor threads the game plans for.",
-        "busethreadedai": "Runs characters' AI on its own thread.",
-        "isavegamebackupcount": "How many backup copies of a save are kept when you save over it.",
-        "ballowscriptedautosave": "Lets quests save the game automatically.",
-        "bdisplaymissingcontentdialogue": "Warns when a save needs a mod or add-on that is missing.",
-        "ssavegamesafecellid": "Where the game puts you if a save cannot load your spot. Leave it as it is.",
-        "slanguage": "The language the game's text is in.",
-        "sintrosequence": "The videos played at start. Empty skips them.",
-        "bloadfacegenheadegtfiles": "New Vegas: loads the files that colour characters' faces. On fixes faces that do not match their necks; it uses more memory.",
+        "ugridstoload": String(localized: "How many cells (blocks of world) around you load in full detail. 5 is normal; higher is much slower and can crash."),
+        "ugriddistanttreerange": String(localized: "How many cells away distant trees are drawn."),
+        "ugriddistantcount": String(localized: "How many cells away the distant landscape and buildings are drawn."),
+        "uinterior cell buffer": String(localized: "How many indoor areas stay in memory after you leave them."),
+        "uexterior cell buffer": String(localized: "How many outdoor cells stay in memory after you leave them."),
+        "ipreloadsizelimit": String(localized: "Memory, in bytes, set aside for loading things ahead of time."),
+        "bpreemptivelyunloadcells": String(localized: "Frees areas from memory as soon as you leave them. Can lower memory use."),
+        "inumhwthreads": String(localized: "How many processor threads the game plans for."),
+        "busethreadedai": String(localized: "Runs characters' AI on its own thread."),
+        "isavegamebackupcount": String(localized: "How many backup copies of a save are kept when you save over it."),
+        "ballowscriptedautosave": String(localized: "Lets quests save the game automatically."),
+        "bdisplaymissingcontentdialogue": String(localized: "Warns when a save needs a mod or add-on that is missing."),
+        "ssavegamesafecellid": String(localized: "Where the game puts you if a save cannot load your spot. Leave it as it is."),
+        "slanguage": String(localized: "The language the game's text is in."),
+        "sintrosequence": String(localized: "The videos played at start. Empty skips them."),
+        "bloadfacegenheadegtfiles": String(localized: "New Vegas: loads the files that colour characters' faces. On fixes faces that do not match their necks; it uses more memory."),
         // [Controls]
-        "busejoystick": "Controller support: 1 on, 0 off.",
-        "binvertyvalues": "Inverts looking up and down.",
+        "busejoystick": String(localized: "Controller support: 1 on, 0 off."),
+        "binvertyvalues": String(localized: "Inverts looking up and down."),
     ]
 }
 
@@ -348,7 +379,7 @@ struct IniFilePicker: View {
             if let found {
                 let shown = query.isEmpty ? found : found.filter { $0.localizedCaseInsensitiveContains(query) }
                 if shown.isEmpty {
-                    Text(found.isEmpty ? "No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs." : "No file matches.")
+                    Text(found.isEmpty ? L("No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs.") : L("No file matches."))
                         .foregroundStyle(.secondary)
                 }
                 ForEach(shown, id: \.self) { file in
@@ -406,7 +437,7 @@ struct IniFileEditor: View {
                 ForEach(document.sections, id: \.name) { group in
                     let rows = query.isEmpty ? group.settings : group.settings.filter { $0.key.localizedCaseInsensitiveContains(query) || group.name.localizedCaseInsensitiveContains(query) }
                     if !rows.isEmpty {
-                        Section(group.name.isEmpty ? "Settings" : "[\(group.name)]") {
+                        Section(group.name.isEmpty ? L("Settings") : "[\(group.name)]") {
                             ForEach(rows) { setting in row(setting) }
                         }
                     }
@@ -424,8 +455,8 @@ struct IniFileEditor: View {
         .alert(info?.key ?? "", isPresented: Binding(get: { info != nil }, set: { if !$0 { info = nil } }), presenting: info) { _ in
             Button("OK") {}
         } message: { setting in
-            let section = setting.section.isEmpty ? "" : "In [\(setting.section)]. "
-            Text(section + (IniSettingHelp.describe(key: setting.key) ?? "No description for this setting yet."))
+            let section = setting.section.isEmpty ? "" : String(localized: "In [\(setting.section)]. ")
+            Text(section + (IniSettingHelp.describe(key: setting.key) ?? L("No description for this setting yet.")))
         }
     }
 
@@ -463,14 +494,14 @@ struct IniFileEditor: View {
 
     private func load() {
         guard let data = try? Data(contentsOf: url), let decoded = IniFileText(data: data) else {
-            error = "This file could not be read. It may have been moved or deleted."
+            error = L("This file could not be read. It may have been moved or deleted.")
             return
         }
         original = data; encoding = decoded
         document = IniDocument(text: decoded.text)
         changed = false
         if let saved = GameIniFiles.savedFingerprint(file), saved != GameIniFiles.fingerprint(data) {
-            note = "The game changed this file after it was last saved here. Check your changes are still set."
+            note = L("The game changed this file after it was last saved here. Check your changes are still set.")
         }
     }
 
@@ -478,7 +509,7 @@ struct IniFileEditor: View {
         guard let document, let encoding, let out = encoding.data(document.text) else { return }
         // A game running (or another app) may have written it since it opened here.
         if let now = try? Data(contentsOf: url), now != original {
-            error = "The file changed while it was open here, so nothing was saved. Go back and open it again."
+            error = L("The file changed while it was open here, so nothing was saved. Go back and open it again.")
             return
         }
         do {
@@ -487,7 +518,7 @@ struct IniFileEditor: View {
             GameIniFiles.setSavedFingerprint(GameIniFiles.fingerprint(out), for: file)
             LogStore.shared.log("[ini-editor] saved \(file)")
         } catch {
-            self.error = "Not saved: \(error.localizedDescription)"
+            self.error = String(localized: "Not saved: \(error.localizedDescription)")
         }
     }
 }

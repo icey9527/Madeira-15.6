@@ -1,0 +1,147 @@
+name: CI FEXCore
+description: CI FEXCore
+inputs:
+  mode:
+    description: split or single
+    required: true
+  xcode:
+    description: xcode
+    required: true
+  fexsha:
+    description: fexsha
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore llvm-mingw
+      if: inputs.mode == 'split'
+      uses: actions/cache/restore@v4
+      with:
+        path: toolchains/llvm-mingw-20260421-ucrt-macos-universal
+        key: llvm-mingw-20260421-macos-universal
+        fail-on-cache-miss: true
+
+    - name: Cache ccache（FEX 编译缓存）
+      id: ccache
+      uses: actions/cache/restore@v4
+      with:
+        path: .ccache
+        key: ccache-macos26-v2-${{ runner.arch }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}-${{ github.run_id }}
+        restore-keys: |
+          ccache-macos26-v2-${{ runner.arch }}-
+          ${{ runner.arch == 'X64' && format('ccache-macos26-v1-{0}-', hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py')) || 'ccache-macos26-ARM64-v1-' }}
+
+    - name: Record restored compilation cache contents
+      id: ccache-before
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache FEX 子模块
+      id: fex-source-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          FEX
+          .git/modules/FEX
+        key: ${{ runner.arch == 'X64' && format('fex-submodule-{0}', inputs.fexsha) || format('fex-submodule-ARM64-{0}', inputs.fexsha) }}
+
+    - name: Initialize FEX checkout before restoring build outputs
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: git submodule update --init --depth 1 -- FEX
+
+    - name: Restore FEX incremental build
+      id: fex-build-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: FEX/build-ios
+        key: fex-build-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.fexsha }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}
+
+    - name: Restore FEX WoW64 module build
+      id: fex-wow64-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: FEX/build-wow64
+        key: fex-wow64-ios15.6-${{ runner.arch }}-${{ inputs.fexsha }}-${{ hashFiles('build/fex-wow64/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
+
+    - name: Restore FEX ARM64EC module build
+      id: fex-arm64ec-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: FEX/build-arm64ec
+        key: fex-arm64ec-ios15.6-${{ runner.arch }}-${{ inputs.fexsha }}-${{ hashFiles('build/fex-arm64ec/build.sh', 'tools/ci/build-all.sh', 'build/fex-ios/prepare.py') }}
+
+    - name: native（FEXCore）
+      id: native
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        brew install cmake ninja ccache || true
+        tools/ci/build-all.sh native
+
+    - name: Save FEX checkout
+      if: success() && steps.fex-source-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          FEX
+          .git/modules/FEX
+        key: ${{ steps.fex-source-cache.outputs.cache-primary-key }}
+
+    - name: Save completed FEX build
+      if: success() && steps.fex-build-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: FEX/build-ios
+        key: ${{ steps.fex-build-cache.outputs.cache-primary-key }}
+
+    - name: Save FEX WoW64 module build
+      if: success() && steps.fex-wow64-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: FEX/build-wow64
+        key: ${{ steps.fex-wow64-cache.outputs.cache-primary-key }}
+
+    - name: Save FEX ARM64EC module build
+      if: success() && steps.fex-arm64ec-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: FEX/build-arm64ec
+        key: ${{ steps.fex-arm64ec-cache.outputs.cache-primary-key }}
+
+    - name: Check compilation cache changes
+      id: ccache-after
+      if: success()
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
+
+    - name: Save FEX compilation cache
+      if: success() && steps.ccache-before.outputs.fingerprint != steps.ccache-after.outputs.fingerprint
+      uses: actions/cache/save@v4
+      with:
+        path: .ccache
+        key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+    - name: Upload FEX artifacts
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-fex
+        path: |
+          app/Madeira/aarch64-windows/xtajit.dll
+          app/Madeira/arm64ec-windows/xtajit64.dll
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Upload FEX iOS static libraries & generated headers
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-fex-ios
+        path: |
+          FEX/build-ios
+          !FEX/build-ios/**/*.o
+        if-no-files-found: error
+        retention-days: 1

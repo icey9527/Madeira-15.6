@@ -217,7 +217,7 @@ struct SettingsSearchResults: View {
             }
             ForEach(hits.prefix(Self.limit)) { ConfigOptionRow(option: $0, value: binding($0.key)) }
         } header: {
-            Text(hits.isEmpty ? "Options" : "Options (\(hits.count))")
+            Text(hits.isEmpty ? L("Options") : String(localized: "Options (\(hits.count))"))
         } footer: {
             if hits.count > Self.limit {
                 Text("当前显示 \(Self.limit) 项，共找到 \(hits.count) 项。请缩小搜索范围，或打开“所有设置”。")

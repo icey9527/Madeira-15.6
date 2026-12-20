@@ -149,7 +149,10 @@ stage_deps() {
     echo "VCRUNTIME_STATUS=COMPILE_ONLY_PLACEHOLDER"
   elif [ ! -f app/Madeira/x86_64-vcruntime/vcruntime140.dll ]; then
     tic
-    curl -fL --retry 3 -o /tmp/VC_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    VCRUNTIME_URL="https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
+    VCRUNTIME_SHA256="cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+    curl -fL --retry 3 -o /tmp/VC_redist.x64.exe "$VCRUNTIME_URL"
+    echo "$VCRUNTIME_SHA256  /tmp/VC_redist.x64.exe" | shasum -a 256 -c -
     rm -rf /tmp/vcredist && mkdir -p /tmp/vcredist
     7zz x /tmp/VC_redist.x64.exe -o/tmp/vcredist >/dev/null
     # 新版安装器解出的是 u28/u17 这类无扩展名容器，逐个再展开一层
@@ -273,6 +276,22 @@ stage_native() {
     done
     if [ -n "${GITHUB_OUTPUT:-}" ]; then
       echo "wine-sha=$(git -C wine rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    fi
+
+    # iOS 的 32 位 OpenGL 靠这份补丁：make_opengl 生成 thunk 时把 32 位 guest
+    # 指针用 ios_wow_host_ptr() 转成 host 地址（窗口基址 B + 偏移）。没有它，
+    # 32 位程序一进 opengl32 的 DllMain 就把 guest 指针当宿主地址解引用，
+    # 在低地址 SEGV（issue #58：Baldr Sky 读 0x302fdc，而正确形式是
+    # 0x400302000）。子模块是只读引脚，所以在这里按 CI 的方式补上，
+    # 与 build/fex-patches/apply.sh 同一个做法；幂等。
+    step "wine：应用 iOS 32 位 OpenGL 补丁"
+    if git -C wine apply --reverse --check ../patches/wine-opengl-winios.patch 2>/dev/null; then
+      echo "  已在（工作树已带该补丁）"
+    elif git -C wine apply --check ../patches/wine-opengl-winios.patch 2>/dev/null; then
+      git -C wine apply ../patches/wine-opengl-winios.patch
+      echo "  已应用"
+    else
+      die "patches/wine-opengl-winios.patch 无法应用到当前 wine 引脚，先更新它"
     fi
   fi
 
@@ -627,80 +646,10 @@ else:
     s = s.replace(old, new, 1)
     io.open(p, 'w', encoding='utf-8').write(s)
     print('[patch] applied: drop stale JITPOOL_RIP, add callret-dup probe')
-# MADEIRA: arm64x_check_call (__os_arm64x_check_icall) bounds-checks the target
-# ABOVE the EcCodeBitMap's coverage (ml975: >= 2^39 -> .Lexit) but not BELOW the
-# iOS user-space floor, and ml975's own comment records that gap:
-#   "a NULL or small-but-invalid target still reaches `ldr x16,[x11]` below and
-#    faults there, which is what Windows would also do."
-#
-# iOS 15.6 makes that gap fatal.  The observed target is exactly 0x100000000 --
-# the iOS user-space floor, which this port already uses as "below this nothing
-# is mapped" in build/ntdll-unix/signal_arm64_ios.c (bus_pc_ok, ml982).  It is
-# far below the 2^39 ceiling, so the ml975 guard passes it, the bitmap reads
-# "not EC code", and the FFS sniff dereferences it inside ntdll:
-#   [first-fault] pc=<ntdll pool>+0x5623c addr=0x100000000 x11=0x100000000
-#   lr PE: libarm64ecfex.dll+0x1412c
-# -> guest c0000005, and the process dies with an exception the guest cannot
-# handle, because it is raised from inside ntdll's classifier.
-#
-# Reject at or below the floor and take .Lexit, the "not EC code, use the x64
-# exit thunk" answer -- the same reasoning and the same exit as ml975, and the
-# only exit that does not dereference x11.  A target that is genuinely mapped
-# code at or below the floor has never existed on iOS (the app's own region
-# starts at [device] address-map=0x10216c000 and above), so this cannot reject
-# real code; if it ever did, .Lexit still runs it correctly through the thunk.
-#
-# The count and the last target/caller are kept in a small array so the next
-# report can say whether this fires once or in a loop, and who supplied it.
-p = 'wine/dlls/ntdll/signal_arm64ec.c'
-try:
-    s = io.open(p, encoding='utf-8').read()
-except FileNotFoundError:
-    # app-only（PR 预检）只克隆 FEX，wine 不在；完整流水线里它已在，照常打补丁。
-    s = None
-    print('[patch] skipped: arm64x_check_call iOS floor guard (wine not checked out)')
-if s is None:
-    pass
-elif 'madeira_ec_floor_log' in s:
-    print('[patch] already applied: arm64x_check_call iOS floor guard')
-else:
-    # 1) the storage
-    anchor = ("static void __attribute__((naked)) arm64x_check_call(void)\n{\n")
-    if anchor not in s:
-        raise SystemExit('[patch] arm64x_check_call definition not found')
-    s = s.replace(
-        anchor,
-        "/* MADEIRA: [0]=times the iOS-floor guard rejected a target,\n"
-        " * [1]=the last rejected target, [2]=the caller that supplied it. */\n"
-        "UINT64 madeira_ec_floor_log[3] __attribute__((used));\n"
-        "\n"
-        + anchor, 1)
-
-    # 2) the guard itself
-    old = ('         "lsr x16, x11, #39\\n\\t"            /* ml975: beyond 39-bit VA / map coverage? */\n'
-           '         "cbnz x16, .Lexit\\n\\t"             /*        -> not EC code, exit thunk */\n'
-           '         "ldr x16, [x18, #0x60]\\n\\t"        /* peb -- see above, intentionally x18 */\n')
-    if old not in s:
-        raise SystemExit('[patch] ml975 guard text not found -- wine signal_arm64ec.c changed?')
-    new = ('         "lsr x16, x11, #39\\n\\t"            /* ml975: beyond 39-bit VA / map coverage? */\n'
-           '         "cbnz x16, .Lexit\\n\\t"             /*        -> not EC code, exit thunk */\n'
-           '         /* MADEIRA: also reject at or below the iOS user-space floor. */\n'
-           '         "movz x16, #0x1, lsl #32\\n\\t"       /* x16 = 0x100000000 */\n'
-           '         "cmp x11, x16\\n\\t"\n'
-           '         "b.hi .Labove_floor\\n\\t"\n'
-           '         "adrp x16, madeira_ec_floor_log\\n\\t"\n'
-           '         "add x16, x16, #:lo12:madeira_ec_floor_log\\n\\t"\n'
-           '         "ldr x17, [x16]\\n\\t"\n'
-           '         "add x17, x17, #1\\n\\t"\n'
-           '         "str x17, [x16]\\n\\t"\n'
-           '         "str x11, [x16, #8]\\n\\t"\n'
-           '         "str x30, [x16, #16]\\n\\t"\n'
-           '         "b .Lexit\\n\\t"\n'
-           '         ".Labove_floor:\\n\\t"\n'
-           '         "ldr x16, [x18, #0x60]\\n\\t"        /* peb -- see above, intentionally x18 */\n')
-    s = s.replace(old, new, 1)
-    io.open(p, 'w', encoding='utf-8').write(s)
-    print('[patch] applied: arm64x_check_call iOS floor guard')
+PYEOF
+  python3 tools/ci/patch-wine-ntdll.py --allow-missing
+  python3 - <<'PYEOF'
+import io
 
 # MADEIRA: the SAME missing lower bound, one layer over.
 #
@@ -987,12 +936,31 @@ stage_app() {
     [ -s app/Madeira/libmadeira_rppairing.a ] || die "真实配对静态库缺失"
   fi
 
+  # Force relink against freshly staged native archives: restored
+  # DerivedData intermediates can satisfy Ld with a stale debug dylib
+  # (2026-12-16: PAL4 log had no [d9-cache] marker).
+  touch app/Madeira/*.a 2>/dev/null || true
   DD="$R/ci-DD/Madeira-DD"
   # Debug for the test channel (symbols, assertions, readable crash logs),
   # Release for a shipped build. Same DerivedData path either way: Xcode keeps
   # the two configurations side by side and the app cache expects that path.
   CONFIG="${MADEIRA_CONFIG:-Debug}"
   DEBUG_DYLIB="${MADEIRA_DEBUG_DYLIB:-YES}"
+  # Test and formal channels must not share a version: iOS/TrollStore treat a
+  # same-version reinstall as unchanged and can keep launching the old binary
+  # (the install-twice problem). Dev packages therefore get 0.2.<run number>
+  # (decimal part increments every package; build number also encodes the
+  # attempt so a rerun differs), while the formal channel keeps the project
+  # version (0.2.0) untouched.
+  VERSION_SETTINGS=""
+  EXPECTED_SHORT_VERSION=""
+  EXPECTED_BUILD_VERSION=""
+  if [ "${GITHUB_REF:-}" = "refs/heads/dev" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+    EXPECTED_SHORT_VERSION="0.2.$GITHUB_RUN_NUMBER"
+    EXPECTED_BUILD_VERSION="$((GITHUB_RUN_NUMBER * 100 + ${GITHUB_RUN_ATTEMPT:-1}))"
+    VERSION_SETTINGS="MARKETING_VERSION=$EXPECTED_SHORT_VERSION CURRENT_PROJECT_VERSION=$EXPECTED_BUILD_VERSION"
+    echo "  测试版版本号: $EXPECTED_SHORT_VERSION ($EXPECTED_BUILD_VERSION)"
+  fi
   step "xcodebuild 编译冒烟 ($CONFIG, 未签名, DerivedData=$DD)"
   rc=0
   tic
@@ -1002,7 +970,11 @@ stage_app() {
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     ENABLE_DEBUG_DYLIB="$DEBUG_DYLIB" \
     COMPILER_INDEX_STORE_ENABLE=NO \
+    COMPILATION_CACHE_ENABLE_CACHING=YES \
+    SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
+    CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
     OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -warn-long-expression-type-checking=500 -Xfrontend -warn-long-function-bodies=1000' \
+    $VERSION_SETTINGS \
     -showBuildTimingSummary \
     build > "$LOGDIR/xcodebuild.log" 2>&1 || rc=$?
   toc "app:xcodebuild"
@@ -1041,6 +1013,16 @@ stage_app() {
   local app_minos
   app_minos="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_BUILT/Info.plist")"
   [ "$app_minos" = "${IPHONEOS_DEPLOYMENT_TARGET:-15.6}" ] || die "主 App MinimumOSVersion 与构建目标不一致，实际为 $app_minos"
+  local app_short_version app_build_version
+  app_short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUILT/Info.plist")"
+  app_build_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUILT/Info.plist")"
+  echo "  App  Version = $app_short_version ($app_build_version)"
+  if [ -n "$EXPECTED_SHORT_VERSION" ]; then
+    [ "$app_short_version" = "$EXPECTED_SHORT_VERSION" ] \
+      || die "测试版版本号未生效，实际为 $app_short_version，期望 $EXPECTED_SHORT_VERSION"
+    [ "$app_build_version" = "$EXPECTED_BUILD_VERSION" ] \
+      || die "测试版 build 号未生效，实际为 $app_build_version，期望 $EXPECTED_BUILD_VERSION"
+  fi
   bash tools/ci/verify-startup.sh "$APP_BUILT" "$LOGDIR"
 }
 

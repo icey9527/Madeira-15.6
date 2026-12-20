@@ -480,6 +480,33 @@ __attribute__((constructor)) static void madeira_docs_dir_ctor(void)
     g_madeira_docs_early = madeira_docs_dir_early();
 }
 
+/* Read a config file as UTF-8 (stripping BOM), UTF-16LE/BE with BOM, or
+ * Windows-1252/Latin-1 fallback so non-UTF-8 comments don't drop the file. */
+static NSString *madeira_read_cfg_string(NSString *path)
+{
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    NSUInteger n = data.length;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) {
+        NSData *body = [data subdataWithRange:NSMakeRange(3, n - 3)];
+        NSString *s = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+        if (!s) s = [[NSString alloc] initWithData:body encoding:NSWindowsCP1252StringEncoding];
+        return s ? s : [[NSString alloc] initWithData:body encoding:NSISOLatin1StringEncoding];
+    }
+    if (n >= 2 && b[0] == 0xFF && b[1] == 0xFE) {
+        NSData *body = [data subdataWithRange:NSMakeRange(2, n - 2)];
+        return [[NSString alloc] initWithData:body encoding:NSUTF16LittleEndianStringEncoding];
+    }
+    if (n >= 2 && b[0] == 0xFE && b[1] == 0xFF) {
+        NSData *body = [data subdataWithRange:NSMakeRange(2, n - 2)];
+        return [[NSString alloc] initWithData:body encoding:NSUTF16BigEndianStringEncoding];
+    }
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:data encoding:NSWindowsCP1252StringEncoding];
+    return s ? s : [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+}
+
 /* The profile's AppData\LocalLow folder.
  *
  * The shell-folder registry maps FOLDERID_LocalAppDataLow to
@@ -1760,8 +1787,14 @@ static void *wine_process_thread(void *arg) {
                  * skip_u32_unknown line per unknown RDEF dword. Metro 2033
                  * Redux reflects every shader at load: ~90,000 of a
                  * 105,000-line log in six seconds, all of it parsed by LogStore. */
-                setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler", 1);
-                LOG("WINEDEBUG = err+all,err-virtual,fixme-d3dcompiler (perf default — set MADEIRA_DEBUG_VERBOSE=1 for full trace)");
+                /* fixme-wow: wow64_NtQuerySystemInformation prints one
+                 * "unsupported class" line per query, and games query in
+                 * hot paths -- PAL4's log carried ~16,000 of them (a third
+                 * of the file), each a synchronous write on a game thread.
+                 * Same trade as fixme-d3dcompiler; MADEIRA_DEBUG_VERBOSE=1
+                 * restores the channel when WOW64 itself is the suspect. */
+                setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler,fixme-wow", 1);
+                LOG("WINEDEBUG = err+all,err-virtual,fixme-d3dcompiler,fixme-wow (perf default — set MADEIRA_DEBUG_VERBOSE=1 for full trace)");
             }
         }
 
@@ -2133,7 +2166,7 @@ static void *wine_process_thread(void *arg) {
                 NSString *text = nil;
                 if (madeira_cfg_present()) {
                     NSMutableString *acc = [NSMutableString string];
-                    NSString *cfg = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE] encoding:NSUTF8StringEncoding error:nil];
+                    NSString *cfg = madeira_read_cfg_string([docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE]);
                     for (NSString *raw in [cfg componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                         NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                         NSRange eq = [line rangeOfString:@"="];
@@ -2144,7 +2177,7 @@ static void *wine_process_thread(void *arg) {
                     }
                     text = acc;
                 } else {
-                    text = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"madeira-env.txt"] encoding:NSUTF8StringEncoding error:nil];
+                    text = madeira_read_cfg_string([docs stringByAppendingPathComponent:@"madeira-env.txt"]);
                 }
                 /* iOS-Madeira ml1184: a library game's own settings (LibraryEntry.applyEnvironment,
                  * which ran before this on the launch worker) win over the same key in
@@ -2197,7 +2230,7 @@ static void *wine_process_thread(void *arg) {
                  * after madeira.cfg's and win, the rule madeira_cfg_get applies to keys. */
                 const char *gameCfg = getenv("MADEIRA_CFG_GAME");
                 NSString *gameText = (gameCfg && *gameCfg)
-                    ? [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:gameCfg] encoding:NSUTF8StringEncoding error:nil]
+                    ? madeira_read_cfg_string([NSString stringWithUTF8String:gameCfg])
                     : nil;
                 for (NSString *raw in [gameText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -2677,30 +2710,31 @@ static void *wine_process_thread(void *arg) {
              * Tsushima dies right after loading the MS x86_64 concrt140,
              * in the x64<->EC transition the two exemptions below describe. */
             const char *wineVcrt = getenv("MADEIRA_WINE_VCRT");
-            if (use_arm64ec && wineVcrt && wineVcrt[0] == '1') {
-                for (NSString *dll in [fm contentsOfDirectoryAtPath:[bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"] error:nil]) {
-                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
-                    NSString *builtin = [[bundlePath stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:dll];
-                    if ([fm fileExistsAtPath:builtin]) {
-                        [fm removeItemAtPath:dst error:nil];
-                        [fm createSymbolicLinkAtPath:dst withDestinationPath:builtin error:nil];
+            NSString *sysx64Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
+            NSString *targetDir = use_arm64ec ? sys32Dir : sysx64Dir;
+            NSString *vcrtBundleSource = [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"];
+            NSString *vcrtDocsSource = [NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                stringByAppendingPathComponent:@"vcruntime"];
+            if (wineVcrt && wineVcrt[0] == '1') {
+                for (NSString *dir in @[vcrtDocsSource, vcrtBundleSource]) {
+                    for (NSString *dll in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                        if (![[dll pathExtension] isEqualToString:@"dll"]) continue;
+                        NSString *dst = [targetDir stringByAppendingPathComponent:dll];
+                        NSString *builtin = [[bundlePath stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:dll];
+                        if ([fm fileExistsAtPath:builtin]) {
+                            [fm removeItemAtPath:dst error:nil];
+                            [fm createSymbolicLinkAtPath:dst withDestinationPath:builtin error:nil];
+                        }
                     }
                 }
-                LOG("MADEIRA_WINE_VCRT=1: Wine's ARM64EC VC++ runtime builtins kept, no MS overlay");
-                dprintf(STDERR_FILENO, "[WineProc] MADEIRA_WINE_VCRT=1: MS VC++ runtime overlay skipped\n");
-            } else
-            if (use_arm64ec) {
-                /* madeira-vcruntime-sources: two sources, not one.
-                 *
-                 * The bundle is read-only and signature-sealed, so DLLs placed
-                 * there can only arrive by rebuilding the app -- which for a
-                 * sideloaded build is the entire install cycle. Documents is
-                 * user-writable (UIFileSharingEnabled), so it is searched
-                 * first and a user-supplied file shadows a bundled one. */
-                NSString *vcrtBundleSource = [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"];
-                NSString *vcrtDocsSource = [NSSearchPathForDirectoriesInDomains(
-                    NSDocumentDirectory, NSUserDomainMask, YES).firstObject
-                    stringByAppendingPathComponent:@"vcruntime"];
+                LOG("MADEIRA_WINE_VCRT=1: Wine's ARM64EC VC++ runtime builtins kept in %s, no MS overlay", use_arm64ec ? "system32" : "sysx64");
+                dprintf(STDERR_FILENO, "[WineProc] MADEIRA_WINE_VCRT=1: MS VC++ runtime overlay skipped (%s)\n", use_arm64ec ? "system32" : "sysx64");
+            } else {
+                /* Overlay MS x86_64 VC++ runtime DLLs into system32 when
+                 * running in ARM64EC mode, and into sysx64 in every session so
+                 * x64 children spawned from an aarch64 host (e.g. Madeira Dock)
+                 * see the real MS runtime instead of Wine's arm64ec stubs. */
                 NSMutableArray *vcrtNames = [NSMutableArray array];
                 NSMutableDictionary *vcrtHome = [NSMutableDictionary dictionary];
                 for (NSString *dir in @[vcrtDocsSource, vcrtBundleSource]) {
@@ -2726,7 +2760,7 @@ static void *wine_process_thread(void *arg) {
                 BOOL mfcOff = mfcEnv && mfcEnv[0] == '0';
                 for (NSString *dll in vcrtDlls) {
                     if ([[dll lowercaseString] hasPrefix:@"mfc"]) {
-                        NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+                        NSString *dst = [targetDir stringByAppendingPathComponent:dll];
                         if (mfcOff) {
                             [fm removeItemAtPath:dst error:nil];   /* a link from an earlier session */
                             vcrtSkipped++;
@@ -2771,13 +2805,44 @@ static void *wine_process_thread(void *arg) {
                         continue;
                     }
                     NSString *src = vcrtHome[[dll lowercaseString]];
-                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+                    NSString *dst = [targetDir stringByAppendingPathComponent:dll];
                     [fm removeItemAtPath:dst error:nil];
                     if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil])
                         vcrtLinked++;
                 }
-                LOG("Symlinked %d MS VC++ Runtime DLLs (x86_64 native) over arm64ec builtins, skipped %d", vcrtLinked, vcrtSkipped);
-                dprintf(STDERR_FILENO, "[WineProc] Symlinked %d MS VC++ Runtime DLLs over arm64ec builtins (skipped %d for native EC SEH)\n", vcrtLinked, vcrtSkipped);
+                LOG("Symlinked %d MS VC++ Runtime DLLs (x86_64 native) into %s over arm64ec builtins, skipped %d", vcrtLinked, use_arm64ec ? "system32" : "sysx64", vcrtSkipped);
+                dprintf(STDERR_FILENO, "[WineProc] Symlinked %d MS VC++ Runtime DLLs into %s over arm64ec builtins (skipped %d for native EC SEH)\n", vcrtLinked, use_arm64ec ? "system32" : "sysx64", vcrtSkipped);
+            }
+
+            /* Desktop OpenGL for x64 games: Mesa's opengl32.dll and its
+             * libgallium_wgl.dll run OpenGL on D3D12 (madeira_d3d12, then
+             * Metal), with Microsoft's dxil.dll validating the shaders.
+             * build/mesa-d3d12/build.sh writes them to x86_64-opengl/; an
+             * empty folder changes nothing. Wine's builtin opengl32 here is a
+             * native WGL route on OpenGL ES or Zink. The alternative overlay
+             * is selected with env.MADEIRA_OPENGL = 1. The loop above has
+             * already restored the builtin opengl32 for this session, so off
+             * only has to drop the overlay's other files. A game folder that
+             * ships its own opengl32.dll still comes first. */
+            if (use_arm64ec) {
+                NSString *glSource = [bundlePath stringByAppendingPathComponent:@"x86_64-opengl"];
+                const char *glSwitch = getenv("MADEIRA_OPENGL");
+                const BOOL glOn = glSwitch && glSwitch[0] == '1';
+                int glLinked = 0;
+                for (NSString *dll in [fm contentsOfDirectoryAtPath:glSource error:nil]) {
+                    if (![[[dll pathExtension] lowercaseString] isEqualToString:@"dll"]) continue;
+                    NSString *src = [glSource stringByAppendingPathComponent:dll];
+                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+                    if (glOn) {
+                        [fm removeItemAtPath:dst error:nil];
+                        if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil]) glLinked++;
+                    } else if ([[fm destinationOfSymbolicLinkAtPath:dst error:nil] isEqualToString:src] &&
+                               ![fm fileExistsAtPath:[dllSource stringByAppendingPathComponent:dll]]) {
+                        [fm removeItemAtPath:dst error:nil];
+                    }
+                }
+                dprintf(STDERR_FILENO, "[WineProc] OpenGL: %s (%d Mesa DLLs linked over the builtin)\n",
+                        glOn ? "Mesa on D3D12" : "Wine builtin (MADEIRA_OPENGL=0)", glLinked);
             }
 
             /* Desktop OpenGL for x64 games: Mesa's opengl32.dll and its

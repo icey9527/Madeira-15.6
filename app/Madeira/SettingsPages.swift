@@ -20,23 +20,23 @@ enum SettingsPages {
 
         var title: String {
             switch self {
-            case .steam: return "Steam and Dock"
-            case .gog: return "GOG"
-            case .itch: return "itch.io"
-            case .epic: return "Epic Games"
-            case .ea: return "EA app"
-            case .runtimes: return "Runtimes"
-            case .graphics: return "Graphics"
-            case .display: return "Display"
-            case .memory: return "Memory and sync"
-            case .pointer: return "Pointer and touch"
-            case .jit: return "JIT"
-            case .signing: return "Signing"
-            case .saves: return "Saves and backups"
-            case .drives: return "External drives"
-            case .appearance: return "Appearance"
-            case .advanced: return "Advanced"
-            case .credits: return "Credits"
+            case .steam: return String(localized: "Steam and Dock")
+            case .gog: return String(localized: "GOG")
+            case .itch: return String(localized: "itch.io")
+            case .epic: return String(localized: "Epic Games")
+            case .ea: return String(localized: "EA app")
+            case .runtimes: return String(localized: "Runtimes")
+            case .graphics: return String(localized: "Graphics")
+            case .display: return String(localized: "Display")
+            case .memory: return String(localized: "Memory and sync")
+            case .pointer: return String(localized: "Pointer and touch")
+            case .jit: return String(localized: "JIT")
+            case .signing: return String(localized: "Signing")
+            case .saves: return String(localized: "Saves and backups")
+            case .drives: return String(localized: "External drives")
+            case .appearance: return String(localized: "Appearance")
+            case .advanced: return String(localized: "Advanced")
+            case .credits: return String(localized: "Credits")
             }
         }
 
@@ -80,9 +80,9 @@ enum SettingsPages {
 
     /// The rows of the Settings tab, in groups.
     static let groups: [(String?, [Page])] = [
-        ("Getting games", [.steam, .gog, .itch, .epic, .ea, .runtimes]),
-        ("Running games", [.graphics, .display, .memory, .pointer]),
-        ("Device", [.jit, .signing, .saves, .drives]),
+        (String(localized: "Getting games"), [.steam, .gog, .itch, .epic, .ea, .runtimes]),
+        (String(localized: "Running games"), [.graphics, .display, .memory, .pointer]),
+        (String(localized: "Device"), [.jit, .signing, .saves, .drives]),
         (nil, [.appearance, .advanced, .credits]),
     ]
 }
@@ -119,8 +119,8 @@ struct SettingsPagesList: View {
 
     private func summary(_ page: SettingsPages.Page) -> String? {
         switch page {
-        case .jit: return jitState.enabled ? "On" : "Off"
-        case .appearance: return liquidMetal.on ? "Liquid metal" : "Liquid Glass"
+        case .jit: return jitState.enabled ? String(localized: "On") : String(localized: "Off")
+        case .appearance: return liquidMetal.on ? String(localized: "Liquid metal") : String(localized: "Liquid Glass")
         default: return nil
         }
     }

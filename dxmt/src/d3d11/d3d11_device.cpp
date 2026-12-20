@@ -672,6 +672,17 @@ public:
       return E_INVALIDARG;
     }
 
+    if (metal_format.Flag & MTL_DXGI_FORMAT_NV12) {
+      if (pFormatSupport) {
+        *pFormatSupport = D3D11_FORMAT_SUPPORT_TEXTURE2D |
+                            D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                            D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+                            D3D11_FORMAT_SUPPORT_CPU_LOCKABLE |
+                            D3D11_FORMAT_SUPPORT_DECODER_OUTPUT;
+      }
+      return S_OK;
+    }
+
     UINT outFormatSupport = 0;
 
     if (metal_format.PixelFormat) {

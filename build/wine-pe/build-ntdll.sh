@@ -12,6 +12,11 @@
 set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# Apply the wine ntdll patches here, unconditionally: the wine CI job runs on
+# its own runner and may skip build-all.sh's patch stage on a cache hit, so
+# this script cannot rely on the patches already being in the checkout.
+python3 "$R/tools/ci/patch-wine-ntdll.py"
+
 # MADEIRA: this DLL comes from a source that tools/ci/build-all.sh PATCHES, so a
 # missing patch is not a build error -- it just produces the stock ntdll, which
 # then ships and silently reverts the fix it was meant to carry.  That happened:
@@ -27,6 +32,14 @@ if ! grep -q "madeira_ec_floor_log" "$patched"; then
     exit 1
 fi
 touch "$patched"
+patched_sync="$R/wine/dlls/ntdll/sync.c"
+if ! grep -q "futex-ios" "$patched_sync"; then
+    echo "build-ntdll.sh: sync.c does not carry the futex-ios retry guard --" >&2
+    echo "tools/ci/build-all.sh's patch did not run. Refusing to produce a" >&2
+    echo "stock ntdll that would permanently cache private futex_queues." >&2
+    exit 1
+fi
+touch "$patched_sync"
 TC="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
 export PATH="$TC:$PATH"
 B="$R/wine/build-arm64ec"
