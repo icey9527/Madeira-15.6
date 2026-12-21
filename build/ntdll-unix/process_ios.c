@@ -1901,8 +1901,41 @@ static int madeira_try_ue_shipping_redirect( UNICODE_STRING *path, RTL_USER_PROC
                 }
             }
             {
+                static const char ansi_flag[] = " -ansimalloc";
+                const size_t ansi_len = sizeof(ansi_flag) - 1;
+                const char *ansi_env = getenv( "MADEIRA_UE_ANSIMALLOC" );
+                int add_ansi = !(ansi_env && ansi_env[0] == '0');
                 size_t tail_len = cl_len - tail_start;
-                WCHAR *new_cl = malloc( (ship_chars + 2 + tail_len + (add_proj ? sub_len + 1 : 0) + 1) * sizeof(WCHAR) );
+                if (add_ansi)
+                {
+                    /* Don't duplicate if the caller already chose an allocator. */
+                    static const char m1[] = "ansimalloc", m2[] = "binnedmalloc";
+                    size_t i, j;
+                    for (i = tail_start; i < cl_len && add_ansi; i++)
+                    {
+                        if (cl_len - i >= sizeof(m1) - 1)
+                        {
+                            for (j = 0; j < sizeof(m1) - 1; j++)
+                            {
+                                WCHAR c = cl[i + j];
+                                if (c >= 'A' && c <= 'Z') c += 32;
+                                if (c != (WCHAR)m1[j]) break;
+                            }
+                            if (j == sizeof(m1) - 1) add_ansi = 0;
+                        }
+                        if (add_ansi && cl_len - i >= sizeof(m2) - 1)
+                        {
+                            for (j = 0; j < sizeof(m2) - 1; j++)
+                            {
+                                WCHAR c = cl[i + j];
+                                if (c >= 'A' && c <= 'Z') c += 32;
+                                if (c != (WCHAR)m2[j]) break;
+                            }
+                            if (j == sizeof(m2) - 1) add_ansi = 0;
+                        }
+                    }
+                }
+                WCHAR *new_cl = malloc( (ship_chars + 2 + tail_len + (add_proj ? sub_len + 1 : 0) + (add_ansi ? ansi_len : 0) + 1) * sizeof(WCHAR) );
                 if (new_cl)
                 {
                     size_t o = 0;
@@ -1914,6 +1947,10 @@ static int madeira_try_ue_shipping_redirect( UNICODE_STRING *path, RTL_USER_PROC
                     {
                         new_cl[o++] = ' ';
                         for (k = 0; k < sub_len; k++) new_cl[o++] = (WCHAR)(unsigned char)sub[k];
+                    }
+                    if (add_ansi)
+                    {
+                        for (k = 0; k < ansi_len; k++) new_cl[o++] = (WCHAR)(unsigned char)ansi_flag[k];
                     }
                     new_cl[o] = 0;
                     params->CommandLine.Buffer = new_cl;
