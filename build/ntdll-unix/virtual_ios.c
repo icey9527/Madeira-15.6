@@ -26253,6 +26253,416 @@ static void ios_fft_arena_patch( char *base, const IMAGE_NT_HEADERS *nt, const I
     dprintf( 2, "[fft-arena] ml1299 %s: arena 65536 MB -> %llu MB (movabs at rva 0x%lx); ml1298 reserves it real\n",
              exe, (unsigned long long)(arena >> 20), (unsigned long)(a - 2 - (uintptr_t)base) );
 }
+
+/* [ue5-malloc]: generic FMallocBinned3 -> KERNEL32 HeapAlloc/HeapFree replacement
+ * for x64 UE5 executables (inspired by seedds/nxnative's ue_malloc.py).
+ *
+ * UE5's FMallocBinned3 reserves 48 x 1 GB = 48 GB of virtual address space up
+ * front. On iPadOS 15.6 the task map is capped at 63 GB with FEX's 8 GB arena
+ * in the middle, so a contiguous 48 GB reservation never fits and pool slot 44
+ * (+44 GB) is out of range for partial reserve (ml1298).
+ *
+ * Instead of guessing command-line flags (Shipping builds strip -ansimalloc /
+ * -mimalloc), find FMallocBinned3 dynamically from its L"Binned3" name string
+ * -> GetDescriptiveName getter -> vtable -> unique constructor (verified against
+ * the MSVC x64 slot layout) -> KERNEL32 IAT (GetProcessHeap/HeapAlloc/HeapFree),
+ * write a 395-byte position-independent x64 stub directly into the dead ctor
+ * body before the JIT pool copy is made, and rewrite the active vtable slots.
+ * Zero extra pages, zero new DLLs, no hardcoded game names or RVAs.
+ * On by default; env.MADEIRA_UE5_HEAP=0 disables. */
+struct ue5_stub_asm
+{
+    unsigned char buf[512];
+    size_t len, base_rva;
+    struct { size_t pos; unsigned kind; size_t target; } fixups[32];
+    size_t nfix;
+};
+static void ue5_emit( struct ue5_stub_asm *a, const unsigned char *b, size_t n )
+{
+    memcpy( a->buf + a->len, b, n );
+    a->len += n;
+}
+static void ue5_align( struct ue5_stub_asm *a, size_t n )
+{
+    while (a->len % n) a->buf[a->len++] = 0xcc;
+}
+static void ue5_rip32( struct ue5_stub_asm *a, const unsigned char *pfx, size_t pn, size_t target_rva )
+{
+    ue5_emit( a, pfx, pn );
+    a->fixups[a->nfix].pos = a->len;
+    a->fixups[a->nfix].kind = 0; /* abs rva */
+    a->fixups[a->nfix].target = target_rva;
+    a->nfix++;
+    a->len += 4;
+}
+static size_t ue5_jcc8_ph( struct ue5_stub_asm *a, unsigned char op )
+{
+    size_t idx = a->nfix++;
+    a->buf[a->len++] = op;
+    a->fixups[idx].pos = a->len;
+    a->fixups[idx].kind = 1; /* rel8 */
+    a->buf[a->len++] = 0;
+    return idx;
+}
+static void ue5_rel32_to( struct ue5_stub_asm *a, unsigned char op, size_t target_off )
+{
+    a->buf[a->len++] = op;
+    a->fixups[a->nfix].pos = a->len;
+    a->fixups[a->nfix].kind = 2; /* rel32 */
+    a->fixups[a->nfix].target = target_off;
+    a->nfix++;
+    a->len += 4;
+}
+static void ue5_patch_here( struct ue5_stub_asm *a, size_t idx )
+{
+    a->fixups[idx].target = a->len;
+}
+static int ue5_resolve( struct ue5_stub_asm *a )
+{
+    size_t i;
+    for (i = 0; i < a->nfix; i++)
+    {
+        size_t p = a->fixups[i].pos, t = a->fixups[i].target;
+        if (a->fixups[i].kind == 0)
+        {
+            int32_t d = (int32_t)((intptr_t)t - (intptr_t)(a->base_rva + p + 4));
+            memcpy( a->buf + p, &d, 4 );
+        }
+        else if (a->fixups[i].kind == 1)
+        {
+            intptr_t d = (intptr_t)t - (intptr_t)(p + 1);
+            if (d < -128 || d > 127) return -1;
+            a->buf[p] = (unsigned char)(signed char)d;
+        }
+        else
+        {
+            int32_t d = (int32_t)((intptr_t)t - (intptr_t)(p + 4));
+            memcpy( a->buf + p, &d, 4 );
+        }
+    }
+    return 0;
+}
+
+static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
+                                   SIZE_T total_size, const UNICODE_STRING *nt_name )
+{
+    const char *env = getenv( "MADEIRA_UE5_HEAP" );
+    const IMAGE_SECTION_HEADER *tx_s = NULL, *rd_s = NULL, *pd_s = NULL;
+    const unsigned char *tx, *rd;
+    DWORD tx_va, tx_sz, rd_va, rd_sz, i;
+    ULONGLONG img_base, t_lo, t_hi;
+    static const unsigned char b3_u16[] = { 'B',0,'i',0,'n',0,'n',0,'e',0,'d',0,'3',0,0,0 };
+    DWORD b3_rva = 0, getter_rva = 0, vt_rva = 0, ctor_rva = 0, ctor_end = 0;
+    size_t j, nslots = 0, vt_off = 0, getter_hits = 0, vt_hits = 0, vt_xrefs = 0;
+    DWORD iat_gph = 0, iat_ha = 0, iat_hf = 0;
+    const IMAGE_DATA_DIRECTORY *imp_dir;
+    struct ue5_stub_asm a;
+    size_t off_dtor, off_quant, off_getsize, off_free, off_malloc, off_realloc;
+    size_t f_gs, f_fr, f_mc, f_ma, f_mb, f_md, f_mo, f_rp, f_rb, f_rd, f_rc;
+    uintptr_t pg, pe;
+    ULONGLONG *vt_rw;
+    ULONGLONG noop_va;
+
+    if (env && env[0] == '0') return;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    /* Main executable only (skip DLLs). */
+    if (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) return;
+    if (total_size < 0x1000000) return; /* UE5 Shipping binaries are >> 16 MB */
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        if (!memcmp( sec[i].Name, ".text\0\0\0", 8 )) tx_s = &sec[i];
+        else if (!memcmp( sec[i].Name, ".rdata\0\0", 8 )) rd_s = &sec[i];
+        else if (!memcmp( sec[i].Name, ".pdata\0\0", 8 )) pd_s = &sec[i];
+    }
+    if (!tx_s || !rd_s || !pd_s) return;
+    tx_va = tx_s->VirtualAddress; tx_sz = tx_s->Misc.VirtualSize;
+    rd_va = rd_s->VirtualAddress; rd_sz = rd_s->Misc.VirtualSize;
+    if (tx_va + tx_sz > total_size || rd_va + rd_sz > total_size ||
+        pd_s->VirtualAddress + pd_s->Misc.VirtualSize > total_size) return;
+
+    tx = (const unsigned char *)base + tx_va;
+    rd = (const unsigned char *)base + rd_va;
+    img_base = nt->OptionalHeader.ImageBase;
+    t_lo = img_base + tx_va;
+    t_hi = t_lo + tx_sz;
+
+    /* 1. Find L"Binned3\0" in .rdata. */
+    for (j = 0; j + sizeof(b3_u16) <= rd_sz; j += 2)
+    {
+        if (!memcmp( rd + j, b3_u16, sizeof(b3_u16) ))
+        {
+            if (!b3_rva) b3_rva = rd_va + (DWORD)j;
+            else return; /* not unique */
+        }
+    }
+    if (!b3_rva) return;
+
+    /* 2. Find unique getter: lea rax, [rip+disp]; ret -> b3_rva. */
+    for (j = 0; j + 8 <= tx_sz; j++)
+    {
+        if (tx[j] == 0x48 && tx[j+1] == 0x8d && tx[j+2] == 0x05 && tx[j+7] == 0xc3)
+        {
+            int32_t disp;
+            memcpy( &disp, tx + j + 3, 4 );
+            if (tx_va + (DWORD)j + 7 + (DWORD)disp == b3_rva)
+            {
+                getter_rva = tx_va + (DWORD)j;
+                getter_hits++;
+            }
+        }
+    }
+    if (getter_hits != 1) return;
+
+    /* 3. Find unique vtable containing img_base + getter_rva in .rdata. */
+    {
+        ULONGLONG want = img_base + getter_rva;
+        for (j = 0; j + 8 <= rd_sz; j += 8)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + j, 8 );
+            if (q == want) { vt_off = j; vt_hits++; }
+        }
+    }
+    if (vt_hits != 1) return;
+    {
+        size_t s = vt_off, e = vt_off + 8;
+        while (s >= 8)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + s - 8, 8 );
+            if (q >= t_lo && q < t_hi) s -= 8; else break;
+        }
+        while (e + 8 <= rd_sz)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + e, 8 );
+            if (q >= t_lo && q < t_hi) e += 8; else break;
+        }
+        nslots = (e - s) / 8;
+        vt_rva = rd_va + (DWORD)s;
+        vt_off = s;
+    }
+
+    /* 4. Validate the UE5 MSVC x64 FMallocBinned3 vtable layout (getter at slot 25, 31 slots). */
+    if (nslots < 31) return;
+    {
+        ULONGLONG s_arr[31];
+        const unsigned char *fn;
+        memcpy( s_arr, rd + vt_off, sizeof(s_arr) );
+        if (s_arr[25] != img_base + getter_rva) return;
+        /* slots 1..4 all return false (xor al,al; ret) */
+        if (s_arr[1] != s_arr[2] || s_arr[2] != s_arr[3] || s_arr[3] != s_arr[4]) return;
+        fn = (const unsigned char *)base + (s_arr[1] - img_base);
+        if (fn[0] != 0x32 || fn[1] != 0xc0 || fn[2] != 0xc3) return;
+        /* slot 6 (TryMalloc) = mov rax,[rcx]; jmp [rax+0x28] */
+        fn = (const unsigned char *)base + (s_arr[6] - img_base);
+        if (memcmp( fn, "\x48\x8b\x01\x48\xff\x60\x28", 7 )) return;
+        /* slot 8 (TryRealloc) = mov rax,[rcx]; jmp [rax+0x38] */
+        fn = (const unsigned char *)base + (s_arr[8] - img_base);
+        if (memcmp( fn, "\x48\x8b\x01\x48\xff\x60\x38", 7 )) return;
+        /* slots 10 & 11 (MallocZeroed/TryMallocZeroed) equal */
+        if (s_arr[10] != s_arr[11]) return;
+        /* slots 23 & 24 return true (mov al,1; ret) */
+        if (s_arr[23] != s_arr[24]) return;
+        fn = (const unsigned char *)base + (s_arr[23] - img_base);
+        if (fn[0] != 0xb0 || fn[1] != 0x01 || fn[2] != 0xc3) return;
+        /* slots 29 & 30 return 0 */
+        if (s_arr[29] != s_arr[30]) return;
+        fn = (const unsigned char *)base + (s_arr[29] - img_base);
+        if (fn[0] != 0x33 || fn[1] != 0xc0 || fn[2] != 0xc3) return;
+        /* slot 19 must be ret (0xc2 0x00 0x00 or 0xc3) for no-op reuse */
+        noop_va = s_arr[19];
+        fn = (const unsigned char *)base + (noop_va - img_base);
+        if (!(fn[0] == 0xc3 || (fn[0] == 0xc2 && fn[1] == 0x00 && fn[2] == 0x00))) return;
+    }
+
+    /* 5. Find vtable xrefs in .text: must be exactly 2 (ctor + dtor). */
+    {
+        DWORD xr[4];
+        for (j = 0; j + 7 <= tx_sz; j++)
+        {
+            if ((tx[j] == 0x48 || tx[j] == 0x4c) && tx[j+1] == 0x8d && (tx[j+2] & 0xc7) == 0x05)
+            {
+                int32_t disp;
+                memcpy( &disp, tx + j + 3, 4 );
+                if (tx_va + (DWORD)j + 7 + (DWORD)disp == vt_rva)
+                {
+                    if (vt_xrefs < 4) xr[vt_xrefs] = tx_va + (DWORD)j;
+                    vt_xrefs++;
+                }
+            }
+        }
+        if (vt_xrefs != 2) return;
+        /* The destructor starts at slot 0; the other xref is inside the constructor. */
+        {
+            ULONGLONG dtor_rva;
+            DWORD pd_va = pd_s->VirtualAddress, pd_sz = pd_s->Misc.VirtualSize;
+            const DWORD *pf = (const DWORD *)(base + pd_va);
+            DWORD nfn = pd_sz / 12, k;
+            memcpy( &dtor_rva, rd + vt_off, 8 );
+            dtor_rva -= img_base;
+            for (k = 0; k < nfn; k++)
+            {
+                DWORD b = pf[k*3], e = pf[k*3+1];
+                if (xr[0] >= b && xr[0] < e && !(dtor_rva >= b && dtor_rva < e))
+                { ctor_rva = b; ctor_end = e; break; }
+                if (xr[1] >= b && xr[1] < e && !(dtor_rva >= b && dtor_rva < e))
+                { ctor_rva = b; ctor_end = e; break; }
+            }
+        }
+    }
+    if (!ctor_rva || ctor_end <= ctor_rva + 512) return;
+
+    /* 6. Locate GetProcessHeap, HeapAlloc, HeapFree in KERNEL32.dll IAT. */
+    imp_dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imp_dir->VirtualAddress || imp_dir->VirtualAddress + imp_dir->Size > total_size) return;
+    {
+        const IMAGE_IMPORT_DESCRIPTOR *id = (const IMAGE_IMPORT_DESCRIPTOR *)(base + imp_dir->VirtualAddress);
+        for (; id->Name; id++)
+        {
+            const char *dll = base + id->Name;
+            DWORD th = id->OriginalFirstThunk ? id->OriginalFirstThunk : id->FirstThunk;
+            const ULONGLONG *p;
+            DWORD k;
+            if (strcasecmp( dll, "kernel32.dll" )) continue;
+            p = (const ULONGLONG *)(base + th);
+            for (k = 0; p[k]; k++)
+            {
+                const char *fn;
+                if (p[k] & (1ULL << 63)) continue;
+                fn = base + (DWORD)p[k] + 2;
+                if (!strcmp( fn, "GetProcessHeap" )) iat_gph = id->FirstThunk + k * 8;
+                else if (!strcmp( fn, "HeapAlloc" )) iat_ha = id->FirstThunk + k * 8;
+                else if (!strcmp( fn, "HeapFree" )) iat_hf = id->FirstThunk + k * 8;
+            }
+            break;
+        }
+    }
+    if (!iat_gph || !iat_ha || !iat_hf) return;
+
+    /* Make sure no JIT pool copy already exists. */
+    for (i = 0; i < ios_jit_mapping_count; i++)
+        if (ios_jit_mappings[i].pe_base == base && !ios_jit_mappings[i].unmapped) return;
+
+    /* 7. Assemble position-independent x64 FMalloc stub into dead ctor body. */
+    memset( &a, 0, sizeof(a) );
+    a.base_rva = ctor_rva;
+    /* ctor(rcx=this, dl=bRegTLS) */
+    ue5_rip32( &a, (const unsigned char *)"\x48\x8d\x05", 3, vt_rva );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\x01\x48\x89\xc8\xc3", 7 );
+    ue5_align( &a, 16 );
+    /* dtor(rcx=this, edx=flags) */
+    off_dtor = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc8\xc3", 4 );
+    ue5_align( &a, 16 );
+    /* quantize(rcx=this, rdx=count, r8d=align) */
+    off_quant = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xd0\xc3", 4 );
+    ue5_align( &a, 16 );
+    /* getsize(rcx=this, rdx=ptr, r8=out) */
+    off_getsize = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_gs = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x42\xf8\x49\x89\x00\xb0\x01\xc3", 10 );
+    ue5_patch_here( &a, f_gs );
+    ue5_emit( &a, (const unsigned char *)"\x32\xc0\xc3", 3 );
+    ue5_align( &a, 16 );
+    /* free(rcx=this, rdx=ptr) */
+    off_free = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_fr = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x53\x48\x83\xec\x20\x48\x8b\x5a\xf0", 9 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_hf );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x5b", 5 );
+    ue5_patch_here( &a, f_fr );
+    ue5_emit( &a, (const unsigned char *)"\xc3", 1 );
+    ue5_align( &a, 16 );
+    /* malloc(rcx=this, rdx=count, r8d=align) */
+    off_malloc = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x53\x41\x54\x41\x55\x48\x83\xec\x20\x48\x85\xd2", 12 );
+    f_mc = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\xba\x01\x00\x00\x00", 5 );
+    ue5_patch_here( &a, f_mc );
+    ue5_emit( &a, (const unsigned char *)"\x49\x89\xd4\x45\x89\xc5\x41\x83\xfd\x10", 10 );
+    f_ma = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x41\xbd\x10\x00\x00\x00", 6 );
+    ue5_patch_here( &a, f_ma );
+    ue5_emit( &a, (const unsigned char *)"\x49\x81\xfc\x00\x00\x01\x00", 7 );
+    f_mb = ue5_jcc8_ph( &a, 0x72 );
+    ue5_emit( &a, (const unsigned char *)"\x41\x81\xfd\x00\x00\x01\x00", 7 );
+    f_md = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x41\xbd\x00\x00\x01\x00", 6 );
+    ue5_patch_here( &a, f_mb );
+    ue5_patch_here( &a, f_md );
+    ue5_emit( &a, (const unsigned char *)"\x4f\x8d\x5c\x25\x0f\x4c\x89\xdb", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_ha );
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
+    f_mo = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x8d\x4d\xff\x48\x8d\x50\x10\x48\x01\xca\x48\xf7\xd1\x48\x21\xca\x48\x89\x42\xf0\x4c\x89\x62\xf8\x48\x89\xd0", 28 );
+    ue5_patch_here( &a, f_mo );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5b\xc3", 10 );
+    ue5_align( &a, 16 );
+    /* realloc(rcx=this, rdx=ptr, r8=count, r9d=align) */
+    off_realloc = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_rp = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xc2\x45\x89\xc8", 6 );
+    ue5_rel32_to( &a, 0xe9, off_malloc );
+    ue5_patch_here( &a, f_rp );
+    ue5_emit( &a, (const unsigned char *)"\x4d\x85\xc0", 3 );
+    f_rb = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xec\x28", 4 );
+    ue5_rel32_to( &a, 0xe8, off_free );
+    ue5_emit( &a, (const unsigned char *)"\x31\xc0\x48\x83\xc4\x28\xc3", 7 );
+    ue5_patch_here( &a, f_rb );
+    ue5_emit( &a, (const unsigned char *)"\x53\x56\x57\x41\x54\x41\x55\x48\x83\xec\x20\x48\x89\xcb\x48\x89\xd6\x4d\x89\xc4\x45\x89\xcd\x4c\x89\xe2\x45\x89\xe8", 29 );
+    ue5_rel32_to( &a, 0xe8, off_malloc );
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
+    f_rd = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x89\xc5\x48\x89\xc7\x48\x8b\x4e\xf8\x49\x39\xcc", 13 );
+    f_rc = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe1", 3 );
+    ue5_patch_here( &a, f_rc );
+    ue5_emit( &a, (const unsigned char *)"\xfc\xf3\xa4\x48\x89\xd9\x48\x89\xf2", 9 );
+    ue5_rel32_to( &a, 0xe8, off_free );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe8", 3 );
+    ue5_patch_here( &a, f_rd );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5f\x5e\x5b\xc3", 12 );
+
+    if (ue5_resolve( &a ) || a.len > ctor_end - ctor_rva) return;
+
+    /* 8. Write stub into .text and rewrite vtable entries in .rdata. */
+    pg = ((uintptr_t)base + ctor_rva) & ~(uintptr_t)host_page_mask;
+    pe = ((uintptr_t)base + ctor_rva + a.len + host_page_mask) & ~(uintptr_t)host_page_mask;
+    if (mprotect( (void *)pg, pe - pg, PROT_READ | PROT_WRITE )) return;
+    memcpy( base + ctor_rva, a.buf, a.len );
+
+    pg = ((uintptr_t)base + vt_rva) & ~(uintptr_t)host_page_mask;
+    pe = ((uintptr_t)base + vt_rva + 31 * 8 + host_page_mask) & ~(uintptr_t)host_page_mask;
+    if (mprotect( (void *)pg, pe - pg, PROT_READ | PROT_WRITE )) return;
+    vt_rw = (ULONGLONG *)(base + vt_rva);
+    vt_rw[0]  = img_base + ctor_rva + off_dtor;
+    vt_rw[5]  = img_base + ctor_rva + off_malloc;
+    vt_rw[7]  = img_base + ctor_rva + off_realloc;
+    vt_rw[9]  = img_base + ctor_rva + off_free;
+    vt_rw[12] = img_base + ctor_rva + off_quant;
+    vt_rw[13] = img_base + ctor_rva + off_getsize;
+    vt_rw[14] = noop_va; /* Trim */
+    vt_rw[15] = noop_va; /* SetupTLSCachesOnCurrentThread */
+    vt_rw[16] = noop_va; /* ClearAndDisableTLSCachesOnCurrentThread */
+    vt_rw[17] = noop_va; /* MarkTLSCachesAsUsedOnCurrentThread */
+    vt_rw[18] = noop_va; /* MarkTLSCachesAsUnusedOnCurrentThread */
+    vt_rw[22] = noop_va; /* DumpAllocatorStats */
+
+    dprintf( 2, "[ue5-malloc] replaced FMallocBinned3 ctor=0x%x vt=0x%x (stub %zu B) -> KERNEL32 HeapAlloc/HeapFree "
+                "(MADEIRA_UE5_HEAP=0 disables)\n", ctor_rva, vt_rva, a.len );
+}
 #endif
 
 /* [fex-vmeta]: madeira.cfg ignore-volatile-metadata = 1 (opt-in). FEX runs an
@@ -26748,6 +27158,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                      debugstr_us(nt_name), ptr, (unsigned long)total_size );
     }
     ios_fft_arena_patch( ptr, nt, sec, total_size, nt_name );   /* ml1299 */
+    ios_ue5_binned3_patch( ptr, nt, sec, total_size, nt_name ); /* ue5-malloc */
 #endif
 
     /* set the image protections */
