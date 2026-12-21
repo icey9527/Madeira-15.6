@@ -33468,15 +33468,23 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
                         if (grsp >= 0x10000 && !(grsp & 7)
                             && find_view( (const void *)(uintptr_t)grsp, 0x1000 ))
                         {
-                            const uint64_t *gs = (const uint64_t *)(uintptr_t)grsp;
+                            /* Use vm_read_overwrite so a PROT_NONE guard page at
+                             * stack top (e.g. grsp == StackBase) never faults mid-syscall. */
+                            uint64_t gs[256];
+                            mach_vm_size_t got = 0;
                             int g, gh = 0;
-                            for (g = 0; g < 256 && gh < 12; g++)
+                            if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)grsp,
+                                                        sizeof(gs), (mach_vm_address_t)gs, &got ) == KERN_SUCCESS)
                             {
-                                uint64_t v = gs[g];
-                                if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
-                                dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
-                                         bigres_n, g * 8, (unsigned long long)v );
-                                gh++;
+                                int n = (int)(got / sizeof(uint64_t));
+                                for (g = 0; g < n && gh < 12; g++)
+                                {
+                                    uint64_t v = gs[g];
+                                    if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
+                                    dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
+                                             bigres_n, g * 8, (unsigned long long)v );
+                                    gh++;
+                                }
                             }
                         }
                     }
@@ -35537,15 +35545,23 @@ retry_code_carve_reuse:
                         if (grsp >= 0x10000 && !(grsp & 7)
                             && find_view( (const void *)(uintptr_t)grsp, 0x1000 ))
                         {
-                            const uint64_t *gs = (const uint64_t *)(uintptr_t)grsp;
+                            /* Use vm_read_overwrite so a PROT_NONE guard page at
+                             * stack top (e.g. grsp == StackBase) never faults mid-syscall. */
+                            uint64_t gs[256];
+                            mach_vm_size_t got = 0;
                             int g, gh = 0;
-                            for (g = 0; g < 256 && gh < 12; g++)
+                            if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)grsp,
+                                                        sizeof(gs), (mach_vm_address_t)gs, &got ) == KERN_SUCCESS)
                             {
-                                uint64_t v = gs[g];
-                                if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
-                                dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
-                                         bigres_n, g * 8, (unsigned long long)v );
-                                gh++;
+                                int n = (int)(got / sizeof(uint64_t));
+                                for (g = 0; g < n && gh < 12; g++)
+                                {
+                                    uint64_t v = gs[g];
+                                    if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
+                                    dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
+                                             bigres_n, g * 8, (unsigned long long)v );
+                                    gh++;
+                                }
                             }
                         }
                     }
