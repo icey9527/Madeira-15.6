@@ -26358,10 +26358,13 @@ static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     const IMAGE_DATA_DIRECTORY *imp_dir;
     struct ue5_stub_asm a;
     size_t off_dtor, off_quant, off_getsize, off_free, off_malloc, off_realloc;
-    size_t f_gs, f_fr, f_mc, f_ma, f_mb, f_md, f_mo, f_rp, f_rb, f_rd, f_rc;
+    size_t f_gs, f_gs2, f_fr, f_fr2, f_mc, f_ma, f_mb, f_md, f_mo, f_rp, f_rb, f_rd, f_rc, f_rs;
     uintptr_t pg, pe;
     ULONGLONG *vt_rw;
     ULONGLONG noop_va;
+    /* MAGIC = 0x4d41444549524135 ("5ARIEDAM") guards free/realloc/getsize
+     * against foreign, pre-GMalloc, or double-freed pointers. */
+    static const unsigned char ue5_magic[8] = { 0x35,0x41,0x52,0x49,0x45,0x44,0x41,0x4d };
 
     if (env && env[0] == '0') return;
     if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
@@ -26565,20 +26568,31 @@ static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     off_getsize = a.len;
     ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
     f_gs = ue5_jcc8_ph( &a, 0x74 );
-    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x42\xf8\x49\x89\x00\xb0\x01\xc3", 10 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x42\xe0", 4 );
+    f_gs2 = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x42\xf0\x49\x89\x00\xb0\x01\xc3", 10 );
     ue5_patch_here( &a, f_gs );
+    ue5_patch_here( &a, f_gs2 );
     ue5_emit( &a, (const unsigned char *)"\x32\xc0\xc3", 3 );
     ue5_align( &a, 16 );
     /* free(rcx=this, rdx=ptr) */
     off_free = a.len;
     ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
     f_fr = ue5_jcc8_ph( &a, 0x74 );
-    ue5_emit( &a, (const unsigned char *)"\x53\x48\x83\xec\x20\x48\x8b\x5a\xf0", 9 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x42\xe0", 4 );
+    f_fr2 = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xc7\x42\xe0\x00\x00\x00\x00", 8 );
+    ue5_emit( &a, (const unsigned char *)"\x53\x48\x83\xec\x20\x48\x8b\x5a\xe8", 9 );
     ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
     ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
     ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_hf );
     ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x5b", 5 );
     ue5_patch_here( &a, f_fr );
+    ue5_patch_here( &a, f_fr2 );
     ue5_emit( &a, (const unsigned char *)"\xc3", 1 );
     ue5_align( &a, 16 );
     /* malloc(rcx=this, rdx=count, r8d=align) */
@@ -26598,13 +26612,16 @@ static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     ue5_emit( &a, (const unsigned char *)"\x41\xbd\x00\x00\x01\x00", 6 );
     ue5_patch_here( &a, f_mb );
     ue5_patch_here( &a, f_md );
-    ue5_emit( &a, (const unsigned char *)"\x4f\x8d\x5c\x25\x0f\x4c\x89\xdb", 8 );
+    ue5_emit( &a, (const unsigned char *)"\x4f\x8d\x5c\x25\x1f\x4c\x89\xdb", 8 );
     ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
     ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
     ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_ha );
     ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
     f_mo = ue5_jcc8_ph( &a, 0x74 );
-    ue5_emit( &a, (const unsigned char *)"\x49\x8d\x4d\xff\x48\x8d\x50\x10\x48\x01\xca\x48\xf7\xd1\x48\x21\xca\x48\x89\x42\xf0\x4c\x89\x62\xf8\x48\x89\xd0", 28 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x8d\x4d\xff\x48\x8d\x50\x20\x48\x01\xca\x48\xf7\xd1\x48\x21\xca", 17 );
+    ue5_emit( &a, (const unsigned char *)"\x49\xb9", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\x4a\xe0\x48\x89\x42\xe8\x4c\x89\x62\xf0\x48\x89\xd0", 15 );
     ue5_patch_here( &a, f_mo );
     ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5b\xc3", 10 );
     ue5_align( &a, 16 );
@@ -26625,12 +26642,18 @@ static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     ue5_rel32_to( &a, 0xe8, off_malloc );
     ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
     f_rd = ue5_jcc8_ph( &a, 0x74 );
-    ue5_emit( &a, (const unsigned char *)"\x49\x89\xc5\x48\x89\xc7\x48\x8b\x4e\xf8\x49\x39\xcc", 13 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x89\xc5\x48\x89\xc7", 6 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x46\xe0", 4 );
+    f_rs = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x4e\xf0\x49\x39\xcc", 7 );
     f_rc = ue5_jcc8_ph( &a, 0x73 );
     ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe1", 3 );
     ue5_patch_here( &a, f_rc );
     ue5_emit( &a, (const unsigned char *)"\xfc\xf3\xa4\x48\x89\xd9\x48\x89\xf2", 9 );
     ue5_rel32_to( &a, 0xe8, off_free );
+    ue5_patch_here( &a, f_rs );
     ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe8", 3 );
     ue5_patch_here( &a, f_rd );
     ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5f\x5e\x5b\xc3", 12 );
