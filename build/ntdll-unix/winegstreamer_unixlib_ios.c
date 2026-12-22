@@ -1626,10 +1626,10 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
          * here too and this port has no replacement for them. */
         static unsigned refused_non_audio;
         if (refused_non_audio++ < 16)
-            WMA_LOG( "refusing non-audio transform: in_major=%08x in_sub=%08x in_sz=%u out_major=%08x out_sub=%08x out_sz=%u\n",
-                     (unsigned)params->input_type.major.Data1, (unsigned)params->input_type.subtype.Data1,
+            WMA_LOG( "refusing non-audio transform: in_major=%08x in_sz=%u out_major=%08x out_sz=%u\n",
+                     (unsigned)params->input_type.major.Data1,
                      (unsigned)params->input_type.format_size,
-                     (unsigned)params->output_type.major.Data1, (unsigned)params->output_type.subtype.Data1,
+                     (unsigned)params->output_type.major.Data1,
                      (unsigned)params->output_type.format_size );
         return STATUS_NOT_SUPPORTED;
     }
