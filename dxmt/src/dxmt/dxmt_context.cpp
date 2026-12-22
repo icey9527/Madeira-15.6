@@ -9,6 +9,7 @@
 #include "dxmt_presenter.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
+#include <cstdlib>
 #include <cfloat>
 #include "dxmt_mem_census.hpp"
 #include "config/config.hpp"   /* ml754 */
@@ -974,8 +975,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   while (encoder_count > diag_prev_max &&
          !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
   }
-  const bool diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
-                           (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
+  static const bool diag_enc_probe_on = [] {
+    const char *e = std::getenv("DXMT_ENC_PROBE");
+    return e && e[0] == '1';
+  }();
+  const bool diag_sample = diag_enc_probe_on &&
+                           (diag_seq <= 4 || !(diag_seq % 600) ||
+                            (diag_coalescer && (diag_big <= 8 || !(diag_big % 60))));
   // Slot tables live outside the lambda so the pre and post dumps of
   // one flush share one identity mapping (a-slot/t-slot numbers are
   // comparable across the two lines).

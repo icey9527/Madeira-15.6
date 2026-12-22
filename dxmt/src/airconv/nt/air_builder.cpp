@@ -118,6 +118,29 @@ AIRBuilder::CreateAtomicRMW(
     return nullptr; // TODO:
   }
 
+  if (getModule()->getTargetTriple().find("ios15") != std::string::npos ||
+      getModule()->getTargetTriple().find("ios16") != std::string::npos) {
+    /* Texture atomics (air.atomic_*_explicit_texture_*) require iOS 17 / Metal 3.1.
+     * Fall back to non-atomic read-modify-write so compute PSOs compile on iOS 15/16. */
+    auto [Old, _] = CreateRead(Texture, Handle, Pos, ArrayIndex, nullptr, getInt(0), false);
+    Value *New = ValVec4;
+    switch (Op) {
+    case llvm::AtomicRMWInst::Add:  New = builder.CreateAdd(Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Sub:  New = builder.CreateSub(Old, ValVec4); break;
+    case llvm::AtomicRMWInst::And:  New = builder.CreateAnd(Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Or:   New = builder.CreateOr(Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Xor:  New = builder.CreateXor(Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Max:  New = builder.CreateSelect(builder.CreateICmpSGT(Old, ValVec4), Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Min:  New = builder.CreateSelect(builder.CreateICmpSLT(Old, ValVec4), Old, ValVec4); break;
+    case llvm::AtomicRMWInst::UMax: New = builder.CreateSelect(builder.CreateICmpUGT(Old, ValVec4), Old, ValVec4); break;
+    case llvm::AtomicRMWInst::UMin: New = builder.CreateSelect(builder.CreateICmpULT(Old, ValVec4), Old, ValVec4); break;
+    case llvm::AtomicRMWInst::Xchg: New = ValVec4; break;
+    default: break;
+    }
+    CreateWrite(Texture, Handle, Pos, ArrayIndex, nullptr, getInt(0), New, false);
+    return Old;
+  }
+
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context,
@@ -219,6 +242,18 @@ AIRBuilder::CreateAtomicCmpXchg(
   if (TexInfo.is_depth) {
     debug << "invalid operation: atomic operation on depth texture.\n";
     return {nullptr, nullptr}; // TODO:
+  }
+
+  if (getModule()->getTargetTriple().find("ios15") != std::string::npos ||
+      getModule()->getTargetTriple().find("ios16") != std::string::npos) {
+    /* Texture atomics require iOS 17 / Metal 3.1; non-atomic fallback on iOS 15/16. */
+    auto [Old, _] = CreateRead(Texture, Handle, Pos, ArrayIndex, nullptr, getInt(0), false);
+    Value *OldX = builder.CreateExtractElement(Old, (uint64_t)0);
+    Value *CmpX = builder.CreateExtractElement(CmpVec4, (uint64_t)0);
+    Value *Eq = builder.CreateICmpEQ(OldX, CmpX);
+    Value *New = builder.CreateSelect(Eq, NewVec4, Old);
+    CreateWrite(Texture, Handle, Pos, ArrayIndex, nullptr, getInt(0), New, false);
+    return {Old, Eq};
   }
 
   auto &Context = getContext();
