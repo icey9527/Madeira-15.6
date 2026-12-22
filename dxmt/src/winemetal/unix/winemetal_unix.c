@@ -1216,7 +1216,14 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   desc.arrayLength = info->array_length;
   desc.mipmapLevelCount = info->mipmap_level_count;
   desc.sampleCount = info->sample_count;
-  desc.usage = (MTLTextureUsage)info->usage;
+  MTLTextureUsage usage = (MTLTextureUsage)info->usage;
+  if (@available(iOS 17.0, macOS 14.0, *)) {
+  } else {
+    /* MTLTextureUsageShaderAtomic (0x20) requires iOS 17 / macOS 14; older
+     * Metal drivers assert with "MTLTextureUsage has unknown bits 0x20". */
+    usage &= ~(MTLTextureUsage)WMTTextureUsageShaderAtomic;
+  }
+  desc.usage = usage;
   desc.resourceOptions = madeira_cpu_cache_mode((MTLResourceOptions)info->options);
 };
 
