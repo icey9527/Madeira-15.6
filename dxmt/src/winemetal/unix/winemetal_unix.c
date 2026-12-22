@@ -2904,6 +2904,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  BOOL has_valid_pso = NO;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
@@ -2911,18 +2912,21 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       break;
     case WMTComputeCommandDispatch: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      if (!has_valid_pso) break;
       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
               threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchThreads: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      if (!has_valid_pso) break;
       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
           threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchIndirect: {
       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
+      if (!has_valid_pso) break;
       [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                                  indirectBufferOffset:body->indirect_args_offset
                                 threadsPerThreadgroup:threadgroup_size];
@@ -2930,7 +2934,15 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
+      if (!body->pso) {
+        static unsigned skipped;
+        if (skipped++ < 8)
+          fprintf(stderr, "[winemetal] skipping nil compute PSO (prevents AGXMetal13_3 deadlock)\n");
+        has_valid_pso = NO;
+        break;
+      }
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      has_valid_pso = YES;
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
       threadgroup_size.depth = body->threadgroup_size.depth;
