@@ -20,6 +20,8 @@ public:
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
+    vs_id_ = pDesc->VertexShader->sha1().string().substr(0, 8);
+    ps_id_ = pDesc->PixelShader ? pDesc->PixelShader->sha1().string().substr(0, 8) : "none";
     uint32_t unorm_output_reg_mask = 0;
     for (unsigned i = 0; i < num_rtvs; i++) {
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
@@ -100,7 +102,7 @@ public:
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
     if (state_ == nullptr) {
-      ERR("Failed to create PSO: ", err.description().getUTF8String());
+      ERR("Failed to create PSO (vs_", vs_id_, " ps_", ps_id_, "): ", err.description().getUTF8String());
       return this;
     }
 
@@ -130,6 +132,8 @@ private:
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool RasterizationEnabled;
   UINT SampleCount;
+  std::string vs_id_;
+  std::string ps_id_;
 };
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>
@@ -143,6 +147,7 @@ class MTLCompiledComputePipelineImpl
 public:
   MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
       : device_(pDevice) {
+    cs_id_ = shader->sha1().string().substr(0, 8);
     ComputeShader = shader->get_shader(ShaderVariantDefault{});
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
@@ -176,7 +181,7 @@ public:
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 
     if (!state_) {
-      ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+      ERR("Failed to create compute PSO (cs_", cs_id_, "): ", err.description().getUTF8String());
       return this;
     }
 
@@ -198,6 +203,7 @@ private:
   CompiledShader *ComputeShader;
   WMT::Reference<WMT::ComputePipelineState> state_;
   bool tgsize_is_multiple_of_sgwidth;
+  std::string cs_id_;
 };
 
 std::unique_ptr<MTLCompiledComputePipeline>

@@ -150,14 +150,17 @@ runs:
           app/Madeira/arm64ec-windows/dock-notices.txt
         key: ${{ steps.dockhost-cache.outputs.cache-primary-key }}
 
+    # msmpeg2vdec: Unreal's ElectraPlayer loads it by name for H.264.
     - name: Restore Wine dxva2 builtin
       id: dxva2-cache
       uses: actions/cache/restore@v4
       with:
-        path: app/Madeira/arm64ec-windows/dxva2.dll
-        key: wine-dxva2-v1-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
+        path: |
+          app/Madeira/arm64ec-windows/dxva2.dll
+          app/Madeira/arm64ec-windows/msmpeg2vdec.dll
+        key: wine-dxva2-msmpeg2vdec-v1-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
 
-    - name: Wine builtins the farm needs（dxva2）
+    - name: Wine builtins the farm needs（dxva2, msmpeg2vdec）
       if: steps.dxva2-cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: /Users/runner/work/Madeira/Madeira
@@ -165,13 +168,15 @@ runs:
         mkdir -p ci-logs
         brew install bison flex || true
         export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
-        bash build/wine-pe/build-modules.sh dxva2 > >(tee ci-logs/wine-modules.log) 2>&1
+        bash build/wine-pe/build-modules.sh dxva2 msmpeg2vdec > >(tee ci-logs/wine-modules.log) 2>&1
 
     - name: Save Wine dxva2 builtin
       if: success() && steps.dxva2-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
-        path: app/Madeira/arm64ec-windows/dxva2.dll
+        path: |
+          app/Madeira/arm64ec-windows/dxva2.dll
+          app/Madeira/arm64ec-windows/msmpeg2vdec.dll
         key: ${{ steps.dxva2-cache.outputs.cache-primary-key }}
 
     - name: Upload Wine artifacts
@@ -188,6 +193,7 @@ runs:
           app/Madeira/arm64ec-windows/dockhost.exe
           app/Madeira/arm64ec-windows/dock-notices.txt
           app/Madeira/arm64ec-windows/dxva2.dll
+          app/Madeira/arm64ec-windows/msmpeg2vdec.dll
           app/Madeira/aarch64-windows/dxva2.dll
         if-no-files-found: ignore
         retention-days: 1
