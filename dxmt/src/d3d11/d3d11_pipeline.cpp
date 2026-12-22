@@ -20,8 +20,8 @@ public:
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
-    vs_id_ = pDesc->VertexShader->sha1().string().substr(0, 8);
-    ps_id_ = pDesc->PixelShader ? pDesc->PixelShader->sha1().string().substr(0, 8) : "none";
+    vs_id_ = pDesc->VertexShader->sha1().string();
+    ps_id_ = pDesc->PixelShader ? pDesc->PixelShader->sha1().string() : "none";
     uint32_t unorm_output_reg_mask = 0;
     for (unsigned i = 0; i < num_rtvs; i++) {
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
@@ -102,7 +102,11 @@ public:
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
     if (state_ == nullptr) {
-      ERR("Failed to create PSO (vs_", vs_id_, " ps_", ps_id_, "): ", err.description().getUTF8String());
+      ERR("Failed to create PSO (vs_", vs_id_, " ps_", ps_id_,
+          " nrtv=", num_rtvs, " rtv0=", (num_rtvs > 0 ? (int)rtv_formats[0] : 0),
+          " dsv=", (int)depth_stencil_format, " topo=", (int)topology_class,
+          " sc=", SampleCount, " psrt=", ps_valid_render_targets,
+          " rast=", RasterizationEnabled, "): ", err.description().getUTF8String());
       return this;
     }
 
@@ -147,7 +151,7 @@ class MTLCompiledComputePipelineImpl
 public:
   MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
       : device_(pDevice) {
-    cs_id_ = shader->sha1().string().substr(0, 8);
+    cs_id_ = shader->sha1().string();
     ComputeShader = shader->get_shader(ShaderVariantDefault{});
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
@@ -181,7 +185,8 @@ public:
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 
     if (!state_) {
-      ERR("Failed to create compute PSO (cs_", cs_id_, "): ", err.description().getUTF8String());
+      ERR("Failed to create compute PSO (cs_", cs_id_,
+          " tgm32=", tgsize_is_multiple_of_sgwidth, "): ", err.description().getUTF8String());
       return this;
     }
 
