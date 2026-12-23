@@ -2136,10 +2136,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
-    MTLPixelFormat fmt = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].pixelFormat = fmt;
-    descriptor.colorAttachments[i].blendingEnabled = (fmt == MTLPixelFormatInvalid) ? NO : info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (fmt == MTLPixelFormatInvalid) ? MTLColorWriteMaskNone : (MTLColorWriteMask)info->colors[i].write_mask;
+    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
     descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
     descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
@@ -2239,10 +2238,9 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
-    MTLPixelFormat fmt = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].pixelFormat = fmt;
-    descriptor.colorAttachments[i].blendingEnabled = (fmt == MTLPixelFormatInvalid) ? NO : info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (fmt == MTLPixelFormatInvalid) ? MTLColorWriteMaskNone : (MTLColorWriteMask)info->colors[i].write_mask;
+    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
     descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
     descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
@@ -2403,10 +2401,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
-    MTLPixelFormat fmt = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].pixelFormat = fmt;
-    descriptor.colorAttachments[i].blendingEnabled = (fmt == MTLPixelFormatInvalid) ? NO : info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (fmt == MTLPixelFormatInvalid) ? MTLColorWriteMaskNone : (MTLColorWriteMask)info->colors[i].write_mask;
+    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
     descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
     descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;

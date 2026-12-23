@@ -299,15 +299,12 @@ public:
   bool IsDualSourceBlending() { return dual_source_blending_; }
 
   void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) {
-    for (unsigned rt = 0; rt < 8; rt++) {
-      auto &attachment_desc = info->colors[rt];
-      if (rt >= num_rt || !(valid_rt & (1 << rt))) {
-        if (attachment_desc.pixel_format == WMTPixelFormatInvalid)
-          attachment_desc.write_mask = WMTColorWriteMaskNone;
+    for (unsigned rt = 0; rt < num_rt; rt++) {
+      if (!(valid_rt & (1 << rt)))
         continue;
-      }
       auto i = desc_.IndependentBlendEnable ? rt : 0;
       auto &renderTarget = desc_.RenderTarget[i];
+      auto &attachment_desc = info->colors[rt];
       attachment_desc.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
       if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
         if (!any_bit_set(m_parent->GetMTLPixelFormatCapability(attachment_desc.pixel_format) & FormatCapability::Blend)) {

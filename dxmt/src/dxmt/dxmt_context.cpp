@@ -1137,19 +1137,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       for (i = j + 1; i < std::min(encoder_count, j + kEncoderOptimizerThreshold); i++) {
         if (encoders[i]->type == EncoderType::Null)
           continue;
-        /* Never merge, fold, or discard stores across encoders whose dependency
-         * sets are incomplete (buffer->texture uploads, readbacks, presents). */
-        switch (encoders[i]->type) {
-        case EncoderType::Blit:
-        case EncoderType::StretchBlit:
-        case EncoderType::Resolve:
-        case EncoderType::Compute:
-        case EncoderType::Present:
-          i = encoder_count;
-          continue;
-        default:
-          break;
-        }
         if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
           break;
       }
