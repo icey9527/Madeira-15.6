@@ -255,6 +255,27 @@ runOptimizationPasses(llvm::Module &M) {
     llvm::errs() << "[ios15-probe] attribute masks removed from " << fn_hits
                  << " function(s) and " << call_hits << " call(s)" << "\n";
   }
+
+  /* iOS 15.6 AGXMetal13_3 compatibility: older AIR reader/compiler may reject
+   * poison constants or fast-math flags attached to fcmp/select/fneg. */
+  if (M.getTargetTriple().find("ios15") != std::string::npos) {
+    for (llvm::Function &F : M) {
+      for (llvm::BasicBlock &BB : F) {
+        for (llvm::Instruction &I : BB) {
+          if (llvm::isa<llvm::FCmpInst>(&I) || llvm::isa<llvm::SelectInst>(&I) ||
+              I.getOpcode() == llvm::Instruction::FNeg) {
+            I.setFast(false);
+          }
+          for (unsigned op_i = 0; op_i < I.getNumOperands(); ++op_i) {
+            llvm::Value *op = I.getOperand(op_i);
+            if (llvm::isa<llvm::PoisonValue>(op)) {
+              I.setOperand(op_i, llvm::UndefValue::get(op->getType()));
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 void
