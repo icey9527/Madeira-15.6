@@ -2904,7 +2904,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
-  BOOL has_valid_pso = NO;
+  BOOL has_valid_pso = YES;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
@@ -3073,7 +3073,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   wmt_shadow_batch(next);
   wmt_census_batch(next, 0);
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
-  BOOL has_valid_pso = NO;
+  BOOL has_valid_pso = YES;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
