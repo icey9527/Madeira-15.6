@@ -109,7 +109,8 @@ public:
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
     if (state_ == nullptr && !retried_vs_iface_ && vs_shader_ && ps_shader_) {
-      const char *err_str = err ? err.description().getUTF8String() : nullptr;
+      std::string err_str_storage = err ? err.description().getUTF8String() : std::string{};
+      const char *err_str = err ? err_str_storage.c_str() : nullptr;
       if (err_str && std::strstr(err_str, "mismatching vertex shader output")) {
         retried_vs_iface_ = true;
         WARN("Retrying PSO (vs_", vs_id_, " ps_", ps_id_,
