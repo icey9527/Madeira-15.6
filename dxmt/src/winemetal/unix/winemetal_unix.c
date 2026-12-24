@@ -2904,6 +2904,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  static __unsafe_unretained id g_valid_compute_pso_encoder = nil;
   static __unsafe_unretained id g_nil_compute_pso_encoder = nil;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
@@ -2913,6 +2914,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     case WMTComputeCommandDispatch: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
       if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
               threadsPerThreadgroup:threadgroup_size];
       break;
@@ -2920,6 +2927,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     case WMTComputeCommandDispatchThreads: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
       if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
           threadsPerThreadgroup:threadgroup_size];
       break;
@@ -2927,6 +2940,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     case WMTComputeCommandDispatchIndirect: {
       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
       if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                                  indirectBufferOffset:body->indirect_args_offset
                                 threadsPerThreadgroup:threadgroup_size];
@@ -2939,9 +2958,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
         if (skipped++ < 8)
           fprintf(stderr, "[winemetal] skipping nil compute PSO (prevents AGXMetal13_3 deadlock)\n");
         g_nil_compute_pso_encoder = encoder;
+        if (g_valid_compute_pso_encoder == encoder)
+          g_valid_compute_pso_encoder = nil;
         break;
       }
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      g_valid_compute_pso_encoder = encoder;
       if (g_nil_compute_pso_encoder == encoder)
         g_nil_compute_pso_encoder = nil;
       threadgroup_size.width = body->threadgroup_size.width;
