@@ -5616,6 +5616,10 @@ MTLD3D9Device::stretchRectImpl(
       src_swizzle = ssw;
   }
 
+  if (!m_pendingOps.empty())
+    FlushDrawBatch();
+  flushOpenWork();
+
   // Queue the blit(s) into the arrival-order op stream (no per-call flush).
   switch (plan.kind) {
   case dxmt::StretchRectKind::Copy: {
