@@ -1238,17 +1238,27 @@ MTLD3D9Device::drainPendingClear() {
       // GetRenderTargetView(srgb) the same way). Recall_sRGB_ForRenderTarget
       // returns the format unchanged when it has no sRGB pair, and strips the
       // X-format AlphaIsOne swizzle that would make the view sample-only.
-      auto effective_fmt = rt->metalPixelFormat();
-      if (srgb_write_pass)
-        effective_fmt = Recall_sRGB_ForRenderTarget(effective_fmt);
-      TextureViewKey rt_view = rt_tex->createView({
-          .format = effective_fmt,
-          .type = surface_view_type(rt_tex.ptr()),
-          .firstMiplevel = static_cast<uint16_t>(rt->mipLevel()),
-          .miplevelCount = 1,
-          .firstArraySlice = static_cast<uint16_t>(rt->arraySlice()),
-          .arraySize = 1,
-      });
+      TextureViewKey rt_view = rt_tex->fullView;
+      if (rt->mipLevel() == 0 && rt->arraySlice() == 0) {
+        if (srgb_write_pass) {
+          WMTPixelFormat base = rt_tex->pixelFormat();
+          WMTPixelFormat srgb = Recall_sRGB_ForRenderTarget(base);
+          if (srgb != base)
+            rt_view = rt_tex->checkViewUseFormat(rt_view, srgb);
+        }
+      } else {
+        auto effective_fmt = rt->metalPixelFormat();
+        if (srgb_write_pass)
+          effective_fmt = Recall_sRGB_ForRenderTarget(effective_fmt);
+        rt_view = rt_tex->createView({
+            .format = effective_fmt,
+            .type = surface_view_type(rt_tex.ptr()),
+            .firstMiplevel = static_cast<uint16_t>(rt->mipLevel()),
+            .miplevelCount = 1,
+            .firstArraySlice = static_cast<uint16_t>(rt->arraySlice()),
+            .arraySize = 1,
+        });
+      }
       WMTClearColor clear_color{pc.color[0], pc.color[1], pc.color[2], pc.color[3]};
       chunk->emitcc([rt_tex_cap = rt_tex, rt_view, clear_color](ArgumentEncodingContext &ctx) mutable {
         ctx.clearColor(std::move(rt_tex_cap), rt_view, 1, clear_color);
@@ -1416,8 +1426,11 @@ MTLD3D9Device::generateMipmaps(WMT::Texture texture, const Rc<dxmt::Texture> &al
   // standalone GenerateMipSubLevels call, which flushes any open batch first so
   // its regeneration lands after the draws already queued; Metal serialises the
   // chunks in submission order.
-  if (drain_pending_draws && !m_pendingOps.empty())
-    FlushDrawBatch();
+  if (drain_pending_draws) {
+    if (!m_pendingOps.empty())
+      FlushDrawBatch();
+    flushOpenWork();
+  }
 
   // Ride the arrival-order op stream rather than emitting the blit directly.
   // The mip-gen reads level 0, which a same-flush Unlock upload or StretchRect
@@ -8437,6 +8450,8 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
     rec.ds_w = d.Width;
     rec.ds_h = d.Height;
   }
+  DWORD t0_usage = 0;
+  uint32_t t0_pool = 0;
   if (MTLD3D9CommonTexture *t0 = m_textures[0].ptr()) {
     rec.tex0 = reinterpret_cast<uintptr_t>(t0);
     rec.tex0_format = static_cast<uint32_t>(t0->d3dFormat());
@@ -8449,13 +8464,15 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
         rec.tex0_format = static_cast<uint32_t>(desc.Format);
         rec.tex0_w = desc.Width;
         rec.tex0_h = desc.Height;
+        t0_usage = desc.Usage;
+        t0_pool = static_cast<uint32_t>(desc.Pool);
       }
     }
   }
 
   char line[640];
   dxmt::FormatD9DrawTrace(line, sizeof line, rec);
-  Logger::warn(str::format("[d9-draw-trace] ", line));
+  Logger::warn(str::format("[d9-draw-trace] ", line, " t0u=", t0_usage, " t0p=", t0_pool, " tf=", m_renderStates[D3DRS_TEXTUREFACTOR]));
   m_drawTrace.ConsumeDraw();
 #endif
 }
