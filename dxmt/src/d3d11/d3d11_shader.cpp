@@ -153,6 +153,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
+  if (variant.paired_vs)
+    h.update(variant.paired_vs->sha1());
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
@@ -164,6 +166,19 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
+
+    SM50_SHADER_PSO_VERTEX_INTERFACE_DATA vs_iface{};
+    if (variant.paired_vs) {
+      uint32_t vs_size = 0;
+      const void *vs_bc = variant.paired_vs->vertex_bytecode(&vs_size);
+      if (vs_bc && vs_size) {
+        vs_iface.type = SM50_SHADER_PSO_VERTEX_INTERFACE;
+        vs_iface.next = common;
+        vs_iface.vertex_bytecode = vs_bc;
+        vs_iface.vertex_bytecode_size = vs_size;
+        data.next = &vs_iface;
+      }
+    }
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

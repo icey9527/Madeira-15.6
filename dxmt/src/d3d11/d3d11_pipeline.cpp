@@ -6,6 +6,7 @@
 #include "log/log.hpp"
 #include "util_futex.hpp"
 #include <atomic>
+#include <cstring>
 
 namespace dxmt {
 
@@ -19,7 +20,12 @@ public:
         topology_class(pDesc->TopologyClass), device_(pDevice),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
-        SampleCount(pDesc->SampleCount) {
+        SampleCount(pDesc->SampleCount),
+        vs_shader_(pDesc->VertexShader),
+        ps_shader_(pDesc->PixelShader),
+        sample_mask_(pDesc->SampleMask),
+        dual_source_blending_(pDesc->BlendState && pDesc->BlendState->IsDualSourceBlending()),
+        disable_depth_output_(depth_stencil_format == WMTPixelFormatInvalid) {
     vs_id_ = pDesc->VertexShader->sha1().string();
     ps_id_ = pDesc->PixelShader ? pDesc->PixelShader->sha1().string() : "none";
     uint32_t unorm_output_reg_mask = 0;
@@ -27,6 +33,7 @@ public:
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
       unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
+    unorm_output_reg_mask_ = unorm_output_reg_mask;
 
     if (pDesc->SOLayout) {
       VertexShader =
@@ -101,6 +108,24 @@ public:
 
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
+    if (state_ == nullptr && !retried_vs_iface_ && vs_shader_ && ps_shader_) {
+      const char *err_str = err ? err.description().getUTF8String() : nullptr;
+      if (err_str && std::strstr(err_str, "mismatching vertex shader output")) {
+        retried_vs_iface_ = true;
+        WARN("Retrying PSO (vs_", vs_id_, " ps_", ps_id_,
+             ") with SM50_SHADER_PSO_VERTEX_INTERFACE");
+        PixelShader = ps_shader_->get_shader(ShaderVariantPixel{
+            sample_mask_, dual_source_blending_, disable_depth_output_,
+            unorm_output_reg_mask_, vs_shader_});
+        if (!PixelShader->GetShader(&ps)) {
+          return PixelShader;
+        }
+        info.fragment_function = ps.Function;
+        err = nullptr;
+        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      }
+    }
+
     if (state_ == nullptr) {
       ERR("Failed to create PSO (vs_", vs_id_, " ps_", ps_id_,
           " nrtv=", num_rtvs, " rtv0=", (num_rtvs > 0 ? (int)rtv_formats[0] : 0),
@@ -138,6 +163,13 @@ private:
   UINT SampleCount;
   std::string vs_id_;
   std::string ps_id_;
+  ManagedShader vs_shader_;
+  ManagedShader ps_shader_;
+  UINT sample_mask_;
+  uint32_t unorm_output_reg_mask_;
+  bool dual_source_blending_;
+  bool disable_depth_output_;
+  bool retried_vs_iface_ = false;
 };
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>

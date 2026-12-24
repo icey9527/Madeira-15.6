@@ -144,6 +144,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
      * parse_mutex_ and keeps it. SM50Compile parses the program again for
      * every compile, so that first compile parses the bytecode twice. */
     std::vector<uint8_t> bytecode_;
+    std::vector<uint8_t> vs_bytecode_;
     dxmt::mutex parse_mutex_;
 
   public:
@@ -223,6 +224,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
+
+    void keep_vs_bytecode(const void *code, uint32_t len) {
+      std::lock_guard<dxmt::mutex> lock(parse_mutex_);
+      if (vs_bytecode_.empty() && code && len)
+        vs_bytecode_.assign((const uint8_t *)code, (const uint8_t *)code + len);
+    }
+
+    virtual const void *vertex_bytecode(uint32_t *size) override {
+      std::lock_guard<dxmt::mutex> lock(parse_mutex_);
+      if (size)
+        *size = (uint32_t)vs_bytecode_.size();
+      return vs_bytecode_.empty() ? nullptr : vs_bytecode_.data();
+    }
 
 #ifdef DXMT_DEBUG
     void *bytecode;
@@ -380,6 +394,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    managed_shader->keep_vs_bytecode(pBytecode, BytecodeLength);
     *ppShader =
         ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
     return S_OK;
