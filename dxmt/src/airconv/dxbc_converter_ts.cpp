@@ -8,6 +8,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/AtomicOrdering.h"
+#include <cstdlib>
 
 namespace dxmt::dxbc {
 
@@ -105,6 +106,19 @@ get_integer_factor(float factor, SM50ShaderInternal *pHullStage) {
   return integer_factor;
 }
 
+/* madeira [tess-limits]: three upstream DXMT fixes of Nov 25 2026 (3Shain/dxmt 8377538, 583210c, 5be53a7): the payload struct is
+ * packed as estimate_payload_size() counts it, the declared mesh workgroup maximum covers every patch of a group, and the quad
+ * domain's workload count is no longer too small. MADEIRA_DXMT_TESS_LIMITS=1 turns them on; dxmt_shader_cache.cpp keeps such
+ * shaders in their own cache file. */
+static bool
+madeira_tess_limits() {
+  static const bool on = [] {
+    const char *value = std::getenv("MADEIRA_DXMT_TESS_LIMITS");
+    return value && value[0] == '1' && !value[1];
+  }();
+  return on;
+}
+
 uint32_t
 get_max_potential_workload_count(uint32_t max_tess_factor, SM50ShaderInternal *pHullStage) {
 
@@ -115,6 +129,8 @@ get_max_potential_workload_count(uint32_t max_tess_factor, SM50ShaderInternal *p
   case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_TRI:
     return std::ceil((max_tess_factor - 1) / 4.0) * 3 + (max_tess_factor & 1);
   case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    if (madeira_tess_limits())
+      return max_tess_factor + ((max_tess_factor & 1) == 0);
     return std::ceil((max_tess_factor - 1) / 4.0) * 4 + (max_tess_factor & 1);
     ;
   }
@@ -263,7 +279,7 @@ convert_dxbc_vertex_hull_shader(
 
   uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage);
 
-  func_signature.UseMaxMeshWorkgroupSize(max_workload_count);
+  func_signature.UseMaxMeshWorkgroupSize(madeira_tess_limits() ? max_workload_count * patch_per_group : max_workload_count);
 
   constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
 
@@ -271,7 +287,7 @@ convert_dxbc_vertex_hull_shader(
       context,
       {hs_output_per_group_type, hs_pcout_per_group_scaler_type, types._int,
        llvm::ArrayType::get(types._int, max_workload_count * patch_per_group * size_workload_info / 4)},
-      "payload"
+      "payload", madeira_tess_limits()
   );
   uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
 
@@ -782,7 +798,7 @@ convert_dxbc_tesselator_domain_shader(
       context,
       {hs_output_per_group_type, hs_pcout_per_group_scaler_type, types._int,
        llvm::ArrayType::get(types._int, max_workload_count * patch_per_group * size_workload_info / 4)},
-      "payload"
+      "payload", madeira_tess_limits()
   );
   uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
 
