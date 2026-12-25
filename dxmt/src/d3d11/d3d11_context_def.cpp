@@ -217,7 +217,10 @@ public:
           ret->second = {new_allocation.ptr(), id};
         }
         // collect allocated buffers and recycle them when the command list is released
-        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
+        /* Upstream 70371ad8 (0054-dxmt-deferred-map): mark the newest deferred
+         * Map(DISCARD) linear-texture allocation as latest so it is not reused
+         * while still bound after the command list executes. */
+        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, true});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
         });
