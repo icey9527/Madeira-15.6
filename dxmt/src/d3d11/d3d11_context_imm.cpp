@@ -1,3 +1,4 @@
+#include <atomic>
 #include "config/config.hpp"
 #include "util_env.hpp"
 #include "d3d11_fence.hpp"
@@ -353,6 +354,9 @@ public:
       BlitObject texture(device, pResource);
       UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
                     dynamic->buffer, row_pitch, depth_pitch);
+    }
+    if (GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
+      std::atomic_thread_fence(std::memory_order_release);
     }
   }
 
