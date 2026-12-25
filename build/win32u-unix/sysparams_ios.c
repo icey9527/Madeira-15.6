@@ -4353,9 +4353,47 @@ static BOOL ios_mode_at_index( UINT index, int *w, int *h )
     return FALSE;
 }
 
+/* report-hz. From the BCD fork by thebcd69 (build/win32u-unix/sysparams_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * Hollow Knight: Silksong follows the refresh rate the monitor reports, and the virtual monitor always reported 60 Hz, also
+ * with the FPS limit off on a 120 Hz screen. env.MADEIRA_REPORT_HZ = 1 (off without it) reports the rate the session holds
+ * the panel at (MADEIRA_SESSION_HZ, which the app sets before Wine starts: the panel's maximum for MAX, uncapped and the 40
+ * cap, 60 for the 60 and 30 caps); the mode list then has every size at 60 Hz and at that rate, 60 Hz first. Read once. */
+static int ios_report_hz(void)
+{
+    static int hz = -1;
+    if (hz < 0)
+    {
+        const char *on = getenv( "MADEIRA_REPORT_HZ" ), *held = getenv( "MADEIRA_SESSION_HZ" );
+        int v = held ? atoi( held ) : 0;
+        hz = (on && !strcmp( on, "1" ) && v > 60 && v <= 240) ? v : 60;
+        if (hz != 60)
+            dprintf( 2, "[vmode] report-hz rev=1: the virtual monitor reports %d Hz (and 60 Hz) to Windows programs (MADEIRA_REPORT_HZ=0 reports 60 Hz only)\n", hz );
+    }
+    return hz;
+}
+
+/* session-modes. From BCD 0.1.1024 sysparams_ios.c, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in
+ * LICENSE-BCD.md; modified for Madeira 2026-12-24. Windows keeps two screen sizes: the one in use and the saved one
+ * (CDS_UPDATEREGISTRY), which ChangeDisplaySettings(NULL) returns to. Here both always read as the one in use, and a return
+ * went to the size the session started at. With env.MADEIRA_SESSION_MODES = 1 a saved size is remembered until the app
+ * closes. Unset or 0: as before. */
+static ULONGLONG ios_saved_mode;   /* width << 32 | height, 0: nothing saved */
+static BOOL ios_session_modes_on(void)
+{
+    const char *e = getenv( "MADEIRA_SESSION_MODES" );
+    return e && e[0] == '1' && !e[1];
+}
+static void ios_saved_mode_size( int *w, int *h )
+{
+    ULONGLONG mode = __atomic_load_n( &ios_saved_mode, __ATOMIC_ACQUIRE );
+    *w = mode ? (int)(mode >> 32) : ios_screen_def_w;
+    *h = mode ? (int)(unsigned int)mode : ios_screen_def_h;
+}
+
 static BOOL ios_virtual_enum_display_settings( DWORD index, DEVMODEW *devmode, DWORD flags )
 {
-    int sw, sh;
+    DWORD freq = 60;
+    int sw, sh, hz = ios_report_hz();
 
     ios_screen_size( &sw, &sh );
 
@@ -4363,13 +4401,14 @@ static BOOL ios_virtual_enum_display_settings( DWORD index, DEVMODEW *devmode, D
                         DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;
     devmode->dmDisplayOrientation = DMDO_DEFAULT;
     devmode->dmBitsPerPel = 32;
-    devmode->dmDisplayFrequency = 60;
+    devmode->dmDisplayFrequency = hz;   /* 60 unless env.MADEIRA_REPORT_HZ = 1 */
     devmode->dmDisplayFlags = 0;
     devmode->dmPosition.x = 0;
     devmode->dmPosition.y = 0;
 
     if (index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS)
     {
+        if (index == ENUM_REGISTRY_SETTINGS && ios_session_modes_on()) ios_saved_mode_size( &sw, &sh );
         devmode->dmPelsWidth = sw;
         devmode->dmPelsHeight = sh;
         {
@@ -4385,6 +4424,12 @@ static BOOL ios_virtual_enum_display_settings( DWORD index, DEVMODEW *devmode, D
     {
         int mw, mh;
 
+        if (hz > 60)
+        {
+            /* report-hz: every size twice, 60 Hz first */
+            if (index & 1) freq = hz;
+            index /= 2;
+        }
         if (!ios_mode_at_index( index, &mw, &mh ))
         {
             RtlSetLastWin32Error( ERROR_NO_MORE_FILES );
@@ -4392,6 +4437,7 @@ static BOOL ios_virtual_enum_display_settings( DWORD index, DEVMODEW *devmode, D
         }
         devmode->dmPelsWidth = mw;
         devmode->dmPelsHeight = mh;
+        devmode->dmDisplayFrequency = freq;
     }
     return TRUE;
 }
@@ -4579,6 +4625,11 @@ static LONG ios_virtual_change_display_settings( UNICODE_STRING *devname, const 
         want_h = ios_screen_def_h;
         apply = !(flags & (CDS_TEST | CDS_NORESET));
         why = "restoring the session default";
+        if (ios_session_modes_on())
+        {
+            ios_saved_mode_size( &want_w, &want_h );
+            why = "restoring the saved mode (MADEIRA_SESSION_MODES)";
+        }
     }
     else if ((devmode->dmFields & size_fields) == size_fields)
     {
@@ -4609,6 +4660,16 @@ static LONG ios_virtual_change_display_settings( UNICODE_STRING *devname, const 
         {
             apply = !(flags & (CDS_TEST | CDS_NORESET));
             why = apply ? "mode accepted" : "mode supported (test/noreset)";
+            if ((flags & CDS_UPDATEREGISTRY) && !(flags & CDS_TEST))
+            {
+                BOOL save = ios_session_modes_on() && ios_virtual_mode_set_enabled();
+
+                if (save)
+                    __atomic_store_n( &ios_saved_mode, (ULONGLONG)(unsigned int)want_w << 32 | (unsigned int)want_h,
+                                      __ATOMIC_RELEASE );
+                dprintf( STDERR_FILENO, "[session-modes] the program saves %dx%d as its screen size%s\n", want_w, want_h,
+                         save ? "" : ", not kept (env.MADEIRA_SESSION_MODES = 1 keeps it)" );
+            }
         }
     }
 
