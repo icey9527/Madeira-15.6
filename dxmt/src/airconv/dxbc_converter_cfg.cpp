@@ -315,9 +315,11 @@ read_control_flow(
       auto if_true = fresh_bb("if_true");
       auto after_callc = fresh_bb("after_callc");
       bb_current->target = BasicBlockConditionalBranch{readCondition(Inst, 0, phase), if_true, after_callc};
-      call_targets.push_back({bb_current, &std::get<BasicBlockCall>(bb_current->target)});
       auto func_id = Inst.m_Operands[1].m_Index[0].m_RegIndex;
       if_true->target = BasicBlockCall{func_id, after_callc};
+      /* madeira [shader-fixes]: the call is if_true's; bb_current ends in the branch, and asking it for a call threw
+       * std::bad_variant_access, which ended the game. */
+      call_targets.push_back({if_true, &std::get<BasicBlockCall>(if_true->target)});
       bb_current = after_callc;
       break;
     }
