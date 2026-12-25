@@ -10,6 +10,7 @@ since it is for internal use only
 #include "config/config.hpp"   /* ml869 */
 #include <deque>   /* ml1256 */
 #include <string>
+#include <cmath>
 #include "d3d11_annotation.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -3088,6 +3089,19 @@ public:
       state_.Rasterizer.viewports[i] = pViewports[i];
     }
     dirty_state.set(DirtyState::Viewport);
+    if (unlikely(uav_only_width_) && UAVOnlySizeFix()) {
+      uint32_t width, height;
+      GetUAVOnlySize(width, height);
+      if (width > uav_only_width_ || height > uav_only_height_) {
+        // the pass is too small for these viewports: the next draw starts another one
+        uav_only_width_ = uav_only_height_ = 0;
+        if (cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+            cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+          InvalidateCurrentPass(true);
+      }
+    }
     IMTLD3D11RasterizerState *current_rs =
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
     if (!current_rs->IsScissorEnabled()) {
@@ -5003,6 +5017,32 @@ public:
     });
   }
 
+  /* madeira [uav-only-size]: a pass with only UAVs bound has no texture to take its size from. It must reach the far edge of
+   * every viewport, and a pass that is open must end when a viewport no longer fits.
+   * env.MADEIRA_DXMT_UAV_ONLY_SIZE = 0: the first viewport's width and height at the start of the pass, as before. */
+  uint32_t uav_only_width_ = 0;
+  uint32_t uav_only_height_ = 0;
+
+  static bool
+  UAVOnlySizeFix() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_UAV_ONLY_SIZE") != "0";
+    return on;
+  }
+
+  void
+  GetUAVOnlySize(uint32_t &width, uint32_t &height) {
+    float right = 0.0f, bottom = 0.0f;
+    for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+      auto &viewport = state_.Rasterizer.viewports[i];
+      if (!(viewport.Width > 0.0f && viewport.Height > 0.0f))
+        continue;
+      right = std::max(right, viewport.TopLeftX + viewport.Width);
+      bottom = std::max(bottom, viewport.TopLeftY + viewport.Height);
+    }
+    width = (uint32_t)std::ceil(std::min(right, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+    height = (uint32_t)std::ceil(std::min(bottom, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+  }
+
   /**
   Switch to render encoder and set all states (expect for pipeline state)
   */
@@ -5098,6 +5138,8 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = viewport.Width;
         render_target_height = viewport.Height;
+        if (UAVOnlySizeFix())
+          GetUAVOnlySize(render_target_width, render_target_height);
         uav_only_sample_count = state->UAVOnlySampleCount();
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
@@ -5105,6 +5147,8 @@ public:
         }
         uav_only = true;
       }
+      uav_only_width_ = uav_only ? render_target_width : 0;
+      uav_only_height_ = uav_only ? render_target_height : 0;
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
@@ -5523,6 +5567,10 @@ public:
       auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
                                       ? (UINT)state_.Rasterizer.viewports[0].Height
                                       : state_.OutputMerger.RenderTargetHeight;
+      if (uav_only_width_ && UAVOnlySizeFix()) {
+        render_target_width = uav_only_width_;
+        render_target_height = uav_only_height_;
+      }
       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
         if (allow_scissor) {
