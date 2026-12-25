@@ -189,6 +189,10 @@ public:
    * correct. */
   uint32_t mipBias() const { return mip_bias_; }
   void setMipBias(uint32_t bias) { mip_bias_ = bias; }
+  /* MADEIRA (dxmt-bc-astc): this BC texture is stored as ASTC 4x4, not RGBA8, on a
+   * GPU without BC. pixelFormat() stays the BC format, as it does for RGBA8. */
+  bool astcStorage() const { return astc_storage_; }
+  void setAstcStorage(bool on) { astc_storage_ = on; }
   bool isNV12() const { return is_nv12_; }
   void setNV12(bool nv12) { is_nv12_ = nv12; }
   /* ml1252: PHYSICAL levels a mipClampBC copy could not fill (its source level
@@ -314,6 +318,7 @@ private:
   WMTTextureInfo info_;
   bool is_nv12_ = false;
   uint32_t mip_bias_ = 0;          /* ml745, see mipBias() */
+  bool astc_storage_ = false;      /* dxmt-bc-astc, see astcStorage() */
   std::atomic<uint32_t> lost_levels_{0}; /* ml1252, see lostLevels() */
   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */
   unsigned bytes_per_image_ = 0;

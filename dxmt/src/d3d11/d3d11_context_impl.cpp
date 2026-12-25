@@ -3982,6 +3982,16 @@ public:
     return CopyTextureBitcast(std::move(cmd));
   }
 
+  /* MADEIRA (dxmt-bc-astc): copies that would need the BC bytes of a texture whose
+   * storage is ASTC. The RGBA8 storage has no BC bytes either; say so and skip. */
+  static void
+  AstcCopySkipped(const char *what) {
+    static std::atomic<uint32_t> n{0};
+    const uint32_t i = n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (i <= 4 || (i & 1023) == 0)
+      ERR("[bc-astc] copy skipped #", i, ": ", what, " (off: env.MADEIRA_DXMT_BC_ASTC = 0)");
+  }
+
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
@@ -4040,6 +4050,8 @@ public:
         });
         promote_flush = true;
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("readback");
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
@@ -4139,8 +4151,10 @@ public:
             return;
           }
           const uint32_t tsz = bc_decode_texel_size(bc_kind);
-          const size_t dec_pitch = (size_t)cmd.SrcSize.width * tsz;
-          const size_t dec_slice = dec_pitch * cmd.SrcSize.height;
+          const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+          const size_t dec_pitch =
+              astc ? (size_t)((cmd.SrcSize.width + 3) / 4) * 16 : (size_t)cmd.SrcSize.width * tsz;
+          const size_t dec_slice = dec_pitch * (astc ? (cmd.SrcSize.height + 3) / 4 : cmd.SrcSize.height);
           std::unique_ptr<uint8_t[]> dec(new (std::nothrow) uint8_t[dec_slice]);
           if (!dec) {
             g_cp_bc_stg_fail.fetch_add(1, std::memory_order_relaxed);
@@ -4150,8 +4164,9 @@ public:
           const size_t src_off = (size_t)cmd.SrcOrigin.z * staging_src->bytesPerImage +
                                  ((size_t)cmd.SrcOrigin.y >> 2) * staging_src->bytesPerRow +
                                  ((size_t)cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
-          bc_decode_image((const uint8_t *)base + src_off, staging_src->bytesPerRow,
-                          dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)base + src_off, staging_src->bytesPerRow,
+              dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
 
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
           auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);
@@ -4222,6 +4237,8 @@ public:
           }
         });
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage() != dst->astcStorage())
+          return AstcCopySkipped("copy with an RGBA8-stored texture");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4313,6 +4330,8 @@ public:
         // copy from staging to default
         UNIMPLEMENTED("copy from compressed staging to default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("BC blocks read as another format");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4673,8 +4692,11 @@ public:
           !device->GetMTLDevice().supportsBCTextureCompression() &&
           cmd.DstSize.width && cmd.DstSize.height) {
         const uint32_t tsz = bc_decode_texel_size(bc_kind);
-        const size_t dec_pitch = (size_t)cmd.DstSize.width * tsz;
-        const size_t dec_slice = dec_pitch * cmd.DstSize.height;
+        const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+        const uint32_t dec_rows = astc ? (cmd.DstSize.height + 3) / 4 : cmd.DstSize.height;
+        const size_t dec_pitch =
+            astc ? (size_t)((cmd.DstSize.width + 3) / 4) * 16 : (size_t)cmd.DstSize.width * tsz;
+        const size_t dec_slice = dec_pitch * dec_rows;
         bc_decoded.reset(new (std::nothrow) uint8_t[dec_slice]);
         if (!bc_decoded) {
           /* ml744: FAIL SAFE. Falling through here would upload the raw block
@@ -4689,14 +4711,15 @@ public:
         }
         {
           PerfTimer _t{g_perf.decode_ns};   /* ml1254 */
-          bc_decode_image((const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
-                          cmd.DstSize.width, cmd.DstSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
+              cmd.DstSize.width, cmd.DstSize.height, bc_kind);
         }
         pSrcData = bc_decoded.get();
         SrcRowPitch = (UINT)dec_pitch;
         SrcDepthPitch = (UINT)dec_slice;
         cmd.EffectiveBytesPerRow = (uint32_t)dec_pitch;
-        cmd.EffectiveRows = cmd.DstSize.height;
+        cmd.EffectiveRows = dec_rows;
         g_bc_stream_ok[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;

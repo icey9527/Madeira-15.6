@@ -256,6 +256,8 @@ mem_census_texel_bytes(enum WMTPixelFormat f) {
     return 8;
   case WMTPixelFormatRGBA32Float: case WMTPixelFormatRGBA32Uint: case WMTPixelFormatRGBA32Sint:
     return 16;
+  case WMTPixelFormatASTC_4x4_LDR: case WMTPixelFormatASTC_4x4_sRGB:
+    return 1;   /* dxmt-bc-astc: 16 bytes per 4x4 block */
   default:
     return 4;   /* RGBA8/BGRA8/BC1/BC2/BC3/BC7-as-RGBA8/depth32/etc. */
   }

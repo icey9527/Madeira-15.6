@@ -163,6 +163,12 @@ int bc_decode_kind(enum WMTPixelFormat f);
 uint32_t bc_decode_texel_size(int kind);
 void bc_decode_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
                      uint32_t height, int kind);
+/* MADEIRA (dxmt-bc-astc, upstream 049b03b1/0034): re-encode a BC1/BC2/BC3/BC7
+ * image (kinds 1 2 3 7) as tightly packed ASTC 4x4 blocks (16 bytes each). */
+void bc_to_astc_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
+                      uint32_t height, int kind);
+/* env.MADEIRA_DXMT_BC_ASTC = 1 (default 0): opt-in switch. */
+bool bc_astc_requested();
 /* ml1256: decode AND 2x2 box-filter in one pass -- each 4x4 block becomes 2x2
  * texels of a tightly packed (width/2) x (height/2) image. width and height
  * must be multiples of 4. Rounding matches the lost-level refill filter:

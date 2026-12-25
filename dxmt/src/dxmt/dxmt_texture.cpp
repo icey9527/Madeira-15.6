@@ -20,6 +20,30 @@ TextureView::decRef() {
     delete this;
 };
 
+/* MADEIRA (dxmt-bc-astc): the Metal format of a BC format stored as ASTC 4x4.
+ * Swizzle bits (WMTPixelFormatCustomSwizzle) are kept. */
+static WMTPixelFormat
+AstcStorageFormat(WMTPixelFormat format) {
+  WMTPixelFormat astc;
+  switch (ORIGINAL_FORMAT(format)) {
+  case WMTPixelFormatBC1_RGBA:
+  case WMTPixelFormatBC2_RGBA:
+  case WMTPixelFormatBC3_RGBA:
+  case WMTPixelFormatBC7_RGBAUnorm:
+    astc = WMTPixelFormatASTC_4x4_LDR;
+    break;
+  case WMTPixelFormatBC1_RGBA_sRGB:
+  case WMTPixelFormatBC2_RGBA_sRGB:
+  case WMTPixelFormatBC3_RGBA_sRGB:
+  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
+    astc = WMTPixelFormatASTC_4x4_sRGB;
+    break;
+  default:
+    return format;
+  }
+  return (WMTPixelFormat)((unsigned)astc | ((unsigned)format & (unsigned)WMTPixelFormatCustomSwizzle));
+}
+
 TextureView::TextureView(TextureAllocation *allocation) :
     texture(allocation->texture()),
     gpuResourceID(allocation->gpuResourceID),
@@ -33,7 +57,8 @@ TextureView::TextureView(TextureAllocation *allocation, TextureViewKey key, Text
   auto parent = allocation->texture(descriptor.plane);
   assert(parent);
   texture = parent.newTextureView(
-      descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
+      allocation->descriptor->astcStorage() ? AstcStorageFormat(descriptor.format) : descriptor.format,
+      descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize, descriptor.swizzle, gpuResourceID
   );
 }
@@ -196,6 +221,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     mem_census_add(MEMOWN_TEX_LINEAR, ta->census_bytes_);
     return ta;
   }
+  if (astc_storage_)
+    info.pixel_format = AstcStorageFormat(info.pixel_format);   /* dxmt-bc-astc */
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
   ta->census_owner_ = MEMOWN_TEX_PRIVATE;                  /* ml677 */
