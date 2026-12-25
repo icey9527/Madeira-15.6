@@ -49,6 +49,33 @@ dynKeepFor(uint64_t length) {
   return (uint32_t)std::max<uint64_t>(k, 64);
 }
 
+/* MADEIRA (dyn-keep-mb): env.MADEIRA_DXMT_DYN_KEEP_MB = <MiB>, default unset/0 = off.
+ *
+ * Both modes above keep at least 64 retired names per dynamic buffer, whatever its
+ * size. For a big dynamic vertex buffer that is a lot of memory (especially on a
+ * 32-bit guest where every CpuPlaced name lives inside the 4 GB guest window).
+ *
+ * On, a buffer keeps at most max(2, <MiB>*1MiB / length) GPU-complete retired names
+ * when that is fewer than the mode above would keep. Only entries the GPU has
+ * finished with are ever released (same rule as the trims above), so this can only
+ * cost reuse hits (more fresh allocations), never correctness. */
+static uint32_t
+dynKeepCapFor(uint64_t length) {
+  static const uint64_t cap_bytes = [] {
+    const std::string v = env::getEnvVar("MADEIRA_DXMT_DYN_KEEP_MB");
+    long mb = v.empty() ? 0 : std::strtol(v.c_str(), nullptr, 0);
+    if (mb < 0) mb = 0;
+    if (mb)
+      ERR("[dyn-keep-mb] MADEIRA_DXMT_DYN_KEEP_MB=", mb,
+          " (retired names of a big dynamic buffer capped by bytes; off: env.MADEIRA_DXMT_DYN_KEEP_MB = 0)");
+    return (uint64_t)mb << 20;
+  }();
+  if (!cap_bytes || !length)
+    return 0;
+  uint64_t k = cap_bytes / length;
+  return (uint32_t)std::max<uint64_t>(std::min<uint64_t>(k, 65536), 2);
+}
+
 DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) :
     buffer(buffer),
     flags_(flags),
@@ -107,7 +134,12 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, bool *out_minted_fresh) {
    *
    * The walk and the trim now run for EVERY instance; only the statistics are
    * gated. Behaviour must never depend on diagnostic capacity. */
-  if (const uint32_t keep = dynKeepFor(buffer ? buffer->length() : 0)) {
+  const uint64_t dyn_length = buffer ? buffer->length() : 0;
+  const uint32_t keep_cap = dynKeepCapFor(dyn_length);   /* dyn-keep-mb, 0 = off */
+  uint32_t keep_mode = dynKeepFor(dyn_length);
+  if (keep_cap && keep_mode > keep_cap)
+    keep_mode = keep_cap;
+  if (const uint32_t keep = keep_mode) {
     /* DXMT_DYN_KEEP: fifo is in non-decreasing will_free_at order, so
      * dropping from the front while the front is GPU-complete never touches a fenced
      * entry; O(dropped), no walk. */
@@ -167,8 +199,10 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, bool *out_minted_fresh) {
       const uint64_t entry_bytes = std::max<uint64_t>(fifo.front().allocation->census_bytes_, 256);
       DYN_KEEP_ELIGIBLE = (unsigned)std::clamp<uint64_t>((8ull << 20) / entry_bytes, 64, 4096);
     }
-    if (en > DYN_KEEP_ELIGIBLE) {
-      uint64_t drop = en - DYN_KEEP_ELIGIBLE, freed = 0, freed_n = 0;
+    const uint64_t keep_eligible =
+        keep_cap && keep_cap < DYN_KEEP_ELIGIBLE ? keep_cap : DYN_KEEP_ELIGIBLE;   /* dyn-keep-mb */
+    if (en > keep_eligible) {
+      uint64_t drop = en - keep_eligible, freed = 0, freed_n = 0;
       while (drop && !fifo.empty()) {
         const QueueEntry &f = fifo.front();
         if (f.will_free_at > coherent_seq_id) break;   /* never touch fenced */
