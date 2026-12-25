@@ -105,17 +105,34 @@ public:
     descFs.Windowed = pDesc->Windowed;
 
     IDXGISwapChain1 *swapChain = nullptr;
-    HRESULT hr = CreateSwapChainForHwnd(pDevice, pDesc->OutputWindow, &desc,
-                                        &descFs, nullptr, &swapChain);
+    // hook-once, see CreateSwapChainBase.
+    HRESULT hr = HookOnce() ? CreateSwapChainBase(pDevice, pDesc->OutputWindow, &desc, &descFs, nullptr, &swapChain)
+                            : CreateSwapChainForHwnd(pDevice, pDesc->OutputWindow, &desc, &descFs, nullptr, &swapChain);
 
     *ppSwapChain = swapChain;
     return hr;
+  }
+
+  // From DXMT ca4f7fb (Feifan He): a method that can be hooked must not call another one that can.
+  // MADEIRA_DXMT_HOOK_ONCE=0 is the old way.
+  static bool HookOnce() {
+    char v[4] = {};
+    static const bool on = GetEnvironmentVariableA("MADEIRA_DXMT_HOOK_ONCE", v, sizeof v) != 1 || v[0] != '0';
+    return on;
   }
 
   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(
       IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) override {
+    return CreateSwapChainBase(pDevice, hWnd, pDesc, pFullscreenDesc,
+                               pRestrictToOutput, ppSwapChain);
+  }
+
+  HRESULT CreateSwapChainBase(
+      IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+      IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) {
     InitReturnPtr(ppSwapChain);
 
     if (!ppSwapChain || !pDesc || !hWnd || !pDevice)

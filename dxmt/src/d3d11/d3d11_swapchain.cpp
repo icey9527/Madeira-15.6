@@ -200,7 +200,7 @@ public:
     if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
       backbuffer_desc_.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 
-    init_hr_ = ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    init_hr_ = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
     if (FAILED(init_hr_)) {
       ERR("MTLD3D11SwapChain: initial ResizeBuffers failed hr=", (uint32_t)init_hr_);
       return;
@@ -253,7 +253,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present(UINT sync_interval, UINT flags) final {
-    return Present1(sync_interval, flags, nullptr);
+    // hook-once: an overlay or mod that hooks both Present and Present1 must see one of them per frame.
+    return HookOnce() ? PresentBase(sync_interval, flags, nullptr) : Present1(sync_interval, flags, nullptr);
   };
 
   HRESULT
@@ -500,10 +501,23 @@ public:
     return S_OK;
   };
 
+  // From DXMT ca4f7fb (Feifan He): a method that can be hooked must not call another one that can.
+  // MADEIRA_DXMT_HOOK_ONCE=0 is the old way.
+  static bool
+  HookOnce() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_HOOK_ONCE") != "0";
+    return on;
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+    return ResizeBuffersBase(BufferCount, Width, Height, Format, flags);
+  }
+
+  HRESULT
+  ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
     // 0 表示沿用原数量。仅为 blt SEQUENTIAL 补独立缓冲，其他模式保持原路径。
     if (BufferCount > 16)
       return DXGI_ERROR_INVALID_CALL;
@@ -805,6 +819,11 @@ public:
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
            const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    return PresentBase(SyncInterval, PresentFlags, pPresentParameters);
+  }
+
+  HRESULT
+  PresentBase(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -1177,7 +1196,8 @@ public:
                          const UINT *pCreationNodeMask,
                          IUnknown *const *ppPresentQueue) override {
     WARN("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
-    return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    return HookOnce() ? ResizeBuffersBase(BufferCount, Width, Height, Format, SwapChainFlags)
+                      : ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
   }
 
   HRESULT STDMETHODCALLTYPE
