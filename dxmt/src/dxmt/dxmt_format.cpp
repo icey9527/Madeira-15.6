@@ -188,8 +188,10 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     }
     // Apple 8: M2
 
-    APPEND_CAP(WMTPixelFormatRG32Uint, FormatCapability::Atomic)
-    APPEND_CAP(WMTPixelFormatRG32Sint, FormatCapability::Atomic)
+    if (RG32AtomicSupported(device)) {   /* dxmt-rg32-atomic-apple9 */
+      APPEND_CAP(WMTPixelFormatRG32Uint, FormatCapability::Atomic)
+      APPEND_CAP(WMTPixelFormatRG32Sint, FormatCapability::Atomic)
+    }
 
     APPEND_CAP(WMTPixelFormatDepth16Unorm, FormatCapability::Sparse)
     APPEND_CAP(WMTPixelFormatStencil8, FormatCapability::Sparse)
@@ -327,6 +329,19 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     throw MTLD3DError("Invalid MTLDevice");
   }
 };
+
+bool
+RG32AtomicSupported(WMT::Device device) {   /* dxmt-rg32-atomic-apple9 */
+  static const bool apple9_rule = [] {
+    const bool on = env::getEnvVar("MADEIRA_DXMT_RG32_APPLE9") == "1";
+    if (on)
+      Logger::warn("[dxmt-rg32-apple9] on: RG32 64-bit texture atomics need Apple9");
+    return on;
+  }();
+  if (!apple9_rule)
+    return device.supportsFamily(WMTGPUFamilyApple8);
+  return device.supportsFamily(WMTGPUFamilyApple9);
+}
 
 WMTPixelFormat
 Forget_sRGB(WMTPixelFormat format) {

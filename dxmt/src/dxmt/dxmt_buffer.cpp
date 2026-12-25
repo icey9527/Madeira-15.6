@@ -116,7 +116,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
        ( allocation->flags().test(BufferAllocationFlag::GpuManaged) ||  allocation->flags().test(BufferAllocationFlag::GpuPrivate))) {
       usage |= WMTTextureUsageShaderWrite;
       if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
-          (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {
+          (format == WMTPixelFormatRG32Uint && RG32AtomicSupported(device_)) /* dxmt-rg32-atomic-apple9 */) {
         usage |= WMTTextureUsageShaderAtomic;
       }
     }

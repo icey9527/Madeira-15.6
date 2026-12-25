@@ -26,6 +26,13 @@ public:
   void Inspect(WMT::Device device);
 };
 
+/* dxmt-rg32-atomic-apple9 (Madeira): may RG32Uint/RG32Sint textures carry 64-bit
+ * atomic usage? Upstream asks for Apple8. On iOS, A15/A16 (Apple8) GPUs lack
+ * 64-bit texture atomics (Godot/Redot gate them on Apple9, or Apple8 on Mac only).
+ * Opt-in: env MADEIRA_DXMT_RG32_APPLE9=1 asks for Apple9 instead. Unset or 0 =
+ * upstream behaviour. Idea from VertXcorporation's 2-byte DXMT patch (Dec 2026). */
+bool RG32AtomicSupported(WMT::Device device);
+
 WMTPixelFormat Forget_sRGB(WMTPixelFormat format);
 WMTPixelFormat Recall_sRGB(WMTPixelFormat format);
 

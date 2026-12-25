@@ -397,7 +397,7 @@ CreateMTLTextureDescriptorInternal(
       if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
           metal_format.PixelFormat == WMTPixelFormatR32Sint ||
           (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
-           pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
+           RG32AtomicSupported(pDevice->GetMTLDevice()))) {   /* dxmt-rg32-atomic-apple9 */
         metal_usage |= WMTTextureUsageShaderAtomic;
       }
     }
