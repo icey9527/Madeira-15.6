@@ -778,8 +778,8 @@ ResourceInitializer::initWithData(
     flushInternal();
   INIT_RETRY {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (bytes_per_row_increment != bytes_per_row_needed) {
@@ -968,15 +968,8 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
-    if (zero_buffer_size_) {
-      flushInternal(); // keep a reference of old zero buffer
-      zero_buffer_size_ = 0;
-      return {};
-    }
-
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
+    if (!idle() && zero_buffer_size_) {
+      flushInternal(); // commit prior commands referencing old zero_buffer_
     }
 
     /* MADEIRA (ml1490): with DXMT_ZERO_BUFFER_POW2, grow to the next power of
@@ -1008,8 +1001,22 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     if (zero_buffer_census_)
       mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
     zero_buffer_ = device_.newBuffer(buffer_info);
+    if (!zero_buffer_) {
+      zero_buffer_census_ = 0;
+      zero_buffer_size_ = 0;
+      return {};
+    }
     mem_census_add(MEMOWN_INIT_UPLOAD, buffer_info.length);  /* ml677 */
     zero_buffer_census_ = buffer_info.length;
+    zero_buffer_size_ = 0;
+
+    wmtcmd_blit_fillbuffer *fill = nullptr;
+    if (!allocateBlit(&fill)) {
+      flushInternal();
+      if (!allocateBlit(&fill))
+        return {};
+    }
+
     zero_buffer_size_ = length;
 
     fill->type = WMTBlitCommandFillBuffer;

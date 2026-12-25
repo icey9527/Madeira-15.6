@@ -4,6 +4,7 @@
 #include "dxmt_context.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_texture.hpp"
+#include <cstring>
 
 namespace dxmt {
 
@@ -94,6 +95,7 @@ private:
   bool
   allocateBlit(T **p) {
     if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
+      std::memset(ptr, 0, sizeof(T));
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
       ptr->next.set(nullptr);
