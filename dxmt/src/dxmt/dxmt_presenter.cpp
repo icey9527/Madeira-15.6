@@ -80,6 +80,22 @@ Presenter::changeLayerProperties(
   should_invalidated |= sample_count_ != sample_count;
   sample_count_ = sample_count;
   layer_props_.pixel_format = madeira_layer_format(Forget_sRGB(format));
+  /* MADEIRA dxmt-layer-bgr10a2 (from Alloy by Flake, patches/dxmt-main/0012, GPL-3.0; credit FlakeIdea/alloy):
+   * a R10G10B10A2 back buffer (most Unreal Engine games) gets an RGB10A2Unorm layer. On macOS that layer is
+   * composited every frame; BGR10A2Unorm (same ten bits, other order) goes to the display directly. The present
+   * pass draws the back buffer into the layer, so only the layer's channel order changes. Whether iOS composites
+   * RGB10A2 layers too is UNPROVEN. Opt-in: env.MADEIRA_DXMT_LAYER_BGR10 = 1; unset or 0 = stock. */
+  {
+    static int on = -1;
+    if (on < 0) {
+      std::string v = env::getEnvVar("MADEIRA_DXMT_LAYER_BGR10");
+      on = (!v.empty() && v != "0") ? 1 : 0;
+      if (on)
+        WARN("[dxmt-layer-bgr10a2] on: RGB10A2 layers become BGR10A2");
+    }
+    if (on && layer_props_.pixel_format == WMTPixelFormatRGB10A2Unorm)
+      layer_props_.pixel_format = WMTPixelFormatBGR10A2Unorm;
+  }
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
