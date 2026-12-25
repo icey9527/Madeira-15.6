@@ -63,6 +63,7 @@ madeira_parse_cb_sizes(const void *pBytecode, uint32_t BytecodeLength, uint16_t 
 #endif
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
 #include <atomic>
 #include <vector>
@@ -132,6 +133,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     uint16_t cb_vec4_[14] = {}; /* madeira-bcd: short constant buffers */
 #endif
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+    dxmt::mutex variants_mutex_; /* Upstream 64751858/0069-dxmt-variant-lock */
     /* ml1222: the shader object SM50Initialize returns (SM50ShaderInternal)
      * lives in the host heap and, like this object, for the device's
      * lifetime: shaders_ never evicts. airconv no longer keeps its parsed
@@ -213,6 +215,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return arguments_info_buffer + reflection_.NumConstantBuffers;
     };
     virtual CompiledShader *get_shader(ShaderVariant variant) {
+      /* Upstream 64751858 (0069-dxmt-variant-lock): two deferred contexts may
+       * request variants of the same shader concurrently under different
+       * pipeline-map locks. env.MADEIRA_DXMT_VARIANT_LOCK = 0 disables. */
+      static const bool variant_lock = env::getEnvVar("MADEIRA_DXMT_VARIANT_LOCK") != "0";
+      std::unique_lock<dxmt::mutex> lock(variants_mutex_, std::defer_lock);
+      if (variant_lock)
+        lock.lock();
       auto c = variants.insert({variant, nullptr});
       if (c.second) {
         c.first->second = std::visit(
