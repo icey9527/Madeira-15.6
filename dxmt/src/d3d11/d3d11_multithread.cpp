@@ -31,6 +31,11 @@ void d3d11_device_mutex::lock() {
 void d3d11_device_mutex::unlock() noexcept {
   if (!protected_)
     return;
+  /* Upstream 64751858 (0062-dxmt-mt-unlock-owner): another thread may turn
+   * protection on between this thread's lock() and unlock(), leaving counter_
+   * at 0 so decrementing wraps to 0xffffffff and deadlocks future locks. */
+  if (unlikely(owner_.load(std::memory_order_relaxed) != dxmt::this_thread::get_id()))
+    return;
   counter_--;
   if (likely(counter_ == 0))
     owner_.store(0, std::memory_order_release);
