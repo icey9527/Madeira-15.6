@@ -3226,6 +3226,14 @@ MTLD3D9Device::CreateTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    /* Upstream 70371ad8 (0050-d3d9-autogen-mips): Levels 1 asks for the full
+     * generated mip chain just like 0 (skip depth and native-BC formats).
+     * env.MADEIRA_D3D9_AUTOGEN_FULL = 0 reverts to 1 level. */
+    static const bool autogen_full = env::getEnvVar("MADEIRA_D3D9_AUTOGEN_FULL") != "0";
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogen_full)
+      metal_levels = can_generate ? d3d9_full_mip_levels(Width, Height, 1) : 1;
   }
 
   // Packed-YUV SCRATCH texture: no Metal format, so there is no backing
@@ -3567,6 +3575,11 @@ MTLD3D9Device::CreateCubeTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    static const bool autogen_full = env::getEnvVar("MADEIRA_D3D9_AUTOGEN_FULL") != "0";
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogen_full)
+      metal_levels = can_generate ? d3d9_full_mip_levels(EdgeLength, EdgeLength, 1) : 1;
   }
 
   // Packed-YUV SCRATCH cube: no Metal format, so mirror-only (null
