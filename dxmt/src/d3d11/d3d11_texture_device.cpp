@@ -13,6 +13,7 @@
 #include "util_madeira_switch.hpp"
 #include "winemetal.h"
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 namespace dxmt {
@@ -590,14 +591,34 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
         !(finalDesc.MiscFlags & ~(UINT)(D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_RESOURCE_CLAMP));
     /* MADEIRA (dxmt-bc-astc, upstream 049b03b1/0034): a BC texture that is only
      * ever sampled is stored as ASTC 4x4 on a GPU without BC (default off,
-     * opt-in via env.MADEIRA_DXMT_BC_ASTC = 1). */
-    astc_storage = !cached_clamp && bc_astc_requested() && bc_astc_kind(info.pixel_format) &&
+     * opt-in via env.MADEIRA_DXMT_BC_ASTC = 1).
+     * MADEIRA (dxmt-astc-clamp, upstream c64a138c/0046): env.MADEIRA_DXMT_ASTC_CLAMP = N
+     * (0..4, default 0) drops up to N top levels of ASTC textures with initial data. */
+    static const uint32_t astc_clamp_cfg = [] {
+      const std::string v = env::getEnvVar("MADEIRA_DXMT_ASTC_CLAMP");
+      const uint32_t levels = (uint32_t)std::max(0, std::min(4, std::atoi(v.c_str())));
+      if (levels)
+        ERR("[astc-clamp] on: up to ", levels, " top levels dropped from textures stored as ASTC "
+            "(off: env.MADEIRA_DXMT_ASTC_CLAMP = 0)");
+      return levels;
+    }();
+    const uint32_t astc_clamp = pInitialData ? astc_clamp_cfg : 0;
+    astc_storage = (!cached_clamp || astc_clamp) && bc_astc_requested() && bc_astc_kind(info.pixel_format) &&
                    (finalDesc.Usage == D3D11_USAGE_DEFAULT || finalDesc.Usage == D3D11_USAGE_IMMUTABLE) &&
                    finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE && !finalDesc.CPUAccessFlags &&
                    finalDesc.SampleDesc.Count <= 1 && auto_misc_ok &&
                    !pDevice->GetMTLDevice().supportsBCTextureCompression();
     if (astc_storage) {
-      /* no clamp */
+      if (eligible && astc_clamp)
+        mip_bias = mip_clamp::AstcClampBias(astc_clamp, finalDesc.Width, finalDesc.Height, finalDesc.MipLevels);
+      if (mip_bias) {
+        static std::atomic<uint64_t> astc_n{0};
+        const uint64_t n = astc_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (mip_clamp::ShouldLogClamp(n))
+          ERR("[astc-clamp] #", n, " ", finalDesc.Width, "x", finalDesc.Height, " mips ", finalDesc.MipLevels,
+              " -> ", finalDesc.Width >> mip_bias, "x", finalDesc.Height >> mip_bias, " mips ",
+              finalDesc.MipLevels - mip_bias, " arr=", finalDesc.ArraySize);
+      }
     } else if (eligible && cached_clamp) {
       mip_bias = mip_clamp::ClampBias((uint32_t)cached_clamp, finalDesc.Width, finalDesc.Height,
                                       finalDesc.MipLevels, false);

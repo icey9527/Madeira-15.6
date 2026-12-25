@@ -4648,7 +4648,8 @@ public:
                                     ? bc_decode_kind(cmd.DstFormat.PixelFormat) : 0;
           const uint32_t lw = std::max(1u, (dst->width() << mip_bias) >> cmd.Dst.MipLevel);
           const uint32_t lh = std::max(1u, (dst->height() << mip_bias) >> cmd.Dst.MipLevel);
-          if (cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
+          /* dxmt-astc-clamp: the refill writes texels, an ASTC texture holds blocks. */
+          if (!dst->astcStorage() && cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
               cmd.DstSize.depth == 1 && cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 &&
               cmd.DstSize.width == lw && cmd.DstSize.height == lh &&
               !device->GetMTLDevice().supportsBCTextureCompression()) {
@@ -4833,7 +4834,8 @@ public:
 
       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
        * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
-      if (mip_bias && bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
+      if (mip_bias && bc_decoded && refill_full_level && !refill_dst->astcStorage() &&
+          ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
         PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
         RefillLostLevels(refill_dst, bc_decoded.get(), std::max(1u, refill_dst->width() >> refill_level),
                          std::max(1u, refill_dst->height() >> refill_level), bc_kind, refill_level + 1, refill_slice);

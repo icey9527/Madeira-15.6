@@ -40,6 +40,17 @@ inline uint32_t ClampBias(uint32_t requested, uint32_t width, uint32_t height, u
   return bias;
 }
 
+/* dxmt-astc-clamp: levels to drop from a texture stored as ASTC. At most
+ * `requested`, never so many that the longer side falls below kAstcMinDimension
+ * (icons and text keep their detail), and always a whole number of blocks. */
+constexpr uint32_t kAstcMinDimension = 256;
+inline uint32_t AstcClampBias(uint32_t requested, uint32_t width, uint32_t height, uint32_t mip_levels) {
+  const uint32_t longer = width > height ? width : height;
+  while (requested && (longer >> requested) < kAstcMinDimension)
+    requested--;
+  return ClampBias(requested, width, height, mip_levels, true);
+}
+
 inline bool AutoSizeEligible(uint32_t width, uint32_t height) {
   return width >= kAutoMinDimension || height >= kAutoMinDimension;
 }
