@@ -4021,7 +4021,15 @@ static int ios_iosb_guard_on( void )
 static int ios_iosb32_store_lands( unsigned long long addr, unsigned long long window )
 {
     if (addr + IOS_IOSB_GUARD_BYTES < addr) return 0;
-    if (window && addr >= window && addr - window < IOS_IOSB_GUARD_WINDOW) return 1;
+    if (window)
+    {
+        if (addr >= window && addr - window < IOS_IOSB_GUARD_WINDOW) return 1;
+        if (addr < IOS_IOSB_GUARD_FLOOR) return ios_iosb_probe_served_low( addr, IOS_IOSB_GUARD_BYTES );
+        /* Never fall back to task-wide mapped probing when the WoW64 window is known:
+         * stale 64-bit host stack pointers (e.g. JIT pool code addresses) are mapped
+         * and would be corrupted by writing IO_STATUS_BLOCK32 over them. */
+        return 0;
+    }
     if (addr < IOS_IOSB_GUARD_FLOOR) return ios_iosb_probe_served_low( addr, IOS_IOSB_GUARD_BYTES );
     return ios_iosb_probe_mapped( addr, IOS_IOSB_GUARD_BYTES );
 }
