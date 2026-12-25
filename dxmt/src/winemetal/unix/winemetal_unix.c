@@ -7672,7 +7672,14 @@ static NTSTATUS _madeira_ctl(void *args) {
     foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt) == KERN_SUCCESS
                ? (uint64_t)vmi.phys_footprint : 0;
     avail = madeira_avail_memory(foot);
-    if (!avail) break;
+    /* headroom-zero. From the BCD fork by thebcd69 (tools/patch-winemetal-headroom-zero.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+     * Zero headroom after a valid local reading is pressure.
+     * Keep it distinct from an unavailable metric so auto clamp can recover. */
+    static atomic_bool headroom_measured;
+    if (avail)
+      atomic_store_explicit(&headroom_measured, true, memory_order_relaxed);
+    else if (!foot || !atomic_load_explicit(&headroom_measured, memory_order_relaxed))
+      break;
     a->len = avail;
     a->ptr = foot;
     a->ret = 1;
