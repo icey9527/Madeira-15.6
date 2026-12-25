@@ -8,6 +8,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #if defined(_WIN32)
 #include <sys/stat.h>   /* _stat64: the background marker below */
@@ -107,6 +108,22 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+
+  /* MADEIRA dxmt-max-frame-latency (from Alloy by Flake, patches/dxmt-main/0001, GPL-3.0; credit FlakeIdea/alloy;
+   * same idea as DXVK's dxgi.maxFrameLatency): how many frames the CPU may queue ahead of the GPU. Fewer = less
+   * input delay and fewer frames' worth of buffers in flight. env.MADEIRA_DXMT_MAX_FRAME_LATENCY = 1..16;
+   * unset or 0 = the game's own value (3 unless it calls SetMaximumFrameLatency), as before. */
+  {
+    std::string lat = env::getEnvVar("MADEIRA_DXMT_MAX_FRAME_LATENCY");
+    if (!lat.empty()) {
+      int forced = atoi(lat.c_str());
+      if (forced > 0) {
+        forced_latency_ = (uint32_t)std::min(forced, 16);
+        max_latency_ = forced_latency_;
+        fprintf(stderr, "[dxmt-max-frame-latency] forced to %u\n", forced_latency_);
+      }
+    }
+  }
 
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
 

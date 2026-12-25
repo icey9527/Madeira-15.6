@@ -330,7 +330,12 @@ public:
 
   uint32_t GetMaxLatency() { return max_latency_; }
 
-  void SetMaxLatency(uint32_t value) { max_latency_ = value; };
+  /* MADEIRA dxmt-max-frame-latency: env.MADEIRA_DXMT_MAX_FRAME_LATENCY = N (1-16) replaces what the game asks for. */
+  uint32_t forced_latency_ = 0;
+  void SetMaxLatency(uint32_t value) {
+    if (!forced_latency_)
+      max_latency_ = value;
+  };
 
   // Highest frame seq whose present chunk has retired, signaled on the frame
   // latency fence. d3d9's D3DPRESENT_DONOTWAIT probe peeks this to decide
