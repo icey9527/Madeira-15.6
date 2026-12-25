@@ -464,6 +464,38 @@ public:
     }
   }
 
+  /* madeira [query-watchdog]. From BCD 0.1.1024 tools/patch-dxmt-d11-query-stuck.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+   * WRC 9 polled one TIMESTAMP_DISJOINT query for ever. Its answer is made up here whatever the GPU did (1 GHz, not disjoint),
+   * so with DXMT_QUERY_TS_WATCHDOG=1 one that is still pending after 2 s of polling is answered as complete. Off unless set. */
+  void
+  QueryWatchdog(ID3D11Asynchronous *query, uint64_t target, HRESULT &hr) {
+    static const bool on = env::getEnvVar("DXMT_QUERY_TS_WATCHDOG") == "1";
+    if (!on)
+      return;
+    static thread_local const void *watched = nullptr;
+    static thread_local uint64_t watched_target = 0, since_ns = 0;
+    if (hr != S_FALSE) {
+      if (watched == query)
+        watched = nullptr;
+      return;
+    }
+    const uint64_t now = d3d11SteadyNowNs();
+    if (watched != query || watched_target != target) {
+      watched = query;
+      watched_target = target;
+      since_ns = now;
+      return;
+    }
+    if (now - since_ns < 2'000'000'000ull)
+      return;
+    hr = S_OK;
+    static std::atomic<uint32_t> said{0};
+    if (said.fetch_add(1, std::memory_order_relaxed) < 6)
+      WARN("[query-watchdog] a timestamp query pending ", (now - since_ns) / 1000000, " ms is answered: chunk ", target,
+           " current ", cmd_queue.CurrentSeqId(), " finished ", cmd_queue.CoherentSeqId(), " event ",
+           cmd_queue.SignaledEventSeqId());
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
@@ -528,6 +560,9 @@ public:
         }
       }
     }
+
+    if (desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT)
+      QueryWatchdog(pAsync, query_target_seq, hr);
 
     switch (desc.Query) {
     case D3D11_QUERY_EVENT: {
