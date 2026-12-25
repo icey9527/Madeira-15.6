@@ -590,6 +590,9 @@ HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc,
   }
 }
 
+/* madeira [tex-limit]: true when Direct3D 11 refuses a texture of this size (d3d11_resource_helper.cpp) */
+bool TextureOverLimit(D3D11_RESOURCE_DIMENSION Dimension, UINT Width, UINT Height, UINT Depth, UINT ArraySize);
+
 template <typename TEXTURE_DESC>
 HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
                                    const TEXTURE_DESC *pDesc,

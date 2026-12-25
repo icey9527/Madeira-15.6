@@ -518,6 +518,9 @@ public:
 
   HRESULT
   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
+    /* madeira [tex-limit]: refuse before the old buffer is let go */
+    if (TextureOverLimit(D3D11_RESOURCE_DIMENSION_TEXTURE2D, Width, Height, 1, 1))
+      return DXGI_ERROR_INVALID_CALL;
     // 0 表示沿用原数量。仅为 blt SEQUENTIAL 补独立缓冲，其他模式保持原路径。
     if (BufferCount > 16)
       return DXGI_ERROR_INVALID_CALL;

@@ -302,7 +302,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
 /* Upstream b1dc67ca (0082-dxmt-tex-limit): return E_INVALIDARG for textures
  * exceeding Direct3D 11 limits instead of letting Metal abort the process.
  * env.MADEIRA_DXMT_TEX_LIMIT = 0 disables the guard. */
-static bool
+bool
 TextureOverLimit(D3D11_RESOURCE_DIMENSION Dimension, UINT Width, UINT Height, UINT Depth, UINT ArraySize) {
   bool over = false;
   switch (Dimension) {
