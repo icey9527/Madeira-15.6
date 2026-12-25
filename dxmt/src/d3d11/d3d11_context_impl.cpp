@@ -5399,13 +5399,13 @@ public:
   /* madeira [mesh-index-key]: a geometry or tessellation pipeline reads the index buffer itself and is compiled for one
    * index format, or for none. The pipeline that is set may only stay when this draw has the same.
    * env.MADEIRA_DXMT_MESH_INDEX_KEY = 0: it always stays, as before. */
-  SM50_INDEX_BUFFER_FORMAT mesh_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
+  SM50_INDEX_BUFFER_FORAMT mesh_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
 
   template <bool IndexedDraw>
   void
   CheckMeshIndexFormat() {
     static const bool mesh_index_key = env::getEnvVar("MADEIRA_DXMT_MESH_INDEX_KEY") != "0";
-    SM50_INDEX_BUFFER_FORMAT format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    SM50_INDEX_BUFFER_FORAMT format = SM50_INDEX_BUFFER_FORMAT_NONE;
     if constexpr (IndexedDraw)
       format = state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
                                                                                : SM50_INDEX_BUFFER_FORMAT_UINT16;
