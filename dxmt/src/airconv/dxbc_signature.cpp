@@ -1,4 +1,6 @@
 #include "dxbc_converter.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 
 using namespace microsoft;
@@ -6,6 +8,15 @@ using namespace dxmt::air;
 using namespace dxmt::shader::common;
 
 namespace dxmt::dxbc {
+
+/* Geometry shader inputs named SV_RenderTargetArrayIndex or
+ * SV_ViewportArrayIndex. By thebcd69 (BCD 0.1.1024, GPL-3.0-only), modified for
+ * Madeira on 2026-12-23. env.MADEIRA_GS_INPUT_SIV=0 restores the old stop. */
+static bool
+gs_input_index_siv_enabled() {
+  const char *value = std::getenv("MADEIRA_GS_INPUT_SIV");
+  return value && value[0] == '1';
+}
 
 inline air::Interpolation
 to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
@@ -1050,7 +1061,16 @@ handle_signature_gs(
     switch (siv) {
     case D3D10_SB_NAME_POSITION:
       break;
+    /* The geometry stage copies every output register of the vertex stage
+     * (load_vertex), and the vertex stage counts these registers too, so they
+     * read like SV_Position: plain input registers. */
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+      if (gs_input_index_siv_enabled())
+        break;
+      [[fallthrough]];
     default:
+      fprintf(stderr, "[gs-siv] geometry shader input system value %u is not handled\n", (unsigned)siv);
       assert(0 && "Unexpected/unhandled geometry shader siv");
       break;
     }
