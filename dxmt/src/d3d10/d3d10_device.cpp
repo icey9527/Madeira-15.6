@@ -907,6 +907,11 @@ MTLD3D10Device::CreateRenderTargetView(
   if (hr != S_OK)
     return hr;
 
+/* dxmt-buffer-rtv-empty: ported from BCD 0.1.1023 tools/patch-dxmt-buffer-rtv.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+  /* madeira-bcd: render target views on a buffer. S_OK with no view (env.MADEIRA_BUFFER_RTV_EMPTY): no view here either. */
+  if (ppRTView && !d3d11_view)
+    return S_OK;
+
   return ppRTView ? d3d11_view->QueryInterface(IID_PPV_ARGS(ppRTView)) : hr;
 }
 
