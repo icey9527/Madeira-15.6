@@ -583,7 +583,7 @@ MTLD3D9Device::MTLD3D9Device(
 ) :
     m_parent(parent),
     m_isEx(isEx),
-    m_multithread(behaviorFlags & D3DCREATE_MULTITHREADED),
+    m_multithread((behaviorFlags & D3DCREATE_MULTITHREADED) || env::getEnvVar("MADEIRA_D3D9_FORCE_MT") == "1"), // madeira [d9-batch]
     m_metalDevice(std::move(metalDevice)),
     m_dxmtQueue(std::make_unique<dxmt::CommandQueue>(m_metalDevice)),
     m_internalCmdLib(m_metalDevice),
@@ -11347,6 +11347,16 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
   // every POSITIONT draw takes the generated path whatever is bound.
   if (!decl || !rt0)
     return false;
+  /* madeira [d9-batch], here and in FlushDrawBatch. From BCD 0.1.1024 tools/patch-dxmt-d9-batch-safety.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+   * Two threads of one game in here at once (Grim Dawn, The Witcher 2) can leave a draw without its state, or an index past
+   * the end of the list. Such an entry is skipped; it was a crash. No off line: whole entries take the same path as before.
+   * MADEIRA_D3D9_FORCE_MT=1 (off unless set) locks the device for every call as well. */
+  if (!bd.pod_snapshot || !bd.pod_snapshot->render_states || !bd.pod_snapshot->sampler_states) {
+    static std::atomic<uint32_t> null_pod{0};
+    if (null_pod.fetch_add(1, std::memory_order_relaxed) < 8)
+      Logger::warn("[d9-batch] a draw without its state was skipped");
+    return false;
+  }
   // Read the flag the declaration derived at creation rather than rescanning
   // its elements: this runs on every draw with a shader bound, outside the
   // cluster cache, so the scan was the per-draw cost of a fixed property.
@@ -11867,6 +11877,12 @@ MTLD3D9Device::FlushDrawBatch() {
                         unsigned(PendingOpRef::SetRef) == 2,
                     "d9WalkRefIndexValid kind mapping drifted");
       if (ref.kind == PendingOpRef::SetRef) {
+        if (ref.index >= ref_ops.size()) {
+          static std::atomic<uint32_t> oob_ref{0};
+          if (oob_ref.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] SetRef past the end, skipped: index=", ref.index, " size=", ref_ops.size()));
+          continue;
+        }
         // Apply the ref-state mutation onto the persistent encode-side
         // mirror BEFORE any subsequent Draw reads it. The walker is the
         // sole writer of m_encodeSideRefs; mutating mid-encoder is safe
@@ -11876,6 +11892,12 @@ MTLD3D9Device::FlushDrawBatch() {
         continue;
       }
       if (ref.kind == PendingOpRef::Draw) {
+        if (ref.index >= draws.size()) {
+          static std::atomic<uint32_t> oob_draw{0};
+          if (oob_draw.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] Draw past the end, skipped: index=", ref.index, " size=", draws.size()));
+          continue;
+        }
         auto &bd = draws[ref.index];
         {
           // Reset before every resolve. The record is reused across draws to
@@ -11961,6 +11983,12 @@ MTLD3D9Device::FlushDrawBatch() {
         prev_attachments.resolved_rt_count = res.resolved_rt_count;
         prev_attachments.valid = true;
       } else { // Blit
+        if (ref.index >= blits.size()) {
+          static std::atomic<uint32_t> oob_blit{0};
+          if (oob_blit.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] Blit past the end, skipped: index=", ref.index, " size=", blits.size()));
+          continue;
+        }
         auto &op = blits[ref.index];
         switch (op.kind) {
         case MTLD3D9Device::PendingBlitOp::Kind::Stretch:
