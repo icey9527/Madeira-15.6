@@ -6898,12 +6898,15 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     Count = 0;
 
   { static unsigned madeira_clear_logged;
-    if (madeira_clear_logged < 64)
+    if (madeira_clear_logged < 256)
     {
       MTLD3D9Surface *rt0_log = m_renderTargets[0].ptr();
       madeira_clear_logged++;
-      Logger::warn(str::format("[d9-clear] flags=", Flags, " color=", (uint32_t)Color,
-          " rects=", Count, " rt0=", rt0_log ? rt0_log->desc().Width : 0, "x",
+      Logger::warn(str::format("[d9-clear] frame=", pal4_diag_frame_counter().load(std::memory_order_relaxed),
+          " flags=", Flags, " color=", (uint32_t)Color,
+          " rects=", Count, " rt0=", static_cast<const void *>(rt0_log),
+          " fmt=", rt0_log ? (int)rt0_log->desc().Format : 0, " ",
+          rt0_log ? rt0_log->desc().Width : 0, "x",
           rt0_log ? rt0_log->desc().Height : 0, " vp=", m_viewport.Width, "x", m_viewport.Height));
     }
   }
