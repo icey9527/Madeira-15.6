@@ -10261,7 +10261,10 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
          * the other. Record the raw kr so the allocation-failure probe can name
          * what the kernel actually said. */
         ios_af_set( 6, (int)ret, start, size );
-        errno = (ret == KERN_NO_SPACE ? EEXIST : ENOMEM);
+        /* Map KERN_INVALID_ADDRESS (e.g. fixed reserves inside iOS's 4 GB
+         * __PAGEZERO) to EEXIST -> STATUS_CONFLICTING_ADDRESSES instead of
+         * ENOMEM -> STATUS_NO_MEMORY so runtimes can retry another address. */
+        errno = (ret == KERN_NO_SPACE || ret == KERN_INVALID_ADDRESS ? EEXIST : ENOMEM);
         ptr = MAP_FAILED;
     }
 #else
