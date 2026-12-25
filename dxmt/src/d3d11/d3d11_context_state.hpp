@@ -35,6 +35,7 @@ struct CONSTANT_BUFFER_B {
   Com<D3D11ResourceCommon> Buffer;
   UINT FirstConstant;
   UINT NumConstants;
+  bool Ranged = false; // madeira [cb-full-range]: set with *SetConstantBuffers1 and a range
 };
 
 typedef BindingSet<CONSTANT_BUFFER_B, 14> ConstantBufferBindingSet;

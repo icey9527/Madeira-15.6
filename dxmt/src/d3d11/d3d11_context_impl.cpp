@@ -3470,6 +3470,10 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
       const UINT *pNumConstants
   ) {
+    // madeira [cb-full-range]: a call without a range binds the whole buffer, also when the same buffer is in the slot with
+    // a range from *SetConstantBuffers1. env.MADEIRA_DXMT_CB_FULL_RANGE = 0: the old range stays, as before.
+    static const bool cb_full_range = env::getEnvVar("MADEIRA_DXMT_CB_FULL_RANGE") != "0";
+
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -3493,8 +3497,20 @@ public:
             ShaderStage.ConstantBuffers.set_dirty(slot);
             entry.NumConstants = pNumConstants[slot - StartSlot];
           }
+          if (pFirstConstant) {
+            entry.Ranged = true;
+          } else if (entry.Ranged && cb_full_range) {
+            D3D11_BUFFER_DESC desc;
+            pConstantBuffer->GetDesc(&desc);
+            entry.Ranged = false;
+            entry.FirstConstant = 0;
+            entry.NumConstants = desc.ByteWidth >> 4;
+            ShaderStage.ConstantBuffers.set_dirty(slot);
+            EmitST([=](ArgumentEncodingContext &enc) mutable { enc.bindConstantBufferOffset<Stage>(slot, 0); });
+          }
           continue;
         }
+        entry.Ranged = pFirstConstant != nullptr;
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
