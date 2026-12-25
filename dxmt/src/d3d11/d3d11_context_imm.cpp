@@ -8,6 +8,7 @@
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
 #include "dxmt_staging.hpp"
+#include <chrono>
 
 namespace dxmt {
 struct ContextInternalState {
@@ -15,6 +16,27 @@ struct ContextInternalState {
   CommandQueue &cmd_queue;
   bool has_dirty_op_since_last_event = false;
 };
+
+static bool
+d3d11GetDataParkEnabled() {
+  static const bool enabled = [] {
+    bool on = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK") != "0";
+    Logger::info(
+        "[d3d11-getdata-park] bounded park " + std::string(on ? "enabled" : "disabled") +
+        " (MADEIRA_D3D11_GETDATA_PARK=0 disables cooperative parking)"
+    );
+    return on;
+  }();
+  return enabled;
+}
+
+static uint64_t
+d3d11SteadyNowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj) {
@@ -407,7 +429,9 @@ public:
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetNextEventSeqId();
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
+        auto chunk_seq = cmd_queue.CurrentSeqId();
+        last_event_chunk_seq_ = chunk_seq;
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id, chunk_seq);
         InvalidateCurrentPass(true);
         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
           enc.signalEvent(event_id);
@@ -415,14 +439,15 @@ public:
         promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(
+            cmd_queue.GetCurrentEventSeqId(), last_event_chunk_seq_);
       }
       break;
     }
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       auto query = static_cast<IMTLD3DOcclusionQuery *>(pAsync);
-      if (query->End())
+      if (query->End(cmd_queue.CurrentSeqId()))
         EmitST([qeury_ = query->__query()](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(qeury_));
         });
@@ -450,6 +475,8 @@ public:
       return E_INVALIDARG;
 
     HRESULT hr = S_FALSE;
+    MTLD3D11EventQuery *event_query = nullptr;
+    uint64_t query_target_seq = 0;
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
@@ -457,7 +484,9 @@ public:
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+      event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+      query_target_seq = event_query->TargetChunkSeqId();
+      switch (event_query->CheckEventState(cmd_queue.SignaledEventSeqId())) {
       case EventState::Pending:
         break;
       case EventState::Stall:
@@ -474,6 +503,32 @@ public:
     default:
       break;
     }
+
+    if (hr == S_FALSE && event_query && d3d11GetDataParkEnabled()) {
+      uint32_t burst = event_query->RecordPendingPoll(d3d11SteadyNowNs());
+      uint64_t target_seq = query_target_seq;
+      if (burst > kEventPollsBeforePark && target_seq != 0) {
+        // After a tight burst of consecutive S_FALSE polls, flush if needed
+        // (preserving DONOTFLUSH on early polls and spaced async checks) and
+        // cooperatively park without holding the immediate context lock.
+        if (target_seq >= cmd_queue.CurrentSeqId()) {
+          cmd_queue.CurrentFrameStatistics().event_stall++;
+          Flush();
+        }
+        GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        bool parked_and_signaled = false;
+        if (cmd_queue.WaitCPUFenceBounded(target_seq, kEventPollParkNanos)) {
+          if (event_query->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled) {
+            hr = S_OK;
+            parked_and_signaled = true;
+          }
+        }
+        if (!parked_and_signaled) {
+          event_query->NoteParkReturn(d3d11SteadyNowNs());
+        }
+      }
+    }
+
     switch (desc.Query) {
     case D3D11_QUERY_EVENT: {
       if (pData)
@@ -483,13 +538,53 @@ public:
     case D3D11_QUERY_OCCLUSION: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
+      auto occlusion_query = static_cast<IMTLD3DOcclusionQuery *>(pAsync);
+      hr = occlusion_query->GetData(data_ptr);
+      if (hr == S_FALSE) {
+        query_target_seq = occlusion_query->TargetChunkSeqId();
+        if (d3d11GetDataParkEnabled()) {
+          uint32_t burst = occlusion_query->RecordPendingPoll(d3d11SteadyNowNs());
+          if (burst > kEventPollsBeforePark && query_target_seq != 0) {
+            if (query_target_seq >= cmd_queue.CurrentSeqId()) {
+              cmd_queue.CurrentFrameStatistics().event_stall++;
+              Flush();
+            }
+            GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            if (cmd_queue.WaitCPUFenceBounded(query_target_seq, kEventPollParkNanos)) {
+              hr = occlusion_query->GetData(data_ptr);
+            }
+            if (hr == S_FALSE) {
+              occlusion_query->NoteParkReturn(d3d11SteadyNowNs());
+            }
+          }
+        }
+      }
       break;
     }
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       BOOL null_data;
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
-      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
+      auto occlusion_query = static_cast<IMTLD3DOcclusionQuery *>(pAsync);
+      hr = occlusion_query->GetData(data_ptr);
+      if (hr == S_FALSE) {
+        query_target_seq = occlusion_query->TargetChunkSeqId();
+        if (d3d11GetDataParkEnabled()) {
+          uint32_t burst = occlusion_query->RecordPendingPoll(d3d11SteadyNowNs());
+          if (burst > kEventPollsBeforePark && query_target_seq != 0) {
+            if (query_target_seq >= cmd_queue.CurrentSeqId()) {
+              cmd_queue.CurrentFrameStatistics().event_stall++;
+              Flush();
+            }
+            GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            if (cmd_queue.WaitCPUFenceBounded(query_target_seq, kEventPollParkNanos)) {
+              hr = occlusion_query->GetData(data_ptr);
+            }
+            if (hr == S_FALSE) {
+              occlusion_query->NoteParkReturn(d3d11SteadyNowNs());
+            }
+          }
+        }
+      }
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
@@ -519,7 +614,9 @@ public:
            ? g_perf.polls_event
            : g_perf.polls_other)
           .fetch_add(1, std::memory_order_relaxed);
-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0 &&
+        (!d3d11GetDataParkEnabled() || query_target_seq == 0 ||
+         query_target_seq >= cmd_queue.CurrentSeqId())) {
       cmd_queue.CurrentFrameStatistics().event_stall++;
       Flush();
     }
@@ -558,7 +655,7 @@ public:
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
-      query->DoDeferredQuery(query_list[index]);
+      query->DoDeferredQuery(query_list[index], seq_id);
     }
 
     for (const auto &query : cmdlist->issued_event_query) {
@@ -624,6 +721,7 @@ public:
   Commit() override {
     promote_flush = false;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+    last_event_chunk_seq_ = ctx_state.cmd_queue.CurrentSeqId();
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
   };
@@ -666,6 +764,7 @@ private:
   bool ignore_map_flag_no_wait_;
   uint64_t staging_rename_budget_;
   uint64_t staging_rename_refusals_ = 0;
+  uint64_t last_event_chunk_seq_ = 0;
 };
 
 std::unique_ptr<MTLD3D11DeviceContextBase>

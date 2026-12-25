@@ -10,6 +10,9 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
 
   Rc<VisibilityResultQuery> query = new VisibilityResultQuery();
   uint64_t accumulated_value = 0;
+  uint64_t target_chunk_seq_id = 0;
+  uint32_t poll_burst = 0;
+  uint64_t last_pending_poll_ns = 0;
 
   virtual UINT STDMETHODCALLTYPE
   GetDataSize() override {
@@ -29,6 +32,9 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
       }
       query = new VisibilityResultQuery();
       state = QueryState::Signaled;
+      target_chunk_seq_id = 0;
+      poll_burst = 0;
+      last_pending_poll_ns = 0;
       return S_OK;
     }
     return S_FALSE;
@@ -38,12 +44,18 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
   Begin() override {
     if (state == QueryState::Signaled) {
       state = QueryState::Building;
+      target_chunk_seq_id = 0;
+      poll_burst = 0;
+      last_pending_poll_ns = 0;
       return true;
     }
     if (state == QueryState::Issued) {
       // discard previous issued query
       state = QueryState::Building;
       query = new VisibilityResultQuery();
+      target_chunk_seq_id = 0;
+      poll_burst = 0;
+      last_pending_poll_ns = 0;
       return true;
     }
     // FIXME: it's effectively ignoring  Begin() after Begin()
@@ -51,7 +63,7 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
   };
 
   virtual bool
-  End() override {
+  End(uint64_t chunk_seq_id = 0) override {
     if (state == QueryState::Signaled) {
       // ignore  a single End()
       accumulated_value = 0;
@@ -62,14 +74,37 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
       return false;
     }
     state = QueryState::Issued;
+    target_chunk_seq_id = chunk_seq_id;
+    poll_burst = 0;
+    last_pending_poll_ns = 0;
     return true;
   };
 
-  virtual void DoDeferredQuery(dxmt::Rc<dxmt::VisibilityResultQuery> &deferred_query) override{
+  virtual void DoDeferredQuery(dxmt::Rc<dxmt::VisibilityResultQuery> &deferred_query, uint64_t chunk_seq_id = 0) override{
     accumulated_value = 0;
     state = QueryState::Issued;
     query = deferred_query;
+    target_chunk_seq_id = chunk_seq_id;
+    poll_burst = 0;
+    last_pending_poll_ns = 0;
   };
+
+  virtual uint64_t TargetChunkSeqId() const override {
+    return target_chunk_seq_id;
+  }
+
+  virtual uint32_t RecordPendingPoll(uint64_t now_ns) override {
+    poll_burst = last_pending_poll_ns && now_ns >= last_pending_poll_ns &&
+                         now_ns - last_pending_poll_ns <= kEventPollBurstGapNanos
+                     ? std::min(poll_burst + 1, kEventPollsBeforePark + 1)
+                     : 1;
+    last_pending_poll_ns = now_ns;
+    return poll_burst;
+  }
+
+  virtual void NoteParkReturn(uint64_t now_ns) override {
+    last_pending_poll_ns = now_ns;
+  }
 
   virtual Rc<VisibilityResultQuery> __query() override {
     return query;
