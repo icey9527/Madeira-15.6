@@ -29692,6 +29692,13 @@ static SIZE_T ios_thread_stack_floor(void)
     return 8 * 1024 * 1024;
 }
 
+static int ios_wow_stack_asked(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_WOW_STACK_ASKED" ); on = e && e[0] == '1'; }
+    return on;
+}
+
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
@@ -29702,6 +29709,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     NTSTATUS status;
     sigset_t sigset;
     SIZE_T size;
+    SIZE_T asked_size;   /* [stack-floor-retry]: what the program asked for, before the 8 MB floor */
 
     {
         /* Owner-aware (X3): default stack sizes come from the calling
@@ -29714,6 +29722,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     size = max( reserve_size, commit_size );
     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+    asked_size = size;
 #ifdef WINE_IOS
     /* iOS-Madeira ml422 (#70): first CreateBrowser (ml421) died on a genuine
      * STACK_OVERFLOW — 256+ frames of libcef recursion ran a webhelper thread
@@ -29727,7 +29736,9 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
      * lazy, so untouched reserve pages never count against the 4096MB jetsam
      * footprint. If 8MB ALSO overflows, the [stack-ovf] three-window stack
      * fingerprint names the recursion cycle — chase that, not more size. */
-    if (guard_page && size < 8 * 1024 * 1024)
+    /* A 32-bit program: its native frames are on the separate 64-bit stack, and 8 MB per thread is a lot of its 2 GB (64
+     * threads: 512 MB). Off by default: env.MADEIRA_WOW_STACK_ASKED = 1 gives the 32-bit stack the size asked for. */
+    if (guard_page && size < 8 * 1024 * 1024 && !(limit_high && ios_wow_base() && ios_wow_stack_asked()))
     {
         /* madeira-bcd: MADEIRA_SMALL_STACK_EXES — see ios_thread_stack_floor */
         SIZE_T min_size = ios_thread_stack_floor();
@@ -29766,6 +29777,38 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
                        limit_low, limit_high, 0 );
+#ifdef WINE_IOS
+    /* [stack-floor-retry] (Tetris Effect, Mina the Hollower, Nov 16: 78-82 threads x 8 MB filled the
+     * 1.1 GB the emulator arena leaves on a phone; "[mmap-place] NO GAP FITS size=0x810000" then
+     * "[thr-create] FAILED at stack c0000017" and the game's DLLs fail with out of memory).
+     * The 8 MB floor (ml424) is only for Chromium. When the map has no room for the floored
+     * stack, give the thread what the program asked for (at least 2 MB, the same minimum
+     * MADEIRA_SMALL_STACK_EXES uses) instead of failing it. Runs only after a failure, so it
+     * cannot change a start that works. env.MADEIRA_STACK_FLOOR_RETRY = 0 turns it off. */
+    if (status == STATUS_NO_MEMORY && guard_page && asked_size < size)
+    {
+        const char *off = getenv( "MADEIRA_STACK_FLOOR_RETRY" );
+
+        if (!(off && off[0] == '0'))
+        {
+            SIZE_T small = ROUND_SIZE( 0, max( asked_size, IOS_SMALL_STACK_FLOOR ), granularity_mask );
+
+            if (small < size)
+            {
+                static int retried;
+                NTSTATUS first = status;
+
+                status = map_view( &view, NULL, small, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                                   limit_low, limit_high, 0 );
+                if (retried < 12 && ++retried <= 12)
+                    dprintf( 2, "[stack-floor-retry] #%d the 0x%lx stack found no room (status=0x%x); "
+                                "0x%lx %s\n", retried, (unsigned long)size, (unsigned int)first,
+                             (unsigned long)small, status ? "failed too" : "worked" );
+                if (!status) size = small;
+            }
+        }
+    }
+#endif
     if (status != STATUS_SUCCESS) goto done;
 
 #ifdef VALGRIND_STACK_REGISTER
