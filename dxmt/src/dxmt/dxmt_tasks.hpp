@@ -1,12 +1,22 @@
 #pragma once
 
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
 #include <queue>
 #include <unordered_map>
 
 namespace dxmt {
+
+/* madeira [tasks-stop-wakeup]: a worker that has just found no work, but does not sleep yet, missed the only
+ * wake-up of stop(), and closing the graphics device waited for that worker forever. On by default: the stop flag
+ * is set under the workers' lock. 0: as before. */
+inline bool
+MadeiraTasksStopWakeup() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_TASKS_STOP_WAKEUP") != "0";
+  return on;
+}
 
 template <typename Task> struct task_trait {
   Task run_task(Task task);
@@ -63,7 +73,13 @@ template <typename Task> task_scheduler<Task>::~task_scheduler() {
 }
 
 template <typename Task> void task_scheduler<Task>::stop() {
-  destroyed.store(true);
+  {
+    std::unique_lock<dxmt::mutex> lock(worker_mutex_, std::defer_lock);
+    /* a process that is ending has already killed the workers, maybe one that held the lock */
+    if (MadeiraTasksStopWakeup() && !this_thread::isInModuleDetachment())
+      lock.lock();
+    destroyed.store(true);
+  }
   worker_cond_.notify_all();
 
   for (auto &worker : workers_) {
