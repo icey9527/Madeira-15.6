@@ -863,6 +863,29 @@ ResourceInitializer::flushInternal() {
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  if (madeiraRingTrim()) {
+    /* The command buffer just committed holds its own reference. */
+    if (zero_buffer_size_ > kMadeiraTrimZeroBuffer) {
+      mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
+      zero_buffer_census_ = 0;
+      zero_buffer_size_ = 0;
+      zero_buffer_ = nullptr;
+    }
+    if (gpu_command_heap_allocator.total_bytes() > kMadeiraTrimUploadsInFlight) {
+      /* A loading screen decodes faster than the GPU copies. This queue waits for
+       * nothing else, so what is committed on it always completes. */
+      static std::atomic<unsigned> n{0};
+      const unsigned i = ++n;
+      const auto t0 = std::chrono::steady_clock::now();
+      upload_queue_event_.waitUntilSignaledValue(seq_id, 1000);
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+      if (i <= 4 || (i & 255) == 0)
+        WARN("[ring-trim] #", i, " waited ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+             " ms for uploads, ", gpu_command_heap_allocator.total_bytes() >> 20, " MB of upload blocks left");
+    }
+  }
   return seq_id;
 }
 
@@ -871,6 +894,11 @@ ResourceInitializer::flushToWait() {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
   if (idle()) {
+    if (madeiraRingTrim()) {
+      if (cached_coherent_seq_id != current_seq_id_ - 1)
+        cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+    }
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
     if (cached_coherent_seq_id == current_seq_id_ - 1)
       return 0;
