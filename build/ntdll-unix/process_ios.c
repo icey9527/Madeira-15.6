@@ -4343,6 +4343,23 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         /* noreturn */
     }
 #endif
+#ifdef WINE_IOS
+    /* kill-reap. From the BCD fork by thebcd69 (build/ntdll-unix/process_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+     * A program that ANOTHER program ends (Ubisoft Connect's game starter ends the copy it could not inject into) never runs
+     * its own exit here, so its code buffers, window and handles stayed allocated for the rest of the session.
+     * env.MADEIRA_KILL_REAP = 1 (off without it) runs the teardown the storm guard already uses for a child ended from outside.
+     * Ask the server who it is before it dies. */
+    void *reap_peb = NULL;
+    if (handle && handle != NtCurrentProcess())
+    {
+        const char *reap = getenv( "MADEIRA_KILL_REAP" );
+        PROCESS_BASIC_INFORMATION pbi;
+
+        if (reap && reap[0] == '1' && !reap[1] &&
+            !NtQueryInformationProcess( handle, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ))
+            reap_peb = pbi.PebBaseAddress;
+    }
+#endif
     SERVER_START_REQ( terminate_process )
     {
         req->handle    = wine_server_obj_handle( handle );
@@ -4351,6 +4368,17 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         self = reply->self;
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    if (reap_peb && !ret && !self && reap_peb != NtCurrentTeb()->Peb)
+    {   /* kill-reap: a live child only, never the owner of the fixed-base image */
+        extern int ios_exe_win_owned_by( void *peb );
+        extern int ios_end_child_process_async( void *peb, int status );
+
+        if (!ios_exe_win_owned_by( reap_peb ) && ios_end_child_process_async( reap_peb, (int)exit_code ))
+            dprintf( 2, "[kill-reap] process peb=%p ended by another process (exit code 0x%x): its code buffers, window and "
+                        "handles are released as an exit would (MADEIRA_KILL_REAP=1)\n", reap_peb, (unsigned int)exit_code );
+    }
+#endif
     if (self)
     {
 #ifdef WINE_IOS
