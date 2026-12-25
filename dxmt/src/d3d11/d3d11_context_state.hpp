@@ -109,6 +109,9 @@ struct D3D11InputAssemblerStageState {
 struct D3D11OutputMergerStageState {
   Com<D3D11RenderTargetView> RTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
   Com<D3D11DepthStencilView> DSV;
+  /* madeira [dxmt-rt-over-depth]: the depth buffer the game bound but the pass is drawn without;
+   * OMGetRenderTargets still returns it */
+  Com<D3D11DepthStencilView> DSVLeftOut;
   UINT NumRTVs;
 
   UAVBindingSet UAVs;

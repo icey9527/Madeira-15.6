@@ -2797,7 +2797,8 @@ public:
 
   bool
   ValidateSetRenderTargets(
-      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
+      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView,
+      bool *pTooLarge = nullptr
   ) {
     MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
@@ -2826,8 +2827,11 @@ public:
               return false;
           }
           // TODO: check all RTVs have the same size
-          if (width < props.Width || height < props.Height)
+          if (width < props.Width || height < props.Height) {
+            if (pTooLarge)
+              *pTooLarge = true;
             return false;
+          }
           // render_target_array_length will be 1 only if all render targets are array
           render_target_array_length = std::min(render_target_array_length, props.RenderTargetArrayLength);
           width = std::min(width, props.Width);
@@ -2863,9 +2867,26 @@ public:
     bool should_invalidate_pass = false;
 
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
-      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView)) {
-        WARN("OMSetRenderTargets: invalid render targets");
-        return;
+      bool too_large = false;
+      ID3D11DepthStencilView *pLeftOut = nullptr;
+      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView, &too_large)) {
+        // madeira [dxmt-rt-over-depth]: a render target larger than the depth buffer is a pass Windows draws
+        // (Black Ops III's upscaling pass, found by Siliconium). Metal needs every attachment to cover the pass,
+        // so it is drawn without the depth buffer instead of into the targets bound before.
+        // env.MADEIRA_D3D11_RT_OVER_DEPTH = 1; unset/0: refused as before, and the log says so.
+        static const bool rt_over_depth = env::getEnvVar("MADEIRA_D3D11_RT_OVER_DEPTH") == "1";
+        static std::atomic<unsigned> seen = {0};
+        const bool fits = too_large && pDepthStencilView && ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, nullptr);
+        if (fits && seen.fetch_add(1, std::memory_order_relaxed) < 4)
+          ERR("[rt-over-depth] a render target is larger than the depth buffer: ",
+              rt_over_depth ? "drawn without the depth buffer" : "refused (env.MADEIRA_D3D11_RT_OVER_DEPTH = 1 draws it)");
+        if (fits && rt_over_depth) {
+          pLeftOut = pDepthStencilView;
+          pDepthStencilView = nullptr;
+        } else {
+          WARN("OMSetRenderTargets: invalid render targets");
+          return;
+        }
       }
       auto &BoundRTVs = state_.OutputMerger.RTVs;
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
@@ -2896,6 +2917,7 @@ public:
         }
         state_.OutputMerger.DSV = nullptr;
       }
+      state_.OutputMerger.DSVLeftOut = static_cast<D3D11DepthStencilView *>(pLeftOut);
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
@@ -2927,6 +2949,8 @@ public:
     if (ppDepthStencilView) {
       if (state_.OutputMerger.DSV) {
         state_.OutputMerger.DSV->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
+      } else if (state_.OutputMerger.DSVLeftOut) {
+        state_.OutputMerger.DSVLeftOut->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
       } else {
         *ppDepthStencilView = nullptr;
       }
