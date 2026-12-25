@@ -154,6 +154,32 @@ static const struct {
 // Whether a fullscreen present may name this extent. The refresh rate is matched
 // only when the app pins a nonzero FullScreen_RefreshRateInHz, and only against a
 // real mode: a scaled extent carries no refresh rate of its own.
+// MADEIRA (d3d9-desktop-mode, opt-in MADEIRA_D3D9_DESKTOP_MODE=1): the virtual
+// monitor's CURRENT extent (the iOS resolution knob, e.g. 1408x648) is not in
+// the enumerated list, so a game that asks for "the desktop resolution"
+// fullscreen had every Reset refused (D3DERR_INVALIDCALL). Native Windows
+// always accepts the current mode. Read once per process.
+static bool
+isDesktopModeExtent(UINT adapter, UINT width, UINT height, UINT refreshRate) {
+  static const bool enabled = env::getEnvVar("MADEIRA_D3D9_DESKTOP_MODE") == "1";
+  if (!enabled)
+    return false;
+  HMONITOR mon = wsi::enumMonitors(adapter);
+  wsi::WsiMode cur{};
+  if (!mon || !wsi::getCurrentDisplayMode(mon, &cur))
+    return false;
+  if (cur.width != width || cur.height != height)
+    return false;
+  if (refreshRate != 0 && refreshRateHzOr60(cur) != refreshRate)
+    return false;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    Logger::info(str::format(
+        "[d3d9-modes] fullscreen ", width, "x", height,
+        " accepted as the desktop mode (MADEIRA_D3D9_DESKTOP_MODE=1)"));
+  return true;
+}
+
 static bool
 isPresentableFullscreenExtent(UINT adapter, UINT width, UINT height, UINT refreshRate) {
   for (const auto &m : adapterModes(adapter)) {
@@ -163,6 +189,8 @@ isPresentableFullscreenExtent(UINT adapter, UINT width, UINT height, UINT refres
       continue;
     return true;
   }
+  if (isDesktopModeExtent(adapter, width, height, refreshRate))
+    return true;
   if (std::any_of(std::begin(kPresentableExtents), std::end(kPresentableExtents), [&](const auto &e) {
         return e.width == width && e.height == height;
       }))
