@@ -211,7 +211,7 @@ ResourceInitializer::initWithZero(
      * magenta). Upload what an all-zero BC level decodes to instead. */
     const size_t pitch = (size_t)((width_sub + 3) / 4) * texel_size;
     std::vector<uint8_t> zero_blocks(pitch * ((height_sub + 3) / 4), 0);
-    return initWithData(texture, allocation, slice, level, zero_blocks.data(), pitch, zero_blocks.size(), 0);
+    return initWithData(texture, allocation, slice, level, zero_blocks.data(), pitch, zero_blocks.size());
   }
   /* ml1251: on a GPU without BC the Metal texture is PHYSICALLY uncompressed
    * (remap_unsupported_bc), so the zero fill must be laid out in that format,

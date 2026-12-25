@@ -1843,6 +1843,7 @@ private:
   // full attachments when the redirect next binds.
   struct RedirectClearPending {
     bool color_valid = false;
+    bool srgb_write = false;
     double color[4] = {};
     bool depth_valid = false;
     float depth = 1.0f;
