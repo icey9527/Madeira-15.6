@@ -1,144 +1,82 @@
-# port-ci — Madeira iOS 15.6 移植分支的云端编译冒烟
+# port-ci — Madeira iOS 15.6 单 job 串行构建
 #
 # 分支纪律（重要）:
-#   * 本 workflow 只允许在 port/ios15.6 上运行（见 guard step）。
+#   * 只允许在 port/ios15.6（正式通道）和 dev（测试通道，需 [build]）上运行。
 #   * main 保持与上游 willfaust/Madeira 同步的干净镜像，禁止拿来跑构建。
-#   * 构建逻辑全部在 tools/ci/build-all.sh，本文件只做编排 —— 改构建请改脚本。
-#   * workflow_dispatch 需要 workflow 文件存在于默认分支才会出现在 UI；
-#     当前依赖 push 到 port/ios15.6 自动触发。
+#   * 构建逻辑全部在 tools/ci/build-all.sh 和 .github/actions/ci-*，本文件只做单 job 串行编排。
+#   * 定时保活由独立的 keepalive.yml 负责（每天检查，超过 5 天未成功构建才触发一次）。
 name: port-ci
 
 on:
   push:
-    # dev is the test channel: every push there builds and publishes a
-    # pre-release, so day-to-day testing never needs a merge. port/ios15.6
-    # publishes the stable release on merge.
     branches: [port/ios15.6, dev]
-  # A weekly no-change build keeps the action caches alive: GitHub drops cache
-  # entries unused for 7 days, and the first build after that rebuilds the iOS
-  # LLVM toolchain from scratch (15+ minutes) instead of restoring it.
-  schedule:
-    - cron: '23 6 * * 1'
   workflow_dispatch:
     inputs:
-      mode:
-        description: '构建模式：split（默认多 job 并行）/ single（单机串行，只排一次队，不抢多台 Mac）'
-        type: choice
-        default: split
-        options:
-          - split
-          - single
       arm_runner:
-        description: 'arm 组机器标签（deps / fex / wine / dxmt / wow64 / app；默认 macos-26，填错标签会一直排队到取消）'
+        description: 'arm64 macOS 机器标签（默认 macos-26，填错标签会一直排队到取消）'
         type: string
         default: macos-26
-      intel_runner:
-        description: 'intel 组机器标签（pairing / llvm；默认 macos-26-intel，注意勿将 fex 跑在 Intel 否则冷编超 120 分钟超时，填错标签会一直排队到取消）'
-        type: string
-        default: macos-26-intel
       app_only:
-        description: 只编译 App（跳过 FEX/Wine/LLVM，约 3 分钟，用来快速找 Swift 错误）
+        description: '只编译 App（跳过 FEX/Wine/LLVM，用来快速验证 Swift 改动）'
         type: boolean
         default: false
-      build:
-        description: 在 dev 上也构建（等同于提交信息带 [build]）
-        type: boolean
-        default: true
 
 concurrency:
-  # dev 上只有带 [build] 的提交才真的构建（见下方 jobs.plan.if）。被跳过的
-  # 那些推送会立刻结束，但如果和正在跑的构建同一个 concurrency group，
-  # cancel-in-progress 会把真正在跑的那次干掉 —— 所以它们单独成组。
+  # dev 上只有带 [build] 的提交才真的构建（见下方 jobs.build.if）。被跳过的
+  # 推送单独成组，避免 cancel-in-progress 把真正在跑的构建干掉。
   group: port-ci-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && !contains(github.event.head_commit.message || '', '[build]') && '-skipped' || '' }}
   cancel-in-progress: true
 
-# nightly 预发布需要用默认 GITHUB_TOKEN 创建/删除 Release；schedule 跳过检查需要 actions: read
+# nightly 预发布 / 正式版 Release 需要 contents: write
 permissions:
   contents: write
-  actions: read
 
 env:
   APP_ONLY: ${{ inputs.app_only && '1' || '0' }}
   IPHONEOS_DEPLOYMENT_TARGET: '15.6'
 
 jobs:
-  plan:
-    name: Plan & Guard
-    # dev 是日常开发分支：只有提交信息里带 [build] 才出包，其余推送直接跳过，
-    # 省下每次 20 多分钟的构建。port/ios15.6 仍然每次都构建。
+  build:
+    name: Build IPA (Single Job)
+    # dev 是日常开发分支：只有提交信息里带 [build] 或手动触发才构建。
+    # port/ios15.6 仍然每次推送都构建。
     if: >-
       github.event_name != 'push'
       || github.ref != 'refs/heads/dev'
       || contains(github.event.head_commit.message || '', '[build]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      tag: ${{ steps.channel.outputs.tag }}
-      prerelease: ${{ steps.channel.outputs.prerelease }}
-      title: ${{ steps.channel.outputs.title }}
-      file: ${{ steps.channel.outputs.file }}
-      configuration: ${{ steps.channel.outputs.configuration }}
-      debug_dylib: ${{ steps.channel.outputs.debug_dylib }}
-      fexsha: ${{ steps.envmeta.outputs.fexsha }}
-      dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
-      winesha: ${{ steps.envmeta.outputs.winesha }}
-      skip: ${{ steps.schedule_guard.outputs.skip }}
+    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+        working-directory: /Users/runner/work/Madeira/Madeira
     steps:
-      - name: Skip weekly cache-warming if another port-ci build is active
-        id: schedule_guard
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          active=$(python3 - <<'PY'
-          import json, os, subprocess
-          repo = os.environ["GITHUB_REPOSITORY"]
-          self_id = int(os.environ["GITHUB_RUN_ID"])
-          found = []
-          for st in ("in_progress", "queued"):
-              out = subprocess.check_output(
-                  ["gh", "api", f"/repos/{repo}/actions/workflows/ci.yml/runs?status={st}&per_page=20"],
-                  text=True,
-              )
-              for r in json.loads(out).get("workflow_runs", []):
-                  if int(r["id"]) != self_id:
-                      found.append(f"{r['id']}({st})")
-          print(",".join(found))
-          PY
-          )
-          if [ -n "$active" ]; then
-            echo "::notice::Skipping weekly cache-warming because port-ci already has active run(s): $active"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v4
-        if: steps.schedule_guard.outputs.skip != 'true'
         with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
+          ref: ${{ github.ref }}
           submodules: false
           fetch-depth: 1
 
-      - name: Guard — 只允许 port/ios15.6
-        if: steps.schedule_guard.outputs.skip != 'true'
+      - name: Keep the pre-rename checkout path (Madeira-15.6)
+        working-directory: ${{ github.workspace }}
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "定时缓存保温构建: $(git rev-parse --short HEAD) $(git branch --show-current)"
-            exit 0
+          old=/Users/runner/work/Madeira/Madeira
+          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
+            mkdir -p "$(dirname "$old")"
+            ln -sfn "$GITHUB_WORKSPACE" "$old"
           fi
+          mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
+
+      - name: Guard — 只允许 port/ios15.6 或 dev
+        run: |
           case "$GITHUB_REF" in
             refs/heads/port/ios15.6) echo "分支正确（正式通道）: $GITHUB_REF" ;;
             refs/heads/dev) echo "分支正确（测试通道）: $GITHUB_REF" ;;
-            *) echo "::error::CI 只允许在 port/ios15.6 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
+            *) echo "::error::CI 只允许在 port/ios15.6 或 dev 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
           esac
 
       - name: Release channel
         id: channel
-        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           if [ "$GITHUB_REF" = "refs/heads/dev" ]; then
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
@@ -160,361 +98,17 @@ jobs:
 
       - name: Resolve environment & submodule metadata
         id: envmeta
-        if: steps.schedule_guard.outputs.skip != 'true'
         run: |
           echo "fexsha=$(git ls-tree HEAD FEX | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "dxmtsha=$(git ls-tree HEAD dxmt | awk '{print $3}')" >> "$GITHUB_OUTPUT"
           echo "winesha=$(git ls-tree HEAD wine | awk '{print $3}')" >> "$GITHUB_OUTPUT"
 
-      - name: Record runner hardware
-        if: steps.schedule_guard.outputs.skip != 'true'
-        run: |
-          echo "Plan host: ubuntu-latest ($RUNNER_ARCH)"
-          uname -m
-          nproc
-
-  deps:
-    name: Deps & Toolchains
-    needs: plan
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - uses: ./.github/actions/ci-deps
-        with:
-          mode: split
-
-  pairing:
-    name: Pairing (Rust)
-    needs: plan
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
       - name: Host toolchain version
         id: host
         run: |
           echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
           echo "rust_version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-pairing
-        with:
-          mode: split
-          xcode: ${{ steps.host.outputs.xcode }}
-          rust_version: ${{ steps.host.outputs.rust_version }}
-
-  llvm:
-    name: LLVM for DXMT
-    needs: plan
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.intel_runner || 'macos-26-intel' }}
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-llvm
-        with:
-          xcode: ${{ steps.host.outputs.xcode }}
-
-  fex:
-    name: FEXCore (iOS + WoW64 + ARM64EC)
-    needs: [plan, deps]
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-fex
-        with:
-          mode: split
-          xcode: ${{ steps.host.outputs.xcode }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
-
-  wine:
-    name: Wine (Unix + PE ntdll + WoW64 loader + Dock + Builtins)
-    needs: [plan, deps]
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-wine
-        with:
-          mode: split
-          xcode: ${{ steps.host.outputs.xcode }}
-          winesha: ${{ needs.plan.outputs.winesha }}
-
-  dxmt:
-    name: DXMT & 32-bit WoW64 Runtime
-    needs: [plan, deps, llvm]
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-dxmt
-        with:
-          mode: split
-          xcode: ${{ steps.host.outputs.xcode }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
-          winesha: ${{ needs.plan.outputs.winesha }}
-
-  wow64:
-    name: 32-bit WoW64 Runtime (Wine i386 + DXMT i386)
-    needs: [plan, deps]
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode != 'single' && !inputs.app_only }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-wow64
-        with:
-          mode: split
-          xcode: ${{ steps.host.outputs.xcode }}
-          winesha: ${{ needs.plan.outputs.winesha }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
-
-  app:
-    name: Build App & Publish IPA
-    needs: [plan, deps, pairing, fex, wine, dxmt, wow64]
-    if: >-
-      always()
-      && needs.plan.result == 'success'
-      && needs.plan.outputs.skip != 'true'
-      && inputs.mode != 'single'
-      && (
-        inputs.app_only == true
-        || (
-          needs.deps.result == 'success'
-          && needs.pairing.result == 'success'
-          && needs.fex.result == 'success'
-          && needs.wine.result == 'success'
-          && needs.dxmt.result == 'success'
-          && needs.wow64.result == 'success'
-        )
-      )
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-          mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
-
-      - name: Host toolchain version
-        id: host
-        run: echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/ci-app
-        with:
-          mode: split
-          app_only: ${{ inputs.app_only && 'true' || 'false' }}
-          xcode: ${{ steps.host.outputs.xcode }}
-          configuration: ${{ needs.plan.outputs.configuration }}
-          debug_dylib: ${{ needs.plan.outputs.debug_dylib }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
-          file: ${{ needs.plan.outputs.file }}
-          tag: ${{ needs.plan.outputs.tag }}
-          title: ${{ needs.plan.outputs.title }}
-          prerelease: ${{ needs.plan.outputs.prerelease }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-
-  single:
-    name: Single-Runner Build (Serial)
-    needs: plan
-    if: ${{ needs.plan.outputs.skip != 'true' && inputs.mode == 'single' }}
-    runs-on: ${{ inputs.arm_runner || 'macos-26' }}
-    timeout-minutes: 360
-    defaults:
-      run:
-        shell: bash
-        working-directory: /Users/runner/work/Madeira/Madeira
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'schedule' && 'port/ios15.6' || github.ref }}
-          submodules: false
-          fetch-depth: 1
-
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
-        working-directory: ${{ github.workspace }}
-        run: |
-          old=/Users/runner/work/Madeira/Madeira
-          if [ "$GITHUB_WORKSPACE" != "$old" ]; then
-            mkdir -p "$(dirname "$old")"
-            ln -sfn "$GITHUB_WORKSPACE" "$old"
-          fi
-          mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
-
-      - name: Host toolchain version
-        id: host
-        run: |
-          echo "xcode=$(xcodebuild -version | tr '\n' '-')" >> "$GITHUB_OUTPUT"
-          echo "rust_version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          echo "Runner: $(uname -m) ($(nproc) cores)"
 
       - name: "[single] stage: deps (disk check)"
         if: ${{ !inputs.app_only }}
@@ -562,7 +156,7 @@ jobs:
         with:
           mode: single
           xcode: ${{ steps.host.outputs.xcode }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
+          fexsha: ${{ steps.envmeta.outputs.fexsha }}
 
       - name: "[single] stage: wine (disk check)"
         if: ${{ !inputs.app_only }}
@@ -575,7 +169,7 @@ jobs:
         with:
           mode: single
           xcode: ${{ steps.host.outputs.xcode }}
-          winesha: ${{ needs.plan.outputs.winesha }}
+          winesha: ${{ steps.envmeta.outputs.winesha }}
 
       - name: "[single] stage: dxmt (disk check)"
         if: ${{ !inputs.app_only }}
@@ -588,9 +182,9 @@ jobs:
         with:
           mode: single
           xcode: ${{ steps.host.outputs.xcode }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
-          winesha: ${{ needs.plan.outputs.winesha }}
+          dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
+          fexsha: ${{ steps.envmeta.outputs.fexsha }}
+          winesha: ${{ steps.envmeta.outputs.winesha }}
 
       - name: "[single] stage: wow64 (disk check)"
         if: ${{ !inputs.app_only }}
@@ -603,8 +197,8 @@ jobs:
         with:
           mode: single
           xcode: ${{ steps.host.outputs.xcode }}
-          winesha: ${{ needs.plan.outputs.winesha }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
+          winesha: ${{ steps.envmeta.outputs.winesha }}
+          dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
 
       - name: "[single] stage: app (disk check)"
         run: |
@@ -616,14 +210,14 @@ jobs:
           mode: single
           app_only: ${{ inputs.app_only && 'true' || 'false' }}
           xcode: ${{ steps.host.outputs.xcode }}
-          configuration: ${{ needs.plan.outputs.configuration }}
-          debug_dylib: ${{ needs.plan.outputs.debug_dylib }}
-          dxmtsha: ${{ needs.plan.outputs.dxmtsha }}
-          fexsha: ${{ needs.plan.outputs.fexsha }}
-          file: ${{ needs.plan.outputs.file }}
-          tag: ${{ needs.plan.outputs.tag }}
-          title: ${{ needs.plan.outputs.title }}
-          prerelease: ${{ needs.plan.outputs.prerelease }}
+          configuration: ${{ steps.channel.outputs.configuration }}
+          debug_dylib: ${{ steps.channel.outputs.debug_dylib }}
+          dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
+          fexsha: ${{ steps.envmeta.outputs.fexsha }}
+          file: ${{ steps.channel.outputs.file }}
+          tag: ${{ steps.channel.outputs.tag }}
+          title: ${{ steps.channel.outputs.title }}
+          prerelease: ${{ steps.channel.outputs.prerelease }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload single-runner logs

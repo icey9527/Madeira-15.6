@@ -1,0 +1,111 @@
+name: 构建保活
+
+# GitHub Actions cache 默认 7 天未访问即删除，所以按 5 天做保活（留 2 天重试余量）。
+# 每天检查一次主构建（ci.yml）：
+# - 已有构建在跑/排队：不重复触发
+# - 5 天内有构建成功过：不触发
+# - 超过 5 天没有成功构建（或从未成功）：触发一次
+# - 保活触发的构建失败：下次每日检查继续重试，直到成功（两次 dispatch 之间至少间隔 12 小时，防连点刷爆用量）
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制触发（忽略 5 天间隔，仍不与在跑构建重复）"
+        type: boolean
+        default: false
+      arm_runner:
+        description: "macOS arm64 runner 标签"
+        type: string
+        default: "macos-26"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: build-keepalive
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_WORKFLOW: "ci.yml"
+      TARGET_REF: "dev"
+      FORCE: ${{ inputs.force || false }}
+      ARM_RUNNER: ${{ inputs.arm_runner || 'macos-26' }}
+    steps:
+      - name: 检查并按需触发保活构建
+        run: |
+          set -euo pipefail
+          dispatch=$(python3 - <<'PY'
+          import datetime, json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          wf = os.environ["TARGET_WORKFLOW"]
+          force = os.environ.get("FORCE", "false").lower() == "true"
+
+          def age_days(ts: str) -> float:
+              t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+              return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 86400.0
+
+          def list_runs(query: str):
+              out = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/workflows/{wf}/runs?{query}"],
+                  text=True,
+              )
+              return json.loads(out).get("workflow_runs", [])
+
+          active = [r for r in list_runs("per_page=30") if r.get("status") != "completed"]
+          if active:
+              print(f"已有构建在跑/排队（{len(active)} 个），不重复触发。", file=sys.stderr)
+              print("0")
+              sys.exit(0)
+
+          if force:
+              print("强制触发保活构建。", file=sys.stderr)
+              print("1")
+              sys.exit(0)
+
+          success_runs = list_runs("status=success&per_page=5")
+          if success_runs:
+              last_ok = success_runs[0]["created_at"]
+              ok_age = age_days(last_ok)
+              print(f"最近成功构建: {last_ok}（距今 {ok_age:.2f} 天）", file=sys.stderr)
+              if ok_age < 5.0:
+                  print("5 天内已有构建成功，不触发。", file=sys.stderr)
+                  print("0")
+                  sys.exit(0)
+          else:
+              print("未找到历史成功构建记录。", file=sys.stderr)
+
+          # 超过 5 天未成功构建（或从未成功）：检查上次保活/手动触发是否在 12 小时内
+          dispatch_runs = list_runs("event=workflow_dispatch&per_page=5")
+          if dispatch_runs:
+              last_disp = dispatch_runs[0]
+              disp_age = age_days(last_disp["created_at"])
+              if last_disp.get("conclusion") != "success" and disp_age < 0.5:
+                  print(
+                      f"上次保活/手动构建（{last_disp['created_at']}）失败距今仅 {disp_age*24:.1f} 小时，等明天再重试。",
+                      file=sys.stderr,
+                  )
+                  print("0")
+                  sys.exit(0)
+
+          print("已超过 5 天未成功构建（或上次保活失败待重试），触发一次保活构建。", file=sys.stderr)
+          print("1")
+          PY
+          )
+
+          if [ "$dispatch" = "1" ]; then
+            gh workflow run "$TARGET_WORKFLOW" \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "$TARGET_REF" \
+              -f arm_runner="$ARM_RUNNER" \
+              -f app_only=false
+            echo "已触发 $TARGET_WORKFLOW @ $TARGET_REF (arm_runner=$ARM_RUNNER)"
+          fi
