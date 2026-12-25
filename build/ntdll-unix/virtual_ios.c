@@ -28455,6 +28455,19 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
                      cached_limit >> 20 ); }
             info->MmHighestPhysicalPage = max( 1, cached_limit / page_size );
         }
+        /* Opt-in override (upstream #718): madeira.cfg totalphys-force = N reports N MB
+         * even when N exceeds hw.memsize, for games that gate startup on a minimum RAM check. */
+        {
+            static long long forced_mb = -1;
+            if (forced_mb < 0)
+            {
+                forced_mb = madeira_cfg_int( "totalphys-force", 0 );
+                if (forced_mb > 0)
+                    dprintf( 2, "[totalphys-force] overriding reported physical memory -> %lld MB\n", forced_mb );
+            }
+            if (forced_mb > 0)
+                info->MmHighestPhysicalPage = max( 1, ((unsigned long long)forced_mb * 1024ull * 1024ull) / page_size );
+        }
     }
 #elif defined(_SC_PHYS_PAGES)
     LONG64 phys_pages = sysconf( _SC_PHYS_PAGES );
