@@ -383,8 +383,11 @@ public:
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
 
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
+    /* Upstream 64751858 (0074-dxmt-finish-queries): End() erases the query
+     * from building_visibility_queries, invalidating range-for iterators. */
+    while (!ctx_state.building_visibility_queries.empty()) {
+      Com<IMTLD3DOcclusionQuery> query = ctx_state.building_visibility_queries.begin()->second.first;
+      End(query.ptr());
     }
     ctx_state.building_visibility_queries.clear();
     D3D11_ASSERT(
