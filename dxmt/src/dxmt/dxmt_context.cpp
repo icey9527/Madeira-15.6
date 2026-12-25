@@ -7,6 +7,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
+#include "util_env.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
 #include <cstdlib>
@@ -40,6 +41,13 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterNearest;
   dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterNearest;
   dummy_sampler_info_.mip_filter = WMTSamplerMipFilterNotMipmapped;
+  // madeira [null-sampler]: in Direct3D 10 to 12 a slot with no sampler has the default sampler: linear in all three filters,
+  // with mipmaps, clamped. env.MADEIRA_DXMT_NULL_SAMPLER = 0: nearest texel of the top level, as before.
+  if (env::getEnvVar("MADEIRA_DXMT_NULL_SAMPLER") != "0") {
+    dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterLinear;
+    dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterLinear;
+    dummy_sampler_info_.mip_filter = WMTSamplerMipFilterLinear;
+  }
   dummy_sampler_info_.lod_min_clamp = 0.0f;
   dummy_sampler_info_.lod_max_clamp = FLT_MAX;
   dummy_sampler_info_.max_anisotroy = 1;
