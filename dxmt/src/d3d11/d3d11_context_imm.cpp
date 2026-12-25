@@ -1,4 +1,5 @@
 #include "config/config.hpp"
+#include "util_env.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
@@ -77,6 +78,13 @@ public:
       cmd_queue(cmd_queue),
       ctx_state({cmd_queue}),
       d3dmt_(this, mutex) {
+        /* ctx-serialize. From BCD 0.1.1024 tools/patch-d3d11-src-serialize.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only,
+         * additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-22. Only the initial state changes: the game
+         * may still call SetMultithreadProtected later. */
+        if (env::getEnvVar("MADEIRA_D3D11_SERIALIZE") == "1") {
+          d3dmt_.SetMultithreadProtected(TRUE);
+          WARN("[d3d11-mt] immediate context protection on at creation (MADEIRA_D3D11_SERIALIZE)");
+        }
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
         /* ml1246: 0 = never rename a staging resource that would need a fresh buffer */
         staging_rename_budget_ =
