@@ -517,6 +517,9 @@ public:
 
     if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0)
       return;
+    // madeira [ds-staging]: a depth-stencil format still takes no update from the CPU
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) && !(DstFormat.Flag & MTL_DXGI_FORMAT_TYPELESS))
+      return;
 
     switch (Dst_.Dimension) {
     default: {
