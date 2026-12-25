@@ -348,6 +348,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   dxmt::mutex mutex_cs_;
 
+  /* Upstream c64a138c (0044-dxmt-compile-join): scheduler_ is declared before
+   * the pipeline maps, so destroy order would free the maps under running
+   * workers. Declare this last so workers join first. */
+  struct StopWorkersFirst {
+    task_scheduler<ThreadpoolWork *> &scheduler;
+    ~StopWorkersFirst() {
+      if (env::getEnvVar("MADEIRA_D3D11_COMPILE_JOIN") != "0")
+        scheduler.stop();
+    }
+  } stop_workers_first_{scheduler_};
+
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
