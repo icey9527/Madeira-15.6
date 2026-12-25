@@ -12564,6 +12564,28 @@ static NTSTATUS ios_stub_unix_call_ok(void *args) {
  * be a table of stubs. 4096 slots covers the largest builtin enum
  * (opengl32 funcs_count = 3107). */
 #define IOS_STUB_TABLE_SIZE 4096
+/* gl-empty-extensions. From the BCD fork by thebcd69 (build/ntdll-unix/virtual_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * Far Cry 4's hardware detection (systemdetection64.dll) asks for the OpenGL extension list although it got no OpenGL, and
+ * its own strstr stops the game on the missing string (exit 0x80000003). env.MADEIRA_GL_EMPTY_EXTENSIONS = 1 (off without
+ * it): a 64-bit program without an OpenGL backend gets an empty list; every other OpenGL call fails as before.
+ * 127 is unix_glGetString in wine/dlls/opengl32/unixlib.h. */
+#define IOS_GL_UNIX_GLGETSTRING 127
+#define IOS_GL_EXTENSIONS 0x1f03
+struct ios_gl_get_string_params { void *teb; unsigned int name; const unsigned char *ret; };
+
+static NTSTATUS ios_gl_stub_get_string( void *args )
+{
+    static const unsigned char empty[1];
+    static _Thread_local int said;
+    const char *e = getenv( "MADEIRA_GL_EMPTY_EXTENSIONS" );
+    struct ios_gl_get_string_params *p = args;
+    NTSTATUS status = ios_stub_unix_call( args );
+
+    if (!e || e[0] != '1' || e[1] || NtCurrentTeb()->WowTebOffset || p->name != IOS_GL_EXTENSIONS) return status;
+    p->ret = empty;
+    if (!said++) dprintf( 2, "[gl-empty-ext] glGetString(GL_EXTENSIONS) -> \"\" (env.MADEIRA_GL_EMPTY_EXTENSIONS = 1)\n" );
+    return STATUS_SUCCESS;
+}
 static unixlib_entry_t ios_stub_unix_call_table[IOS_STUB_TABLE_SIZE];
 /* opengl32 variant: process_attach / thread_attach / process_detach
  * (codes 0-2 in dlls/opengl32/unixlib.h) return SUCCESS so DllMain lets
@@ -12580,6 +12602,7 @@ static void ios_init_stub_tables(void)
     ios_gl_stub_unix_call_table[0] = ios_stub_unix_call_ok;  /* process_attach */
     ios_gl_stub_unix_call_table[1] = ios_stub_unix_call_ok;  /* thread_attach */
     ios_gl_stub_unix_call_table[2] = ios_stub_unix_call_ok;  /* process_detach */
+    ios_gl_stub_unix_call_table[IOS_GL_UNIX_GLGETSTRING] = ios_gl_stub_get_string;   /* gl-empty-extensions */
 }
 
 /* DXMT's unix call table, statically linked into Madeira.app via
@@ -13445,6 +13468,44 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
 #endif
 }
 
+
+/* commit-guard-clear. From the BCD fork by thebcd69 (build/ntdll-unix/virtual_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * Half-Life 2 with its built-in browser died 9 s after the start: a commit of 4 KB pages was unreadable because another 4 KB
+ * page of the same 16 KB host page still had a guard bit, although nothing was committed there (Windows gives an uncommitted
+ * page no guard). env.MADEIRA_COMMIT_GUARD_CLEAR = 1 (off without it) clears such a leftover bit before the commit; a
+ * committed page's guard bit stays. */
+static int ios_commit_guard_clear_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_COMMIT_GUARD_CLEAR" );
+        on = e && e[0] == '1' && !e[1];
+    }
+    return on;
+}
+
+static void ios_commit_guard_clear( const void *base, size_t size, ULONG protect )
+{
+    static unsigned said;
+    const char *a = base, *e = a + size, *lo = ROUND_ADDR( a, host_page_mask ), *hi, *p;
+
+    if (!ios_commit_guard_clear_on() || (protect & PAGE_GUARD) || !size) return;
+    hi = (const char *)ROUND_ADDR( e - 1, host_page_mask ) + host_page_size;
+    for (p = lo; p < hi; p += page_size)
+    {
+        BYTE v;
+        if (p >= a && p < e) continue;   /* the commit's own pages */
+        v = get_page_vprot( p );
+        if ((v & VPROT_GUARD) && !(v & VPROT_COMMITTED))
+        {
+            set_page_vprot_bits( p, page_size, 0, VPROT_GUARD );
+            if (said++ < 16)
+                dprintf( 2, "[commit-guard] MADEIRA_COMMIT_GUARD_CLEAR=1: guard bit cleared on the uncommitted page %p (vprot was 0x%02x) beside the commit %p+0x%lx\n",
+                         p, v, base, (unsigned long)size );
+        }
+    }
+}
 
 /***********************************************************************
  *           set_page_vprot_exec_write_protect
@@ -31999,7 +32060,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )))
+        else if (ios_commit_guard_clear( base, size, protect ), !(status = set_protection( view, base, size, protect )))
         {
             unsigned int sv = 0;
             ios_swap_init();
