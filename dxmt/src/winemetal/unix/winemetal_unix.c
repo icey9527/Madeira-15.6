@@ -2301,6 +2301,7 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
       }
     }
     descriptor.vertexDescriptor = vdesc;
+    [vdesc release];   /* descriptor copies vdesc; alloc/init above leaked it */
   }
 
   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
