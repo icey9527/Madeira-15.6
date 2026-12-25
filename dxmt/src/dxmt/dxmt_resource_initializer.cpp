@@ -1,5 +1,6 @@
 #include <memory>
 #include <atomic>
+#include "util_env.hpp"
 #include "Metal.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_format.hpp"
@@ -15,6 +16,19 @@
 #include "util_madeira_switch.hpp"
 
 namespace dxmt {
+
+/* The macros below flush and `continue` when something is full: that has to run
+ * the block again, so it is a loop, not a do/while(0) (which `continue` leaves,
+ * dropping the upload). Three tries: one after a flush, one more after the zero
+ * buffer was let go; a buffer that cannot be made at all must not loop forever. */
+#define INIT_RETRY for (unsigned attempt = 0; attempt < initAttempts(); attempt++)
+
+/* env.MADEIRA_DXMT_INIT_RETRY = 0: one try, as before. */
+static unsigned
+initAttempts() {
+  static const unsigned attempts = env::getEnvVar("MADEIRA_DXMT_INIT_RETRY") != "0" ? 3 : 1;
+  return attempts;
+}
 
 #define ALLOC_BLIT(type, cmd)                                                                                          \
   type *cmd = nullptr;                                                                                                 \
@@ -74,7 +88,7 @@ uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  INIT_RETRY {
     RETAIN(buffer);
     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
     fill->type = WMTBlitCommandFillBuffer;
@@ -82,8 +96,8 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
     fill->offset = offset;
     fill->length = length;
     fill->value = 0;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -96,7 +110,7 @@ ResourceInitializer::initDepthStencilWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -119,8 +133,8 @@ ResourceInitializer::initDepthStencilWithZero(
       info->stencil.slice = slice;
       info->stencil.level = level;
     }
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -133,7 +147,7 @@ ResourceInitializer::initRenderTargetWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -146,8 +160,8 @@ ResourceInitializer::initRenderTargetWithZero(
     info->colors[0].store_action = WMTStoreActionStore;
     info->colors[0].slice = slice;
     info->colors[0].level = level;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -218,7 +232,7 @@ ResourceInitializer::initWithZero(
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  INIT_RETRY {
     ALLOC_ZERO(zero, total_bytes_needed);
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
@@ -233,15 +247,15 @@ ResourceInitializer::initWithZero(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   if (texture->isNV12()) {
     uint32_t uv_w = std::max(1u, width_sub >> 1);
     uint32_t uv_h = std::max(1u, (height_sub + 1) >> 1);
     size_t uv_bpr = (size_t)uv_w * 2;
     size_t uv_bytes = uv_bpr * uv_h;
-    do {
+    INIT_RETRY {
       ALLOC_ZERO(zero_uv, uv_bytes);
       RETAIN(allocation);
       ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
@@ -256,7 +270,8 @@ ResourceInitializer::initWithZero(
       copy_uv->slice = slice;
       copy_uv->level = level;
       copy_uv->origin = {0, 0, 0};
-    } while (0);
+      break;
+    }
   }
 
   return current_seq_id_;
@@ -761,7 +776,7 @@ ResourceInitializer::initWithData(
   if (upload_bytes_since_flush_ &&
       upload_bytes_since_flush_ + total_bytes_needed > kResourceInitializerFlushThreshold)
     flushInternal();
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
@@ -792,8 +807,8 @@ ResourceInitializer::initWithData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   if (texture->isNV12()) {
     uint32_t uv_w = std::max(1u, width_sub >> 1);
@@ -804,7 +819,7 @@ ResourceInitializer::initWithData(
     if (upload_bytes_since_flush_ &&
         upload_bytes_since_flush_ + uv_total_bytes > kResourceInitializerFlushThreshold)
       flushInternal();
-    do {
+    INIT_RETRY {
       RETAIN(allocation);
       ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
       ALLOC_GPU(temp_uv, uv_total_bytes);
@@ -829,7 +844,8 @@ ResourceInitializer::initWithData(
       copy_uv->slice = slice;
       copy_uv->level = level;
       copy_uv->origin = {0, 0, 0};
-    } while (0);
+      break;
+    }
   }
 
   return current_seq_id_;
