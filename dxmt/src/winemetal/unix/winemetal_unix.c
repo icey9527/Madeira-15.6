@@ -5880,6 +5880,19 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
 }
 #endif
 
+/* madeira [edr-defaults]: on iOS the two display queries below left most of their answer unwritten, so the
+ * presenter scaled a PQ (HDR10) picture by whatever was on the stack and DXGI and NVAPI reported random display
+ * primaries. On by default: an sRGB (BT.709, D65) display with no headroom is reported. 0: as before. */
+static int
+madeira_edr_defaults(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_EDR_DEFAULTS");
+    on = (e && *e == '0') ? 0 : 1;
+  }
+  return on;
+}
+
 static NTSTATUS
 _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
@@ -5889,6 +5902,16 @@ _WMTGetDisplayDescription(void *obj) {
   desc_out->maximum_edr_color_component_value = 1.0;
   desc_out->maximum_reference_edr_color_component_value = 0.0;
   desc_out->maximum_potential_edr_color_component_value = 1.0;
+  if (madeira_edr_defaults()) {
+    desc_out->red_primaries[0] = 0.64f;
+    desc_out->red_primaries[1] = 0.33f;
+    desc_out->green_primaries[0] = 0.30f;
+    desc_out->green_primaries[1] = 0.60f;
+    desc_out->blue_primaries[0] = 0.15f;
+    desc_out->blue_primaries[1] = 0.06f;
+    desc_out->white_points[0] = 0.3127f;
+    desc_out->white_points[1] = 0.3290f;
+  }
 #else
   CGDirectDisplayID display_id = params->handle;
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
@@ -6044,6 +6067,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
     ios_frame_game_tick();
 
   params->version = 0;
+  if (madeira_edr_defaults()) {
+    params->colorspace = WMTColorSpaceSRGB;
+    params->edr_value.maximum_edr_color_component_value = 1.0;
+    params->edr_value.maximum_potential_edr_color_component_value = 1.0;
+  }
 #if TARGET_OS_IOS
   (void)layer;
   return STATUS_SUCCESS;
