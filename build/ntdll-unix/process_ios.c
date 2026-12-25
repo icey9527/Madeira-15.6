@@ -505,7 +505,7 @@ static int ios_child_slot_gone( int i, double now )
 static int ios_child_is_helper( const char *name )
 {
     static int legacy = -1;
-    static const char *const parts[] = { "crs-handler", "handler", "report", "helper" };
+    static const char *const parts[] = { "crs-handler", "crs-video", "handler", "report", "helper" };
     static const char *const after_crash[] = { "pad", "rpt", "send", "dump", "log", "monitor", "service", "submit",
                                                "upload", "client", "server", "collect", "watch", "guard", "daemon",
                                                "catch", "notif", "telemetry", "analy", "diag", "trace", "detect",
@@ -1399,7 +1399,7 @@ static void madeira_steam_session_log( const UNICODE_STRING *image )
     /* Helpers a game spawns (a shader compiler such as fxc.exe, installers,
      * crash reporters such as Nixxes' crs-handler.exe) are not the game. */
     {
-        static const char * const helpers[] = { "fxc", "redist", "dxsetup", "crash", "crs-handler", "setup", "install" };
+        static const char * const helpers[] = { "fxc", "redist", "dxsetup", "crash", "crs-handler", "crs-video", "setup", "install" };
         char lower[64];
         for (i = 0; i <= n; i++) lower[i] = (name[i] >= 'A' && name[i] <= 'Z') ? name[i] + 32 : name[i];
         for (i = 0; i < sizeof(helpers) / sizeof(helpers[0]); i++) if (strstr( lower, helpers[i] )) return;
