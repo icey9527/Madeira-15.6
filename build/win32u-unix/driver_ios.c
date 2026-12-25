@@ -59,6 +59,10 @@ extern BOOL winios_pProcessEvents( DWORD mask ) __attribute__((weak));
 extern void winios_pSetCursor( HWND hwnd, HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyCursorIcon( HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyWindow( HWND hwnd ) __attribute__((weak));
+/* sysparams_ios.c, display-follow-borderless */
+extern int ios_display_follow_enabled(void);
+extern void ios_display_follow_window( HWND hwnd, UINT swp_flags, const RECT *visible );
+extern void ios_display_follow_window_gone( HWND hwnd );
 extern UINT winios_pShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp ) __attribute__((weak));
 extern void winios_pWindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                       const struct window_rects *new_rects, struct window_surface *surface ) __attribute__((weak));
@@ -1422,6 +1426,7 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
                                            const struct window_rects *new_rects, struct window_surface *surface )
 {
     ios_note_fullscreen_show( hwnd, swp_flags, &new_rects->visible );
+    if (ios_display_follow_enabled()) ios_display_follow_window( hwnd, swp_flags, &new_rects->visible );
 
     /* desktop mode, or a top-level window in game mode (Winios.m draws it
      * in its transparent game-mode overlay, never the desktop backdrop that
@@ -2554,6 +2559,13 @@ static BOOL load_desktop_driver( HWND hwnd )
  * Each entry point simply loads the real driver and chains to it.
  */
 
+/* display-follow-borderless: the monitor gets its size back before Winios.m's own pDestroyWindow runs */
+static void winios_drv_destroy_window( HWND hwnd )
+{
+    ios_display_follow_window_gone( hwnd );
+    if (winios_pDestroyWindow) winios_pDestroyWindow( hwnd );
+}
+
 static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
@@ -2582,7 +2594,8 @@ static void load_display_driver(void)
          * and SET_USER_FUNC falls back to nulldrv_*. Real impls live
          * in app/Madeira/Winios/Winios.m and link in via Madeira.app. */
         if (winios_pCreateWindow)        winios_user_driver.pCreateWindow        = winios_drv_create_window;   /* [win-create] */
-        if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = winios_pDestroyWindow;
+        if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = ios_display_follow_enabled() ? winios_drv_destroy_window
+                                                                                                              : winios_pDestroyWindow;
         if (winios_pProcessEvents)       winios_user_driver.pProcessEvents       = winios_drv_process_events;
         if (winios_desktop_mode())       winios_user_driver.pSetCursor           = winios_drv_set_cursor;
         /* direct mode: inert (like winios_pSetCursor) until the app enables it */
