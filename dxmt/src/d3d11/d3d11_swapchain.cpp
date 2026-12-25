@@ -1088,7 +1088,14 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  SetRotation(DXGI_MODE_ROTATION Rotation) final { IMPLEMENT_ME; };
+  SetRotation(DXGI_MODE_ROTATION Rotation) final {
+    /* Upstream b1dc67ca (0083-dxmt-swapchain-rotation): accept IDENTITY/UNSPECIFIED
+     * so SDL2's D3D11 renderer does not abort on swapchain creation. */
+    const bool plain = Rotation == DXGI_MODE_ROTATION_UNSPECIFIED || Rotation == DXGI_MODE_ROTATION_IDENTITY;
+    if (!plain)
+      ERR("[swapchain-rotation] refused rotation ", (unsigned)Rotation);
+    return plain ? S_OK : DXGI_ERROR_INVALID_CALL;
+  };
 
   HRESULT
   STDMETHODCALLTYPE
