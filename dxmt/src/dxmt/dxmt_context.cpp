@@ -2026,9 +2026,36 @@ ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear,
   return &render->stencil;
 }
 
+/* env.MADEIRA_D3D9_PART_RESOLVE = 0: a shader resolve is always folded into the draw pass, as before. */
+static bool
+partResolveCheck() {
+  static const bool on = env::getEnvVar("MADEIRA_D3D9_PART_RESOLVE") != "0";
+  return on;
+}
+
 ArgumentEncodingContext::ResolveSignatureMatchResult
 ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, ResolveEncoderData *resolve) {
   ResolveSignatureMatchResult ret{};
+  /* A shader resolve (pso set, Direct3D 9 only) can be a part of the source, go
+   * to another place or into another format. Metal's own resolve can do none of
+   * that: it always resolves the whole attachment, 1:1 and in one format. */
+  if (resolve->is_depth && partResolveCheck())
+    return ret;
+  if (resolve->pso && partResolveCheck()) {
+    auto &src = resolve->src->allocation->descriptor;
+    auto &dst = resolve->dst->allocation->descriptor;
+    const auto src_key = resolve->src->key, dst_key = resolve->dst->key;
+    const uint64_t w = src->width(src_key), h = src->height(src_key);
+    if (src->pixelFormat(src_key) != dst->pixelFormat(dst_key) || dst->width(dst_key) != w || dst->height(dst_key) != h)
+      return ret;
+    if (resolve->src_rect && (resolve->src_rect->x || resolve->src_rect->y))
+      return ret;
+    if (resolve->dst_origin.x || resolve->dst_origin.y)
+      return ret;
+    if ((resolve->resolve_size.width && resolve->resolve_size.width != w) ||
+        (resolve->resolve_size.height && resolve->resolve_size.height != h))
+      return ret;
+  }
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &color = render->colors[i];
     if (!color.attachment)

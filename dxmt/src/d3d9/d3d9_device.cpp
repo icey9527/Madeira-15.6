@@ -5046,6 +5046,7 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
   obj_handle_t src_texture_handle = src->metalTexture().handle;
   obj_handle_t dst_buffer_handle = dst->metalBuffer().handle;
   uint32_t src_mip = src->mipLevel();
+  uint32_t src_slice = src->arraySlice();
   uint32_t dst_pitch = dst->pitch();
   uint32_t width = sd.Width;
   uint32_t height = sd.Height;
@@ -5070,13 +5071,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
     WMT::Reference<WMT::Buffer> dst_buf_retain(dst->metalBuffer());
     auto *chunk = m_dxmtQueue->CurrentChunk();
     chunk->emitcc([src_tex_retain = std::move(src_tex_retain), dst_buf_retain = std::move(dst_buf_retain),
-                   src_texture_handle, dst_buffer_handle, src_mip, dst_pitch, width, height, row_count, event_handle,
+                   src_texture_handle, dst_buffer_handle, src_mip, src_slice, dst_pitch, width, height, row_count, event_handle,
                    signal_seq](ArgumentEncodingContext &ctx) mutable {
       ctx.startBlitPass();
       auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
       cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
       cmd.src = src_texture_handle;
-      cmd.slice = 0;
+      cmd.slice = src_slice;
       cmd.level = src_mip;
       cmd.origin = WMTOrigin{0, 0, 0};
       cmd.size = WMTSize{width, height, 1};
@@ -5221,13 +5222,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
           const uint64_t slot_offset = static_cast<uint64_t>(slot) * kLateSlotStride;
           auto *late_chunk = m_dxmtQueue->CurrentChunk();
           late_chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, staging_handle,
-                              slot_offset, dst_pitch, width, height, row_count, src_mip, event_handle,
+                              slot_offset, dst_pitch, width, height, row_count, src_mip, src_slice, event_handle,
                               late_signal](ArgumentEncodingContext &ctx) mutable {
             ctx.startBlitPass();
             auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
             cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd.src = src_texture_handle;
-            cmd.slice = 0;
+            cmd.slice = src_slice;
             cmd.level = src_mip;
             cmd.origin = WMTOrigin{0, 0, 0};
             cmd.size = WMTSize{width, height, 1};
@@ -5262,13 +5263,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
 
   auto *chunk = m_dxmtQueue->CurrentChunk();
   chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
-                 dst_pitch, width, height, row_count, src_mip, event_handle,
+                 dst_pitch, width, height, row_count, src_mip, src_slice, event_handle,
                  signal_seq](ArgumentEncodingContext &ctx) mutable {
     ctx.startBlitPass();
     auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
     cmd.src = src_texture_handle;
-    cmd.slice = 0;
+    cmd.slice = src_slice;
     cmd.level = src_mip;
     cmd.origin = WMTOrigin{0, 0, 0};
     cmd.size = WMTSize{width, height, 1};
