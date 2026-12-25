@@ -2233,6 +2233,7 @@ private:
   struct PendingClear {
     bool color_valid = false;
     double color[4] = {}; // linear RGBA in [0, 1]
+    bool srgb_write = false; // D3DRS_SRGBWRITEENABLE when Clear was called
     bool depth_valid = false;
     float depth = 1.0f;
     bool stencil_valid = false;

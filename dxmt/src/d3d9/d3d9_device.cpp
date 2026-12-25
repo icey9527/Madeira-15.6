@@ -1223,7 +1223,11 @@ MTLD3D9Device::drainPendingClear() {
   // one Clear encoder per bound colour target; each folds into the next
   // matching Render's loadAction.
   if (pc.color_valid) {
-    const bool srgb_write_pass = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
+    // madeira [d3d9-clear-srgb]: the state Clear was called with, not the one a
+    // later SetRenderState left (DXVK and the partial clear below read it in
+    // Clear). MADEIRA_D3D9_CLEAR_SRGB=0 is the old way.
+    static const bool clear_srgb = env::getEnvVar("MADEIRA_D3D9_CLEAR_SRGB") != "0";
+    const bool srgb_write_pass = clear_srgb ? pc.srgb_write : m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
     for (unsigned i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i) {
       MTLD3D9Surface *rt = m_renderTargets[i].ptr();
       if (!rt || IsNullFormat(rt->desc().Format))
@@ -6808,6 +6812,7 @@ MTLD3D9Device::applyRedirectClearPending() {
   // A newer staged Clear for the current attachments wins per-field.
   if (pc.color_valid && !m_pendingClear.color_valid) {
     m_pendingClear.color_valid = true;
+    m_pendingClear.srgb_write = pc.srgb_write;
     for (int i = 0; i < 4; ++i)
       m_pendingClear.color[i] = pc.color[i];
   }
@@ -7041,6 +7046,7 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     if (Flags & D3DCLEAR_TARGET) {
       // Decode D3DCOLOR (0xAARRGGBB). DXVK DecodeD3DCOLOR same shape.
       m_pendingClear.color_valid = true;
+      m_pendingClear.srgb_write = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
       m_pendingClear.color[0] = ((Color >> 16) & 0xFF) / 255.0;
       m_pendingClear.color[1] = ((Color >> 8) & 0xFF) / 255.0;
       m_pendingClear.color[2] = (Color & 0xFF) / 255.0;
