@@ -1,8 +1,10 @@
+#include <atomic>
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "dxmt_format.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
+#include "util_env.hpp"
 #include "util_math.hpp"
 
 namespace dxmt {
@@ -297,6 +299,38 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
   return S_OK;
 }
 
+/* Upstream b1dc67ca (0082-dxmt-tex-limit): return E_INVALIDARG for textures
+ * exceeding Direct3D 11 limits instead of letting Metal abort the process.
+ * env.MADEIRA_DXMT_TEX_LIMIT = 0 disables the guard. */
+static bool
+TextureOverLimit(D3D11_RESOURCE_DIMENSION Dimension, UINT Width, UINT Height, UINT Depth, UINT ArraySize) {
+  bool over = false;
+  switch (Dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    over = Width > D3D11_REQ_TEXTURE1D_U_DIMENSION || ArraySize > D3D11_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION;
+    break;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    over = Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+           ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    break;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    over = Width > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || Height > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+           Depth > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+    break;
+  default:
+    break;
+  }
+  if (!over)
+    return false;
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_TEX_LIMIT") != "0";
+  static std::atomic<unsigned> seen{0};
+  const unsigned n = ++seen;
+  if (n <= 8 || !(n & (n - 1)))
+    WARN("[tex-limit] ", on ? "refused " : "passed on (switch off) ", Width, "x", Height, "x", Depth,
+         " array=", ArraySize, " dimension=", (unsigned)Dimension, " #", n);
+  return on;
+}
+
 HRESULT
 CreateMTLTextureDescriptorInternal(
     MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION Dimension, UINT Width,
@@ -304,6 +338,8 @@ CreateMTLTextureDescriptorInternal(
     UINT CPUAccessFlags, UINT MiscFlags, D3D11_USAGE Usage, UINT MipLevels,
     DXGI_FORMAT Format, WMTTextureInfo *pDescOut) {
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
+    return E_INVALIDARG;
+  if (TextureOverLimit(Dimension, Width, Height, Depth, ArraySize))
     return E_INVALIDARG;
 
   MTL_DXGI_FORMAT_DESC metal_format;
