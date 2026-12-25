@@ -110,6 +110,9 @@ private:
   // report the real Issue -> completion latency (the number that says whether
   // the poll loop is waiting on the GPU or on dxmt's own submission policy).
   uint64_t m_issue_ns = 0;
+  // madeira [d3d9-query-stuck]: DXMT_D9_QUERY_LOST_MS answered this OCCLUSION query as visible; until the next
+  // Issue(END) every poll gets the same answer.
+  bool m_lost_answered = false;
   // Self-pin shape mirrors MTLD3D9StateBlock: keep `this` alive
   // across the public 1->0 transition long enough for the override
   // to drop the device pin safely.
