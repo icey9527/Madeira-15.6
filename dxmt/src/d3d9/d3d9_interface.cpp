@@ -163,9 +163,21 @@ isPresentableFullscreenExtent(UINT adapter, UINT width, UINT height, UINT refres
       continue;
     return true;
   }
-  return std::any_of(std::begin(kPresentableExtents), std::end(kPresentableExtents), [&](const auto &e) {
-    return e.width == width && e.height == height;
-  });
+  if (std::any_of(std::begin(kPresentableExtents), std::end(kPresentableExtents), [&](const auto &e) {
+        return e.width == width && e.height == height;
+      }))
+    return true;
+  /* madeira [d3d9-any-extent]. From BCD 0.1.1024 tools/patch-dxmt-fullscreen-extent.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+   * Blur passes a refresh rate it never set, Monkey Island: Special Edition a size saved on another screen; both were refused
+   * and stopped. The picture is scaled to the screen here, no mode is set, so any sane size can be shown.
+   * MADEIRA_D3D9_ANY_EXTENT=0: refused, as before. */
+  static const bool any = env::getEnvVar("MADEIRA_D3D9_ANY_EXTENT") != "0";
+  if (!any || width < 320 || height < 200 || width > 7680 || height > 4320)
+    return false;
+  static std::atomic<unsigned> said{0};
+  if (said++ < 4)
+    Logger::warn(str::format("[d3d9-any-extent] fullscreen ", width, "x", height, "@", refreshRate, " is not a listed mode; accepted"));
+  return true;
 }
 
 // MADEIRA: the [d3d9-modes] trace (declared in d3d9_interface.hpp).
