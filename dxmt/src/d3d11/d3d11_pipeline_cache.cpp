@@ -5,6 +5,7 @@
 #include "d3d11_pipeline.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "dxmt_tasks.hpp"
+#include "util_env.hpp"
 #include "log/log.hpp"
 #include "config/config.hpp"   /* ml1222: d3d11.keepShaderIR */
 #include "sha1/sha1_util.hpp"
