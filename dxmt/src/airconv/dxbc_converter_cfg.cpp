@@ -653,6 +653,8 @@ read_control_flow(
     }
     default:
       bb_current->instructions.push_back(readInstruction(Inst, shader_info, phase));
+      if (shader_info.unhandled_opcode) /* madeira [unhandled-op]: the caller refuses the shader */
+        return {};
       break;
     }
   }
