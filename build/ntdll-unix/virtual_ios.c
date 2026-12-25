@@ -30075,6 +30075,48 @@ struct thread_stack_info
     BOOL   is_wow;
 };
 
+/* Upstream 64751858 (issue #82): the 32-bit TEB holds guest addresses (host
+ * address minus the base of the program's window), while ptr is a host address.
+ * Comparing them directly meant the guard page of a 32-bit stack never matched
+ * its stack, returning STATUS_GUARD_PAGE_VIOLATION instead of
+ * STATUS_STACK_OVERFLOW. env.MADEIRA_WOW_STACK_OVERFLOW = 0 disables this fix.
+ * Also called on the Mach exception thread via is_inside_thread_stack_teb. */
+static int ios_wow_stack_overflow_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_WOW_STACK_OVERFLOW" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static BOOL ios_wow_thread_stack( WOW_TEB *wow_teb, void *ptr, struct thread_stack_info *stack )
+{
+    const struct ios_wow_window *w = ios_wow_stack_overflow_on() ? ios_wow_live_slot_for_addr( wow_teb ) : NULL;
+    ULONG_PTR base = w ? w->base : 0;
+    size_t min_guaranteed = max( page_size * (is_win64 ? 2 : 1), host_page_size );
+
+    stack->start = (char *)(base + wow_teb->DeallocationStack);
+    stack->limit = (char *)(base + wow_teb->Tib.StackLimit);
+    stack->end   = (char *)(base + wow_teb->Tib.StackBase);
+    stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
+    stack->is_wow = TRUE;
+    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+}
+
+static ULONG ios_wow_guest_stack_ptr( WOW_TEB *wow_teb, char *page )
+{
+    if (ios_wow_stack_overflow_on())
+    {
+        const struct ios_wow_window *w = ios_wow_live_slot_for_addr( wow_teb );
+        if (w && (ULONG_PTR)page >= w->base && (ULONG_PTR)page - w->base <= 0xffffffffull)
+            return (ULONG)((ULONG_PTR)page - w->base);
+    }
+    return PtrToUlong( page );
+}
+
 /***********************************************************************
  *           is_inside_thread_stack
  */
@@ -30092,12 +30134,7 @@ static BOOL is_inside_thread_stack( void *ptr, struct thread_stack_info *stack )
     if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
 
     if (!wow_teb) return FALSE;
-    stack->start = ULongToPtr( wow_teb->DeallocationStack );
-    stack->limit = ULongToPtr( wow_teb->Tib.StackLimit );
-    stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
-    stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
-    stack->is_wow = TRUE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    return ios_wow_thread_stack( wow_teb, ptr, stack );
 }
 
 
@@ -30125,7 +30162,7 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
     if (stack_info->is_wow)
     {
         WOW_TEB *wow_teb = get_wow_teb( NtCurrentTeb() );
-        wow_teb->Tib.StackLimit = PtrToUlong( page );
+        wow_teb->Tib.StackLimit = ios_wow_guest_stack_ptr( wow_teb, page );
     }
     else NtCurrentTeb()->Tib.StackLimit = page;
     return ret;
@@ -30490,13 +30527,16 @@ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *r
 static BOOL is_inside_thread_stack_teb( void *ptr, struct thread_stack_info *stack, TEB *teb )
 {
     size_t min_guaranteed = max( page_size * (is_win64 ? 2 : 1), host_page_size );
+    WOW_TEB *wow_teb;
 
     stack->start = teb->DeallocationStack;
     stack->limit = teb->Tib.StackLimit;
     stack->end   = teb->Tib.StackBase;
     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = FALSE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
+    if (!ios_wow_stack_overflow_on() || !(wow_teb = get_wow_teb( teb ))) return FALSE;
+    return ios_wow_thread_stack( wow_teb, ptr, stack );
 }
 
 static NTSTATUS grow_thread_stack_teb( char *page, struct thread_stack_info *stack_info, TEB *teb )
@@ -30517,7 +30557,12 @@ static NTSTATUS grow_thread_stack_teb( char *page, struct thread_stack_info *sta
         mprotect_range( page, stack_info->guaranteed, 0, 0 );
         ret = STATUS_STACK_OVERFLOW;
     }
-    teb->Tib.StackLimit = page;
+    if (stack_info->is_wow)
+    {
+        WOW_TEB *wow_teb = get_wow_teb( teb );
+        wow_teb->Tib.StackLimit = ios_wow_guest_stack_ptr( wow_teb, page );
+    }
+    else teb->Tib.StackLimit = page;
     return ret;
 }
 
