@@ -468,6 +468,15 @@ public:
     SrcBox.bottom = std::min(SrcBox.bottom, Src.Height);
     SrcBox.back = std::min(SrcBox.back, Src.Depth);
 
+    /* Upstream 64751858 (0065-dxmt-bc-copy-clamp): clamp BC box to virtual dst
+     * dimensions when D3D11 passes whole 4x4 blocks into non-multiple-of-4 mips. */
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) && (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
+      if (DstX + SrcBox.right - SrcBox.left <= align(Dst.Width, 4u))
+        SrcBox.right = std::min(SrcBox.right, SrcBox.left + Dst.Width - DstX);
+      if (DstY + SrcBox.bottom - SrcBox.top <= align(Dst.Height, 4u))
+        SrcBox.bottom = std::min(SrcBox.bottom, SrcBox.top + Dst.Height - DstY);
+    }
+
     if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
       // Discard, if the copy overflow
       if ((DstX + SrcBox.right - SrcBox.left) > Dst.Width)
@@ -882,6 +891,10 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4]) override {
+    /* Upstream 64751858 (0073-dxmt-null-view-clear): null view clear is a no-op. */
+    if (!pUnorderedAccessView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewUint(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -952,6 +965,9 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4]) override {
+    if (!pUnorderedAccessView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewFloat(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -1009,6 +1025,9 @@ public:
   STDMETHODCALLTYPE
   ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
       override {
+    if (!pDepthStencilView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
