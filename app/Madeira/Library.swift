@@ -5949,7 +5949,7 @@ struct LibraryHUD: View {
                         model.toggleLaunchLogs()
                     }
                     if dockStart.holding {
-                        launchGlyph(L("Show desktop"), "macwindow") { dockStart.showDesktop(model) }
+                        launchGlyph(L("Show desktop"), "macwindow", on: dockStart.attention) { dockStart.showDesktop(model) }
                             .accessibilityHint(L("Shows the Windows desktop"))
                     }
                 }.modifier(LaunchEntrance(visible: launchVisible, step: 3, still: curtained))
@@ -6000,7 +6000,7 @@ struct LibraryHUD: View {
                         model.toggleLaunchLogs()
                     }
                     if dockStart.holding {
-                        launchGlyph(L("Show desktop"), "macwindow") { dockStart.showDesktop(model) }
+                        launchGlyph(L("Show desktop"), "macwindow", on: dockStart.attention) { dockStart.showDesktop(model) }
                             .accessibilityHint(L("Shows the Windows desktop"))
                     }
                     if model.launchSlow && !dockStart.holding {

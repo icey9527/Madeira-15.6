@@ -83,10 +83,43 @@ void initializeModule(llvm::Module &M) {
 
 };
 
+static bool matchVectorFloatOp(llvm::StringRef name, const char **scalarName,
+                               unsigned *arity) {
+  if (name.startswith("air.fast_fabs.v") && name.endswith("f32")) {
+    *scalarName = "air.fast_fabs.f32";
+    *arity = 1;
+    return true;
+  }
+  if (name.startswith("air.fast_log2.v") && name.endswith("f32")) {
+    *scalarName = "air.fast_log2.f32";
+    *arity = 1;
+    return true;
+  }
+  if (name.startswith("air.fast_exp2.v") && name.endswith("f32")) {
+    *scalarName = "air.fast_exp2.f32";
+    *arity = 1;
+    return true;
+  }
+  if (name.startswith("air.fmax.v") && name.endswith("f32")) {
+    *scalarName = "air.fmax.f32";
+    *arity = 2;
+    return true;
+  }
+  if (name.startswith("air.fmin.v") && name.endswith("f32")) {
+    *scalarName = "air.fmin.f32";
+    *arity = 2;
+    return true;
+  }
+  return false;
+}
 static bool isUnsupportedIntrinsic(llvm::Function *F) {
   if (!F) return false;
   auto name = F->getName();
-  return name.startswith("llvm.umin.") || name.startswith("llvm.usub.sat.");
+  const char *scalarName = nullptr;
+  unsigned arity = 0;
+  return name.startswith("llvm.umin.") || name.startswith("llvm.usub.sat.") ||
+         name == "air.fast_sqrt.f32" ||
+         matchVectorFloatOp(name, &scalarName, &arity);
 }
 static void lowerUnsupportedIntrinsics(llvm::Module &M) {
   unsigned lowered = 0;
@@ -99,14 +132,60 @@ static void lowerUnsupportedIntrinsics(llvm::Module &M) {
             calls.push_back(CI);
     for (llvm::CallInst *CI : calls) {
       llvm::IRBuilder<> B(CI);
-      auto *L = CI->getArgOperand(0);
-      auto *R = CI->getArgOperand(1);
-      llvm::Value *V;
-      if (CI->getCalledFunction()->getName().startswith("llvm.umin."))
+      auto name = CI->getCalledFunction()->getName();
+      llvm::Value *V = nullptr;
+      const char *scalarName = nullptr;
+      unsigned arity = 0;
+      if (name.startswith("llvm.umin.")) {
+        auto *L = CI->getArgOperand(0);
+        auto *R = CI->getArgOperand(1);
         V = B.CreateSelect(B.CreateICmpULT(L, R), L, R);
-      else
+      } else if (name.startswith("llvm.usub.sat.")) {
+        auto *L = CI->getArgOperand(0);
+        auto *R = CI->getArgOperand(1);
         V = B.CreateSelect(B.CreateICmpUGT(L, R), B.CreateSub(L, R),
                            llvm::Constant::getNullValue(L->getType()));
+      } else if (name == "air.fast_sqrt.f32") {
+        auto *X = CI->getArgOperand(0);
+        auto *fTy = CI->getType();
+        if (fTy->isFloatTy()) {
+          auto *zero = llvm::ConstantFP::get(fTy, 0.0);
+          auto rsqrtFn = M.getOrInsertFunction(
+              "air.fast_rsqrt.f32", llvm::FunctionType::get(fTy, {fTy}, false));
+          auto *le0 = B.CreateFCmpOLE(X, zero);
+          auto *inv = B.CreateCall(rsqrtFn, {X});
+          auto *prod = B.CreateFMul(X, inv);
+          auto fmf = CI->getFastMathFlags();
+          if (auto *invCall = llvm::dyn_cast<llvm::CallInst>(inv))
+            invCall->setFastMathFlags(fmf);
+          if (auto *prodInst = llvm::dyn_cast<llvm::Instruction>(prod))
+            prodInst->setFastMathFlags(fmf);
+          V = B.CreateSelect(le0, zero, prod);
+        }
+      } else if (matchVectorFloatOp(name, &scalarName, &arity)) {
+        auto *vecTy = llvm::dyn_cast<llvm::FixedVectorType>(CI->getType());
+        if (vecTy && vecTy->getElementType()->isFloatTy() &&
+            vecTy->getNumElements() >= 2 && vecTy->getNumElements() <= 4 &&
+            CI->arg_size() == arity) {
+          auto *fTy = vecTy->getElementType();
+          llvm::SmallVector<llvm::Type *, 2> paramTypes(arity, fTy);
+          auto scalarFn = M.getOrInsertFunction(
+              scalarName, llvm::FunctionType::get(fTy, paramTypes, false));
+          auto fmf = CI->getFastMathFlags();
+          V = llvm::UndefValue::get(vecTy);
+          for (unsigned i = 0; i < vecTy->getNumElements(); ++i) {
+            auto *idx = B.getInt32(i);
+            llvm::SmallVector<llvm::Value *, 2> args;
+            for (unsigned a = 0; a < arity; ++a)
+              args.push_back(B.CreateExtractElement(CI->getArgOperand(a), idx));
+            auto *elem = B.CreateCall(scalarFn, args);
+            elem->setFastMathFlags(fmf);
+            V = B.CreateInsertElement(V, elem, idx);
+          }
+        }
+      }
+      if (!V)
+        continue;
       CI->replaceAllUsesWith(V);
       CI->eraseFromParent();
       ++lowered;

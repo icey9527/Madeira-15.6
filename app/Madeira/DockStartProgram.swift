@@ -101,9 +101,12 @@ enum DockStartProgram {
             let dstPath = dstDir.appendingPathComponent(name).path
             if files.fileExists(atPath: dstPath) { continue }
             let srcPath = srcDir.appendingPathComponent(name).path
-            if (try? files.createSymbolicLink(atPath: dstPath, withDestinationPath: srcPath)) != nil {
+            do {
+                try files.createSymbolicLink(atPath: dstPath, withDestinationPath: srcPath)
                 if !existing.contains(name.lowercased()) { created.append(name) }
                 added += 1
+            } catch {
+                fputs("[dock-program] failed to link \(name) from \(srcDir.lastPathComponent): \(error.localizedDescription)\n", stderr)
             }
         }
         if !created.isEmpty {
