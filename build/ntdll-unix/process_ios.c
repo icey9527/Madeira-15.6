@@ -525,16 +525,59 @@ static int ios_child_is_helper( const char *name )
     return 0;
 }
 
-/* The image path as the process was spawned (a Windows path), printable ASCII only, cut to IOS_CHILD_PATH - 1. Never logged:
- * an app-side game-end watch reads it (madeira_child_report) to tell where a program lives. */
+/* The image path as the process was spawned (a Windows path), UTF-8 encoded and truncated
+ * cleanly on a code-point boundary to IOS_CHILD_PATH - 1. Control characters become '?'.
+ * Read by ios_wow_child_in_hold_folder() (exact UTF-8 match against MADEIRA_WOW_HOLD_FOR)
+ * and madeira_child_report(). */
 static void ios_child_path_text( char *out, const UNICODE_STRING *image )
 {
     unsigned i, len = image->Length / sizeof(WCHAR), n = 0;
 
-    for (i = 0; i < len && n < IOS_CHILD_PATH - 1; i++)
+    for (i = 0; i < len; i++)
     {
-        WCHAR c = image->Buffer[i];
-        out[n++] = (c >= 32 && c < 127 && c != '\t') ? (char)c : '?';
+        unsigned int cp = image->Buffer[i];
+
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len)
+        {
+            unsigned int lo = image->Buffer[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF)
+            {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                i++;
+            }
+            else cp = '?';
+        }
+        else if (cp < 32 || cp == 127 || (cp >= 0xDC00 && cp <= 0xDFFF))
+        {
+            cp = '?';
+        }
+
+        if (cp < 0x80)
+        {
+            if (n + 1 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)cp;
+        }
+        else if (cp < 0x800)
+        {
+            if (n + 2 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xC0 | (cp >> 6));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+        else if (cp < 0x10000)
+        {
+            if (n + 3 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xE0 | (cp >> 12));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+        else
+        {
+            if (n + 4 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xF0 | (cp >> 18));
+            out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
     }
     out[n] = 0;
 }

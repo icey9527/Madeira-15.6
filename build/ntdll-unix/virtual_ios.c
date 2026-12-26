@@ -10543,35 +10543,18 @@ static int ios_wow_child_in_hold_folder( const char **image_out )
 {
     extern const char *ios_child_image_path( void );
     const char *image = ios_child_image_path();
-    size_t i, j;
+    size_t i;
 
     *image_out = image ? image : "(unknown)";
     if (!ios_wow_hold_for[0] || !image) return 1;
     if ((image[0] == '\\' && (image[1] == '?' || image[1] == '\\') && image[2] == '?' && image[3] == '\\')) image += 4;
-    for (i = 0, j = 0; ios_wow_hold_for[i]; )
+    for (i = 0; ios_wow_hold_for[i]; i++)
     {
-        unsigned char c = (unsigned char)image[j];
-        unsigned char h = (unsigned char)ios_wow_hold_for[i];
+        char c = image[i];
         if (!c) return 0;
         if (c == '/') c = '\\';
         else if (c >= 'A' && c <= 'Z') c += 32;
-        if (c == h)
-        {
-            i++;
-            j++;
-            continue;
-        }
-        /* Under non-UTF-8 locales (e.g. zh_CN.GBK), Wine's child image path can replace
-         * unmappable non-ASCII characters (such as '†') with '?' while MADEIRA_WOW_HOLD_FOR
-         * remains UTF-8. Match one '?' against one UTF-8 multibyte character. */
-        if (c == '?' && h >= 0x80)
-        {
-            i++;
-            while (((unsigned char)ios_wow_hold_for[i] & 0xC0) == 0x80) i++;
-            j++;
-            continue;
-        }
-        return 0;
+        if (c != ios_wow_hold_for[i]) return 0;
     }
     return 1;
 }
