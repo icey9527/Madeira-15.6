@@ -3850,16 +3850,23 @@ struct ContentView: View {
             MadeiraDock.configure(game, launchOption: launchOption, arguments: LaunchArgumentText.plain(profile?.arguments ?? ""))
             // "Steam starts" (DockStartProgram): the chosen program takes the place of the
             // one Steam's launch entry names, or the kept launcher goes back. No session runs.
-            let program = DockStartProgram.chosen(game.id)
+            let manualProgram = DockStartProgram.chosen(game.id)
             if let launcher = steamEntry?.program {
+                let autoRenPy = manualProgram == nil
+                    ? DockStartProgram.detectRenPyProgram(launcher: launcher, folder: installFolder)
+                    : nil
+                let program = manualProgram ?? autoRenPy
+                if let autoRenPy {
+                    logStore.log("[dock-start-program] app=\(game.id) launcher=\(launcher) auto-detected Ren'Py program=\(autoRenPy)")
+                }
                 let outcome = DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder)
                 if case .failed(let why) = outcome {
                     logStore.log("[dock-start-program] app=\(game.id) launcher=\(launcher) program=\(program ?? "steam") failed: \(why)", level: .error)
                 } else if outcome != .unchanged || program != nil {
                     logStore.log("[dock-start-program] app=\(game.id) launcher=\(launcher) program=\(program ?? "steam") \(outcome)")
                 }
-            } else if program != nil {
-                logStore.log("[dock-start-program] app=\(game.id) program=\(program ?? "") not used: Steam's launch entry is not known", level: .error)
+            } else if manualProgram != nil {
+                logStore.log("[dock-start-program] app=\(game.id) program=\(manualProgram ?? "") not used: Steam's launch entry is not known", level: .error)
             }
             // The game's one-time installs (its Steam install script) run first, in the same
             // session. No session runs yet, so the registry files can be read and written.
