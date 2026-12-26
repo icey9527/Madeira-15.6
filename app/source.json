@@ -16,7 +16,7 @@
       "iconURL": "",
       "tintColor": "7B68EE",
       "size": 0,
-      "minOSVersion": "15.6",
+      "minOSVersion": "15.5",
       "appPermissions": {
         "entitlements": [
           {

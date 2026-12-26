@@ -33,7 +33,7 @@ permissions:
 
 env:
   APP_ONLY: ${{ inputs.app_only && '1' || '0' }}
-  IPHONEOS_DEPLOYMENT_TARGET: '15.6'
+  IPHONEOS_DEPLOYMENT_TARGET: '15.5'
 
 jobs:
   build:
