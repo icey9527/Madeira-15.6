@@ -199,6 +199,32 @@ static void lowerUnsupportedIntrinsics(llvm::Module &M) {
   if (lowered)
     llvm::errs() << "[ios15-probe] lowered " << lowered
                  << " unsupported intrinsic call(s)\n";
+
+  /* iOS 15.6's AIR reader (Metal 2.4) refuses LLVM's unary fneg instruction
+   * ("Failed to materializeAll." on AGXMetal13_3); rewrite to fsub -0.0, x
+   * after every optimization pass so InstCombine cannot refold it. */
+  unsigned fnegs = 0;
+  for (llvm::Function &F : M) {
+    llvm::SmallVector<llvm::UnaryOperator *, 4> ops;
+    for (llvm::BasicBlock &BB : F)
+      for (llvm::Instruction &I : BB)
+        if (auto *U = llvm::dyn_cast<llvm::UnaryOperator>(&I))
+          if (U->getOpcode() == llvm::Instruction::FNeg)
+            ops.push_back(U);
+    for (llvm::UnaryOperator *U : ops) {
+      auto *negZero = llvm::ConstantFP::getNegativeZero(U->getType());
+      auto *fsub = llvm::BinaryOperator::CreateFSub(
+          negZero, U->getOperand(0), "", U);
+      fsub->setFastMathFlags(U->getFastMathFlags());
+      fsub->setDebugLoc(U->getDebugLoc());
+      U->replaceAllUsesWith(fsub);
+      U->eraseFromParent();
+      ++fnegs;
+    }
+  }
+  if (fnegs)
+    llvm::errs() << "[ios15-probe] lowered " << fnegs
+                 << " fneg instruction(s)\n";
 }
 
 static std::atomic_flag llvm_overwrite = false;
